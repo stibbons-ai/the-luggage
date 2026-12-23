@@ -1382,35 +1382,27 @@ fn publication_resumes_after_sqlite_cannot_open() {
 }
 
 #[test]
-fn accepted_work_resumes_after_sqlite_write_lock() {
-    for engine in ENGINES {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vault.db");
-        let peers = Fake::new(Hold::EmbedFirst);
-        let s = Server::start(
-            &builds().base,
-            &path,
-            engine,
-            peers.addr,
-            peers.addr,
-            &["--deadline-ms", "30000"],
-        );
-        s.accepted(&submission(1, &[1]));
-        peers.embedding_for(1);
-        let conn = db(&path);
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        peers.release();
-        if engine == "pipeline" {
-            s.diagnostic("SQLite: database is locked");
-        } else {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        conn.execute_batch("ROLLBACK").unwrap();
-        complete(&s, &path, &peers, 1, &[1]);
-        if engine == "pipeline" {
-            s.at("retry.after");
-        }
-    }
+fn pipeline_resumes_after_sqlite_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let peers = Fake::new(Hold::EmbedFirst);
+    let s = Server::start(
+        &builds().base,
+        &path,
+        "pipeline",
+        peers.addr,
+        peers.addr,
+        &["--deadline-ms", "30000"],
+    );
+    s.accepted(&submission(1, &[1]));
+    peers.embedding_for(1);
+    let conn = db(&path);
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    peers.release();
+    s.diagnostic("SQLite: database is locked");
+    conn.execute_batch("ROLLBACK").unwrap();
+    complete(&s, &path, &peers, 1, &[1]);
+    s.at("retry.after");
 }
 
 #[test]
@@ -1473,6 +1465,43 @@ fn durare_exits_after_exhausting_recovery_claims() {
         start.elapsed()
     );
     conn.execute_batch("ROLLBACK").unwrap();
+
+    let s = Server::start(
+        &builds().rebuilt,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &[],
+    );
+    complete(&s, &path, &peers, 1, &[1]);
+}
+
+#[test]
+fn durare_exits_after_losing_recovery_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    fs::write(path.with_extension("extract.cantopen"), []).unwrap();
+    let peers = Fake::new(Hold::None);
+    let s = Server::start(
+        &builds().base,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &["--fault", "extract.cantopen"],
+    );
+    let conn = db(&path);
+    // Force a zero-row claim update, not a lost acknowledgement.
+    conn.execute_batch(
+        "CREATE TRIGGER lose BEFORE UPDATE OF recovery_attempts ON workflow_status
+         WHEN OLD.workflow_uuid='revision-1' BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .unwrap();
+    s.accepted(&submission(1, &[1]));
+    let status = s.wait_for_exit(WAIT, "recovery generation changed");
+    assert_eq!(status.code(), Some(1), "{status}");
+    conn.execute_batch("DROP TRIGGER lose").unwrap();
 
     let s = Server::start(
         &builds().rebuilt,
