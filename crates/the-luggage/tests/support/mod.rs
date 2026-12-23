@@ -6,7 +6,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::blocking::{Client, Response};
@@ -123,6 +123,28 @@ impl Server {
         )
         .json()
         .unwrap()
+    }
+
+    pub fn terminate(&mut self) {
+        let start = Instant::now();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        loop {
+            let remaining = Duration::from_secs(6).saturating_sub(start.elapsed());
+            match self.logs.recv_timeout(remaining) {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("SIGTERM deadline exceeded: {:?}", self.seen)
+                }
+            }
+        }
+        assert!(self.child.wait().unwrap().success(), "{:?}", self.seen);
     }
 
     pub fn kill_and_logs(mut self) -> Vec<String> {

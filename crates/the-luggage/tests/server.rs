@@ -1,3 +1,5 @@
+#[path = "server/resilience.rs"]
+mod resilience;
 mod support;
 
 use std::{

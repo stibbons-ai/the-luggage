@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub struct SqliteStore {
     vault: VaultName,
-    write: Mutex<Connection>,
     read: Mutex<Connection>,
+    write: Mutex<Connection>,
 }
 
 impl SqliteStore {

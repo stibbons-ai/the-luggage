@@ -25,8 +25,10 @@ pub(crate) fn open(
         Err(error) if error.kind() == io::ErrorKind::NotFound => create(path, parent, vault)?,
         Err(error) => return Err(file_error(error)),
     };
+    let read = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    // Even closing a write-capable connection can checkpoint a foreign WAL.
+    verify(&read, vault)?;
     let write = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
-    verify(&write, vault)?;
     let mode: String = write
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(sql_error)?;
@@ -38,7 +40,6 @@ pub(crate) fn open(
     File::open(parent)
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
-    let read = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
     Ok((write, read, new))
 }
 

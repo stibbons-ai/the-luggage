@@ -213,6 +213,17 @@ fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
         .execute_batch("CREATE TABLE foreign_table (id INTEGER)")
         .unwrap();
     attempt(&foreign, "work", "foreign_vault");
+    let dirty_foreign = dir.path().join("foreign-with-pending-wal");
+    let db = Connection::open(&dirty_foreign).unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE pending (id INTEGER); INSERT INTO pending VALUES (1)").unwrap();
+    drop(db);
+    assert!(dir.path().join("foreign-with-pending-wal-wal").is_file());
+    attempt(&dirty_foreign, "work", "foreign_vault");
     let invalid = dir.path().join("invalid");
     fs::write(&invalid, b"not SQLite").unwrap();
     attempt(&invalid, "work", "storage_corrupt");

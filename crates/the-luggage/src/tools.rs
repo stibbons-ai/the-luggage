@@ -49,9 +49,17 @@ impl<S: IngestionStore> Tools<S> {
         }
     }
 
-    pub async fn drain(&self) {
-        // Retain both permits until existing work completes.
-        let _permits = tokio::join!(self.submissions.acquire(), self.status.acquire());
+    pub async fn drain(
+        &self,
+    ) -> (
+        tokio::sync::SemaphorePermit<'_>,
+        tokio::sync::SemaphorePermit<'_>,
+    ) {
+        let (writes, reads) = tokio::join!(self.submissions.acquire(), self.status.acquire());
+        (
+            writes.expect("submission pool is open"),
+            reads.expect("status pool is open"),
+        )
     }
 }
 
@@ -251,5 +259,84 @@ impl<S: IngestionStore + Send + Sync + 'static> ServerHandler for Tools<S> {
             Err(error) => failed(correlation(&context), &error),
         };
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luggage_application::{PreparedSource, StoreError, StoreFailure};
+    use std::sync::{Mutex, mpsc};
+    use tokio::sync::oneshot;
+
+    struct StalledStore {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl IngestionStore for StalledStore {
+        fn submit(
+            &self,
+            _: &RequestId,
+            _: &JobId,
+            _: &[PreparedSource],
+        ) -> Result<AcceptedJob, StoreError> {
+            let _ = self.entered.lock().unwrap().take().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv();
+            Err(StoreError::submit(StoreFailure::Other))
+        }
+
+        fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
+            Err(StoreError::read(StoreFailure::NotFound))
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_deadline_keeps_submission_slot_until_store_finishes() {
+        let (entered, started) = oneshot::channel();
+        let (release, stalled) = mpsc::channel();
+        let tools = Tools::new(StalledStore {
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(stalled),
+        });
+        let app = tools.ingestion.clone();
+        let pool = tools.submissions.clone();
+        let running = tokio::spawn(async move {
+            blocking(&pool, "ingest", Duration::from_millis(30), move || {
+                app.submit(
+                    RequestId::new("one".into()).unwrap(),
+                    vec![(SourceKey::new("source".into()).unwrap(), vec![1])],
+                )
+            })
+            .await
+        });
+        started.await.unwrap();
+        let error = running.await.unwrap().unwrap_err();
+        assert_eq!(
+            (error.code, error.retryability, error.effect),
+            (
+                ErrorCode::DeadlineExceeded,
+                Retryability::Retryable,
+                EffectStatus::Unknown
+            )
+        );
+        let next = blocking(&tools.submissions, "ingest", CALL_DEADLINE, || {
+            panic!("cannot admit another writer")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(next.code, ErrorCode::Overloaded);
+        let app = tools.ingestion.clone();
+        let read = blocking(&tools.status, "job", CALL_DEADLINE, move || {
+            app.job(JobId::new("unknown".into()).unwrap())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(read.code, ErrorCode::JobNotFound);
+        release.send(()).unwrap();
+        let _slot = timeout(Duration::from_secs(1), tools.submissions.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
