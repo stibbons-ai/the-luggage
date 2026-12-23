@@ -1,4 +1,7 @@
-use std::{error::Error, future::IntoFuture, io, sync::Arc, time::Duration};
+mod egress;
+pub(crate) mod logging;
+
+use std::{error::Error, future::IntoFuture, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -8,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http_body_util::BodyExt;
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
+use luggage_domain::{DomainError, EffectStatus, ErrorCode, RequestId, Retryability};
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -24,7 +27,6 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
 
 use crate::{
@@ -36,6 +38,7 @@ use crate::{
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const SMALL_BODY: usize = 64 * 1024;
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 type Mcp = StreamableHttpService<Tools<SqliteStore>, NeverSessionManager>;
@@ -43,25 +46,13 @@ type Mcp = StreamableHttpService<Tools<SqliteStore>, NeverSessionManager>;
 struct Http {
     token: [u8; 32],
     mcp: Mcp,
-    small: Semaphore,
-    large: Semaphore,
+    small: Arc<Semaphore>,
+    large: Arc<Semaphore>,
     stop: CancellationToken,
 }
 
-pub fn init_logging() {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .with_writer(io::stderr),
-        )
-        .with(filter_fn(|metadata| {
-            metadata.target().starts_with("luggage::") && *metadata.level() <= tracing::Level::INFO
-        }))
-        .init();
-}
-
 pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
+    install_panic_hook();
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
@@ -76,6 +67,16 @@ pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
     let result = runtime.block_on(run(config.listen, config.allowed_hosts, token, store));
     runtime.shutdown_timeout(Duration::ZERO);
     result
+}
+
+// The payload can quote user content; only the source line is safe to log.
+pub(crate) fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        tracing::error!(
+            line = info.location().map(|location| location.line()),
+            "panicked"
+        );
+    }));
 }
 
 fn startup(cause: &'static str) -> DomainError {
@@ -98,31 +99,9 @@ async fn run(
         .local_addr()
         .map_err(|_| startup("listen_failed"))?;
     let stop = CancellationToken::new();
-    let mut config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_max_request_body_bytes(MAX_BODY)
-        .with_cancellation_token(stop.clone())
-        .enforce_origin_validation();
-    if let Some(hosts) = hosts {
-        config = config.with_allowed_hosts(hosts);
-    }
     let tools = Tools::new(store);
-    let factory = tools.clone();
-    let mcp = StreamableHttpService::new(
-        move || Ok(factory.clone()),
-        Arc::new(NeverSessionManager::default()),
-        config,
-    );
-    let state = Http {
-        token,
-        mcp,
-        stop: stop.clone(),
-        small: Semaphore::new(8),
-        large: Semaphore::new(2),
-    };
-    let app = Router::new().fallback(dispatch).with_state(Arc::new(state));
-    let serving = axum::serve(listener, app)
+    let app = router(token, &tools, stop.clone(), hosts);
+    let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
     tokio::pin!(serving);
@@ -144,6 +123,36 @@ async fn run(
             Ok(())
         }
     }
+}
+
+fn router(
+    token: [u8; 32],
+    tools: &Tools<SqliteStore>,
+    stop: CancellationToken,
+    hosts: Option<Vec<String>>,
+) -> Router {
+    let mut config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_max_request_body_bytes(MAX_BODY)
+        .enforce_origin_validation();
+    if let Some(hosts) = hosts {
+        config = config.with_allowed_hosts(hosts);
+    }
+    let factory = tools.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(factory.clone()),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+    let state = Http {
+        token,
+        mcp,
+        stop,
+        small: Arc::new(Semaphore::new(8)),
+        large: Arc::new(Semaphore::new(2)),
+    };
+    Router::new().fallback(dispatch).with_state(Arc::new(state))
 }
 
 async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Response {
@@ -177,17 +186,8 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    let too_large = || {
-        refuse(
-            correlation,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            ErrorCode::PayloadTooLarge,
-            "body_limit",
-            Retryability::Permanent,
-        )
-    };
     if length.is_some_and(|length| length > MAX_BODY) {
-        return too_large();
+        return body_limit(correlation);
     }
     let (pool, limit) = if length.is_some_and(|length| length <= SMALL_BODY) {
         (&state.small, SMALL_BODY)
@@ -203,20 +203,43 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
             Retryability::Retryable,
         )
     };
-    let Ok(_permit) = pool.try_acquire() else {
+    let Ok(permit) = pool.clone().try_acquire_owned() else {
         return overloaded("body_pool_full");
+    };
+    let response = admitted(&state, request, correlation, limit).await;
+    let (parts, body) = response.into_parts();
+    let data = body
+        .collect()
+        .await
+        .expect("admitted response is buffered")
+        .to_bytes();
+    Response::from_parts(parts, egress::receipt(data, permit))
+}
+
+async fn admitted(state: &Http, request: Request, correlation: Uuid, limit: usize) -> Response {
+    let stopping = || {
+        refuse(
+            correlation,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded,
+            "server_stopping",
+            Retryability::Retryable,
+        )
     };
     let (mut parts, body) = request.into_parts();
     let body = tokio::select! {
         biased;
-        _ = state.stop.cancelled() => return overloaded("server_stopping"),
+        _ = state.stop.cancelled() => return stopping(),
         result = timeout(BODY_DEADLINE, to_bytes(body, limit)) => match result {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) if error.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) => return too_large(),
+            Ok(Err(error)) if error.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) => return body_limit(correlation),
             Ok(Err(_)) => return refuse(correlation, StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, "body_unreadable", Retryability::Permanent),
             Err(_) => return refuse(correlation, StatusCode::REQUEST_TIMEOUT, ErrorCode::DeadlineExceeded, "body_deadline", Retryability::Retryable),
         },
     };
+    if state.stop.is_cancelled() {
+        return stopping();
+    }
     parts.extensions.insert(correlation);
     let response = state
         .mcp
@@ -242,14 +265,14 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
         if parts.status.is_success() {
             return Response::from_parts(parts, Body::from(data));
         }
-        return rejected(correlation, parts.status);
+        return rejected(correlation, parts.status, &body);
     }
     if response.status().is_success() {
         return response.map(Body::new);
     }
     // Do not forward SDK diagnostics: JSON deserialization errors can echo input.
     let status = response.status();
-    let mut safe = rejected(correlation, status);
+    let mut safe = rejected(correlation, status, &body);
     if let Some(allow) = response.headers().get(header::ALLOW) {
         safe.headers_mut().insert(header::ALLOW, allow.clone());
     }
@@ -289,7 +312,7 @@ fn protocol_error(
         return Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
     }
     let error = if code == RpcCode::INTERNAL_ERROR {
-        wire::failure(ErrorCode::Internal, "mcp", "mcp_internal_error")
+        sdk_failure("mcp", "mcp_internal_error", &body)
     } else {
         tools::invalid("mcp", "mcp_request_rejected")
     };
@@ -304,19 +327,53 @@ fn protocol_error(
         .into_response()
 }
 
-fn rejected(correlation: Uuid, status: StatusCode) -> Response {
-    let code = if status.is_server_error() {
-        ErrorCode::Internal
+fn rejected(correlation: Uuid, status: StatusCode, body: &[u8]) -> Response {
+    let error = if status.is_server_error() {
+        sdk_failure("http", "mcp_request_rejected", body)
     } else {
-        ErrorCode::InvalidRequest
+        tools::invalid("http", "mcp_request_rejected")
     };
-    refuse(
-        correlation,
-        status,
-        code,
-        "mcp_request_rejected",
-        Retryability::Permanent,
-    )
+    wire::log_failure(correlation, &error);
+    (status, Json(wire::error(&error))).into_response()
+}
+
+fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> DomainError {
+    #[derive(Deserialize)]
+    struct Request {
+        method: String,
+        params: Params,
+    }
+
+    #[derive(Deserialize)]
+    struct Params {
+        name: String,
+        arguments: Option<Arguments>,
+    }
+
+    #[derive(Deserialize)]
+    struct Arguments {
+        request_id: Option<String>,
+    }
+
+    if let Ok(request) = serde_json::from_slice::<Request>(body)
+        && request.method == "tools/call"
+        && tools::operation(&request.params.name) == "ingest"
+    {
+        let mut error = DomainError::new(
+            ErrorCode::Internal,
+            "ingest",
+            cause,
+            Retryability::Retryable,
+            EffectStatus::Unknown,
+        );
+        error.request_id = request
+            .params
+            .arguments
+            .and_then(|args| args.request_id)
+            .and_then(RequestId::new);
+        return error;
+    }
+    wire::failure(ErrorCode::Internal, operation, cause)
 }
 
 fn authorized(request: &Request, expected: &[u8; 32]) -> bool {
@@ -339,6 +396,16 @@ fn authorized(request: &Request, expected: &[u8; 32]) -> bool {
     bool::from(expected.ct_eq(&provided))
 }
 
+fn body_limit(correlation: Uuid) -> Response {
+    refuse(
+        correlation,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        ErrorCode::PayloadTooLarge,
+        "body_limit",
+        Retryability::Permanent,
+    )
+}
+
 fn refuse(
     correlation: Uuid,
     status: StatusCode,
@@ -349,4 +416,81 @@ fn refuse(
     let error = DomainError::new(code, "http", cause, retryability, EffectStatus::NotApplied);
     wire::log_failure(correlation, &error);
     (status, Json(wire::error(&error))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luggage_domain::VaultName;
+    use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn stalled_receipts_hold_only_their_pool_and_expire() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("vault");
+        let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+        Connection::open(path).unwrap().execute_batch("
+            INSERT INTO jobs VALUES ('large', 'large', 0);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+            INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
+            INSERT INTO revisions(source_id, original, hash, size) SELECT id, x'', zeroblob(32), 0 FROM sources;
+            INSERT INTO job_revisions SELECT 'large', id FROM revisions;
+        ").unwrap();
+
+        let tools = Tools::new(store);
+        let token = "stalled-receipt-test";
+        let app = router(
+            Sha256::digest(token).into(),
+            &tools,
+            CancellationToken::new(),
+            None,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(egress::TimedListener(listener, Duration::from_secs(4)), app).into_future(),
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let query = |id, padding| {
+            let mut body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luggage_job","arguments":{"job_id":id}}}).to_string();
+            body.extend(std::iter::repeat_n(' ', padding));
+            client
+                .post(&url)
+                .bearer_auth(token)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .header("connection", "close")
+                .body(body)
+                .send()
+        };
+        let mut stalled = Vec::new();
+        for index in 0..8 {
+            let response = query("large", 0).await.unwrap();
+            assert_eq!(response.status(), 200);
+            stalled.push(response);
+            if index == 6 {
+                assert_eq!(query("absent", 0).await.unwrap().status(), 200);
+            }
+        }
+        assert_eq!(query("absent", 0).await.unwrap().status(), 503);
+        assert_eq!(query("absent", SMALL_BODY + 1).await.unwrap().status(), 200);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if query("absent", 0).await.unwrap().status() == 200 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "write deadline did not free permits"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(stalled);
+        server.abort();
+    }
 }

@@ -49,7 +49,7 @@ fn job_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
 }
 
 fn serve(path: Option<PathBuf>) -> ExitCode {
-    server::init_logging();
+    let _log = server::logging::init();
     match config::ServerConfig::load(path).and_then(server::serve) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

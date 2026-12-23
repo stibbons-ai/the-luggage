@@ -1,9 +1,9 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::process::ExitStatusExt,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -112,22 +112,35 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     );
     drop(db);
 
-    lost_response(&server, "immediate-disconnect", false);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let replay = loop {
-        let response = server.tool("luggage_ingest", input("immediate-disconnect"));
-        let result = &response["result"]["structuredContent"];
-        if result["error"]["code"] != "overloaded" {
-            break result.clone();
-        }
-        assert!(Instant::now() < deadline, "writer did not release its slot");
-    };
-    assert_eq!(replay["state"], "accepted", "{replay}");
-    assert_eq!(
-        server.tool("luggage_ingest", input("immediate-disconnect"))["result"]["structuredContent"],
-        replay
-    );
     let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    drop(start_blocked_write(&server, "immediate-disconnect"));
+    db.execute_batch("ROLLBACK").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let committed = loop {
+        use rusqlite::OptionalExtension;
+        if let Some(id) = db
+            .query_row(
+                "SELECT id FROM jobs WHERE request_id='immediate-disconnect'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+        {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "disconnect prevented the original commit"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        server.tool("luggage_ingest", input("immediate-disconnect"))["result"]["structuredContent"]
+            ["job_id"],
+        committed
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
             .unwrap(),
@@ -139,6 +152,75 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
             .unwrap(),
         1
     );
+}
+
+fn start_blocked_write(server: &Server, request: &str) -> BufReader<TcpStream> {
+    let body = tool_request("luggage_ingest", input(request)).to_string();
+    let mut stream = raw(
+        server,
+        &format!("Content-Length: {}\r\nExpect: 100-continue\r\n", body.len()),
+    );
+    assert_eq!(status(&mut stream), 100);
+    stream.get_mut().write_all(body.as_bytes()).unwrap();
+    // Only an already-running write can keep the second request out of the store.
+    thread::sleep(Duration::from_millis(30));
+    let probe = server.tool("luggage_ingest", input("probe-must-not-run"));
+    assert_eq!(
+        probe["result"]["structuredContent"]["error"]["cause"], "operation_pool_full",
+        "{probe}"
+    );
+    stream
+}
+
+#[test]
+fn shutdown_drains_dispatched_ingestion_and_preserves_its_decision() {
+    for release in [true, false] {
+        let fixture = Fixture::new();
+        let mut server = fixture.start();
+        let db = Connection::open(&fixture.vault).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut stream = start_blocked_write(&server, "during-shutdown");
+        server.signal_term();
+        if release {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while TcpStream::connect_timeout(&server.address, Duration::from_millis(20)).is_ok() {
+                assert!(Instant::now() < deadline, "listener did not stop");
+                thread::yield_now();
+            }
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        server.wait_for_shutdown();
+        if !release {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        let jobs = db
+            .prepare("SELECT id FROM jobs")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        if release {
+            assert_eq!(jobs.len(), 1);
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let reply: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                reply["result"]["structuredContent"]["job_id"], jobs[0],
+                "{response}"
+            );
+        } else {
+            assert!(jobs.is_empty());
+            if let Some((_, body)) = response.split_once("\r\n\r\n") {
+                let reply: Value = serde_json::from_str(body).unwrap();
+                assert_ne!(
+                    reply["error"]["cause"], "mcp_request_rejected",
+                    "{response}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -211,6 +293,93 @@ fn declared_and_chunked_uploads_over_limit_are_refused() {
     }
     stream.get_mut().write_all(b"1\r\nx\r\n").unwrap();
     assert_eq!(status(&mut stream), 413);
+}
+
+#[test]
+fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
+    let fixture = Fixture::new();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let config = fixture.path().join("server.toml");
+    let contents = fs::read_to_string(&config)
+        .unwrap()
+        .replace("127.0.0.1:0", &addr.to_string());
+    fs::write(config, contents).unwrap();
+    drop(reservation);
+
+    let mut child = fixture.command().stderr(Stdio::piped()).spawn().unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err() {
+            assert!(Instant::now() < deadline, "server did not bind");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/mcp");
+        for _ in 0..768 {
+            let response = http
+                .post(&url)
+                .send()
+                .expect("stderr must not block request workers");
+            assert_eq!(response.status(), 401);
+            let _: Value = response.json().unwrap();
+        }
+        let response = http
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("accept", "application/json, text/event-stream")
+            .json(&tool_request("luggage_job", json!({"job_id":"missing"})))
+            .send()
+            .unwrap();
+        let reply: Value = response.json().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "job_not_found"
+        );
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let status = loop {
+        if result.is_err() || Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    result.unwrap();
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "SIGTERM blocked on stderr"
+    );
+}
+
+#[test]
+fn startup_failure_flushes_a_complete_log_event() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path().join("server.toml"),
+        "private-config = 'private-value'",
+    )
+    .unwrap();
+    let output = fixture.command().output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let event: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(event["fields"]["cause"], "invalid_config");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
 }
 
 #[test]

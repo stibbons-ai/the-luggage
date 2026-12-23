@@ -42,11 +42,17 @@ impl Fixture {
         self.root.path()
     }
 
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .args(["serve", "--config"])
+            .arg(self.path().join("server.toml"));
+        command
+    }
+
     pub fn start(&self) -> Server {
-        let mut child = Command::new(BINARY)
-            .arg("serve")
-            .arg("--config")
-            .arg(self.path().join("server.toml"))
+        let mut child = self
+            .command()
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -125,8 +131,7 @@ impl Server {
         .unwrap()
     }
 
-    pub fn terminate(&mut self) {
-        let start = Instant::now();
+    pub fn signal_term(&self) {
         assert!(
             Command::new("/bin/kill")
                 .args(["-TERM", &self.child.id().to_string()])
@@ -134,6 +139,15 @@ impl Server {
                 .unwrap()
                 .success()
         );
+    }
+
+    pub fn terminate(&mut self) {
+        self.signal_term();
+        self.wait_for_shutdown();
+    }
+
+    pub fn wait_for_shutdown(&mut self) {
+        let start = Instant::now();
         loop {
             let remaining = Duration::from_secs(6).saturating_sub(start.elapsed());
             match self.logs.recv_timeout(remaining) {

@@ -282,13 +282,87 @@ mod tests {
             _: &[PreparedSource],
         ) -> Result<AcceptedJob, StoreError> {
             let _ = self.entered.lock().unwrap().take().unwrap().send(());
-            let _ = self.release.lock().unwrap().recv();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
             Err(StoreError::submit(StoreFailure::Other))
         }
 
         fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
             Err(StoreError::read(StoreFailure::NotFound))
         }
+    }
+
+    #[test]
+    fn panicked_writer_is_redacted_attributed_and_releases_slot() {
+        use std::{
+            fs,
+            process::{Command, Stdio},
+            time::Instant,
+        };
+
+        const MARKER: &str = "private-panic-payload";
+        const CASE: &str = "tools::tests::panicked_writer_is_redacted_attributed_and_releases_slot";
+        if std::env::var_os("LUGGAGE_PANIC_TEST_CHILD").is_some() {
+            let _log = crate::server::logging::init();
+            crate::server::install_panic_hook();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let pool = Arc::new(Semaphore::new(1));
+                let error = blocking(&pool, "ingest", Duration::from_secs(1), || {
+                    panic!("{MARKER}")
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(error.effect, EffectStatus::Unknown);
+                let correlation = Uuid::nil();
+                failed(correlation, &error);
+                assert!(pool.try_acquire().is_ok());
+            });
+            return;
+        }
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env("LUGGAGE_PANIC_TEST_CHILD", "1")
+            .stdout(Stdio::null())
+            .stderr(log.reopen().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("worker panic test child did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let log = fs::read_to_string(log.path()).unwrap();
+        assert!(status.success(), "{log}");
+        assert!(!log.contains(MARKER), "{log}");
+        let events: Vec<Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let failures: Vec<_> = events
+            .iter()
+            .map(|event| &event["fields"])
+            .filter(|fields| fields["message"] == "operation_failed")
+            .collect();
+        assert_eq!(failures.len(), 1, "{log}");
+        assert_eq!(failures[0]["correlation_id"], Uuid::nil().to_string());
+        assert_eq!(failures[0]["operation"], "ingest");
+        assert_eq!(failures[0]["effect"], "unknown");
     }
 
     #[tokio::test]
@@ -310,8 +384,15 @@ mod tests {
             })
             .await
         });
-        started.await.unwrap();
-        let error = running.await.unwrap().unwrap_err();
+        timeout(Duration::from_secs(1), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert_eq!(
             (error.code, error.retryability, error.effect),
             (
