@@ -18,7 +18,7 @@ token_file = "/Users/me/.config/luggage/token"
 path = "/Users/me/.config/luggage/vault.sqlite"
 ```
 
-The vault directory must already exist. The server creates a new vault if the file is absent; it refuses foreign files and incompatible vaults. If the vault file is missing but its `-wal`, `-shm` or `-journal` file is still there, the server refuses to start with `orphaned_vault_sidecars` and leaves those files alone: restore the vault file next to them, because they can hold accepted originals. Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` in `server.toml` to the hostnames it forwards.
+The vault directory must already exist. The server creates a new vault if the file is absent; it refuses foreign files and incompatible vaults. If the vault file is missing but its `-wal`, `-shm` or `-journal` file is still there, the server refuses to start with `orphaned_vault_sidecars` and leaves those files alone: restore the vault file next to them, because they can hold accepted originals. Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` in `server.toml` to the hostnames it forwards. Loopback hosts remain allowed for the local CLI.
 
 Save `$HOME/.config/luggage/client.toml`:
 

@@ -2,7 +2,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -11,72 +11,60 @@ use super::support::lookup;
 
 const MARKER: &str = "Private-Marker";
 
-/// Answers every POST on its own connection. `call` is the body of the tool reply without its ID.
-fn peer(init_status: u16, call_status: u16, call: Value, mut exchanges: usize) -> u16 {
+/// Serve exactly one tools/call, with the supplied raw response body.
+fn peer(status: u16, body: String) -> u16 {
+    serve_call(move |_| (status, body))
+}
+
+pub(super) fn serve_call(reply: impl FnOnce(Value) -> (u16, String) + Send + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while exchanges > 0 && Instant::now() < deadline {
-            let stream = match listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(error) => panic!("accept: {error}"),
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut length = 0;
-            let mut line = String::new();
-            while reader.read_line(&mut line).is_ok_and(|size| size > 2) {
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            let mut body = vec![0; length];
-            if reader.read_exact(&mut body).is_err() {
-                continue;
-            }
-            let request = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-            let (status, mut reply) = match request["method"].as_str() {
-                Some("initialize") => (
-                    init_status,
-                    json!({"result": {
-                        "protocolVersion": request["params"]["protocolVersion"],
-                        "capabilities": {},
-                        "serverInfo": {"name": "peer", "version": "1"},
-                    }}),
-                ),
-                Some("tools/call") => (call_status, call.clone()),
-                _ => (202, Value::Null),
-            };
-            if request["method"] == "tools/call" || status == 503 {
-                exchanges -= 1;
-            }
-            let mut text = String::new();
-            if status == 200 {
-                reply["jsonrpc"] = json!("2.0");
-                reply["id"] = request["id"].clone();
-                text = reply.to_string();
-            }
-            let _ = write!(
-                reader.get_mut(),
-                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                text.len()
-            );
-        }
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let request = read_call(&mut reader);
+        assert_eq!(request["id"], 1);
+        let (status, body) = reply(request);
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
     });
     port
+}
+
+pub(super) fn read_call(reader: &mut BufReader<std::net::TcpStream>) -> Value {
+    reader
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("POST "), "{line:?}");
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let call: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(call["method"], "tools/call");
+    assert_eq!(call["params"]["name"], "luggage_job");
+    call
+}
+
+fn envelope(mut reply: Value) -> Value {
+    reply["jsonrpc"] = json!("2.0");
+    reply["id"] = json!(1);
+    reply
 }
 
 fn structured(is_error: bool, value: &Value) -> Value {
@@ -117,16 +105,16 @@ fn without(mut value: Value, parent: &str, field: &str) -> Value {
 fn transport_failures_keep_their_http_status() {
     for (port, code, operation, cause) in [
         (
-            peer(503, 200, Value::Null, 1),
+            peer(503, String::new()),
             "overloaded",
             "http",
             "server_unavailable",
         ),
         (
-            peer(200, 503, Value::Null, 1),
-            "overloaded",
-            "http",
-            "server_unavailable",
+            peer(500, String::new()),
+            "transport_failed",
+            "job",
+            "mcp_transport_failed",
         ),
         (0, "transport_failed", "job", "server_unreachable"),
     ] {
@@ -187,11 +175,24 @@ fn malformed_replies_are_refused_without_echoing_them() {
         .iter()
         .map(|value| structured(false, value))
         .chain(failures.iter().map(|value| structured(true, value)))
-        .chain(failures.iter().map(protocol));
-    for call in calls {
-        let port = peer(200, 200, call.clone(), 2);
+        .chain(failures.iter().map(protocol))
+        .map(envelope)
+        .chain([
+            with(envelope(structured(false, &receipt())), "/id", json!(2)),
+            with(
+                envelope(structured(false, &receipt())),
+                "/jsonrpc",
+                json!("1.0"),
+            ),
+            envelope(json!({"result": MARKER})),
+            envelope(json!({"error": MARKER})),
+        ]);
+    for call in calls
+        .map(|value| value.to_string())
+        .chain([MARKER.to_owned()])
+    {
         for json in [true, false] {
-            let output = lookup(port, json);
+            let output = lookup(peer(200, call.clone()), json);
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -216,9 +217,9 @@ fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
                 {"key": "a", "sha256": hash, "bytes": 3},
             ]),
         );
-        let port = peer(200, 200, structured(false, &reply), 2);
+        let body = envelope(structured(false, &reply)).to_string();
         for json in [true, false] {
-            let output = lookup(port, json);
+            let output = lookup(peer(200, body.clone()), json);
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             if json {
                 let error: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -240,12 +241,13 @@ fn additive_reply_fields_are_dropped() {
     accepted["sources"][0]["later"] = json!(MARKER);
     let mut failed = failure();
     failed["error"]["later"] = json!(MARKER);
-    for (call, exit, expected) in [
-        (structured(false, &accepted), 0, receipt()),
-        (structured(true, &failed), 1, failure()),
-        (protocol(&failed), 1, failure()),
+    for (status, call, exit, expected) in [
+        (200, structured(false, &accepted), 0, receipt()),
+        (200, structured(true, &failed), 1, failure()),
+        (200, protocol(&failed), 1, failure()),
+        (500, protocol(&failed), 1, failure()),
     ] {
-        let output = lookup(peer(200, 200, call, 1), true);
+        let output = lookup(peer(status, envelope(call).to_string()), true);
         assert_eq!(output.status.code(), Some(exit));
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),

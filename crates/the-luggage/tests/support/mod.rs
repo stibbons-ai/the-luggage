@@ -105,11 +105,15 @@ impl Fixture {
 
 /// Looks up a job with the real CLI against the server on `port`.
 pub fn job(port: u16, id: &str, json: bool) -> Output {
+    job_at(&format!("http://127.0.0.1:{port}/mcp"), id, json)
+}
+
+pub fn job_at(url: &str, id: &str, json: bool) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.toml");
     fs::write(
         &config,
-        format!("url='http://127.0.0.1:{port}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
+        format!("url='{url}'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
     )
     .unwrap();
     let mut command = Command::new(BINARY);

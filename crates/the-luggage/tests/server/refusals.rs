@@ -13,8 +13,7 @@ fn refusal(mut stream: BufReader<std::net::TcpStream>) -> (u16, Value) {
     let status = status(&mut stream);
     let mut body = String::new();
     stream.read_to_string(&mut body).unwrap();
-    let mut reply = serde_json::from_str::<Value>(&body).unwrap();
-    (status, reply["error"].take())
+    (status, serde_json::from_str(&body).unwrap())
 }
 
 #[test]
@@ -80,7 +79,8 @@ fn refusals_have_one_matching_event_and_leak_nothing() {
     ] {
         let mut stream = raw(&server, framing);
         stream.get_mut().write_all(body.as_bytes()).unwrap();
-        let (actual, error) = refusal(stream);
+        let (actual, mut reply) = refusal(stream);
+        let error = reply["error"].take();
         assert_eq!(actual, status);
         assert_eq!(error["code"], code);
         assert_eq!(error["cause"], cause);
@@ -113,17 +113,106 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
         })
         .collect::<Vec<_>>();
     let (code, full) = refusal(raw(&server, framing));
-    assert_eq!((code, &full["cause"]), (503, &json!("body_pool_full")));
-    assert_eq!(full["code"], "overloaded");
-    let mut errors = vec![full];
+    assert_eq!(
+        (code, &full["error"]["cause"]),
+        (503, &json!("body_pool_full"))
+    );
+    assert_eq!(full["error"]["code"], "overloaded");
+    let mut errors = vec![full["error"].clone()];
+    let cli = job(server.address.port(), "missing", true);
+    assert_eq!(cli.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), full);
+    errors.push(full["error"].clone());
     server.signal_term();
     for stream in stalled {
-        let (code, stopping) = refusal(stream);
+        let (code, mut reply) = refusal(stream);
+        let stopping = reply["error"].take();
         assert_eq!((code, &stopping["cause"]), (503, &json!("server_stopping")));
         errors.push(stopping);
     }
     server.wait_for_shutdown();
     assert_attributed(&server.seen, &errors);
+}
+
+#[test]
+fn configured_host_is_added_to_defaults() {
+    let fixture = Fixture::new();
+    let path = fixture.path().join("server.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("allowed_hosts = ['luggage.example.com']\n{config}"),
+    )
+    .unwrap();
+    let server = fixture.start();
+    let query = super::support::tool_request("luggage_job", json!({"job_id": "missing"}));
+    let proxy = server
+        .request(Method::POST, "/mcp")
+        .header("host", "luggage.example.com")
+        .json(&query)
+        .send()
+        .unwrap();
+    assert_eq!(proxy.status(), 200);
+    let unlisted = server
+        .request(Method::POST, "/mcp")
+        .header("host", "unlisted.example.com")
+        .json(&query)
+        .send()
+        .unwrap();
+    assert_eq!(unlisted.status(), 403);
+    assert_eq!(
+        unlisted.json::<Value>().unwrap()["error"]["cause"],
+        "mcp_request_rejected"
+    );
+    let cli = job(server.address.port(), "missing", true);
+    assert_eq!(cli.status.code(), Some(1));
+    let body: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "job_not_found");
+}
+
+#[test]
+fn cli_preserves_http_host_refusal() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    // The local CLI only uses loopback hosts. Substitute a proxy Host on the way to the real server.
+    let forwarded = server
+        .request(Method::POST, "/mcp")
+        .header("host", "unlisted.example.com");
+    let (observed, reply) = std::sync::mpsc::channel();
+    let port = super::peer::serve_call(move |call| {
+        let response = forwarded.json(&call).send().unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().unwrap();
+        observed
+            .send((status, serde_json::from_str::<Value>(&body).unwrap()))
+            .unwrap();
+        (status, body)
+    });
+    let cli = job(port, "missing", true);
+    let (status, body) = reply
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(status, 403);
+    assert_eq!(cli.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), body);
+}
+
+#[test]
+fn cli_preserves_wrong_path_refusal() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let response = server
+        .request(Method::POST, "/wrong")
+        .json(&json!({}))
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let cli = super::support::job_at(&format!("http://{}/wrong", server.address), "missing", true);
+    assert_eq!(cli.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        response.json::<Value>().unwrap()
+    );
 }
 
 #[test]

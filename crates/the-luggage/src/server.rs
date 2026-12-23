@@ -150,7 +150,7 @@ fn router<S: IngestionStore + Send + Sync + 'static>(
         .with_max_request_body_bytes(MAX_BODY)
         .enforce_origin_validation();
     if let Some(hosts) = hosts {
-        config = config.with_allowed_hosts(hosts);
+        config.allowed_hosts.extend(hosts);
     }
     let factory = tools.clone();
     let mcp = StreamableHttpService::new(

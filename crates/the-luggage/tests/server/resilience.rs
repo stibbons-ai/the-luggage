@@ -446,14 +446,29 @@ fn startup_failure_flushes_a_complete_log_event() {
 #[test]
 fn cli_times_out_when_the_peer_never_replies() {
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let (stream, _) = peer.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let call = super::peer::read_call(&mut reader);
+        assert_eq!(call["params"]["arguments"]["job_id"], "missing");
+        reader
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    });
     let started = Instant::now();
-    let result = lookup(peer.local_addr().unwrap().port(), true);
-    assert!(started.elapsed() < Duration::from_secs(4), "{result:?}");
-    peer.set_nonblocking(true).unwrap();
-    assert!(peer.accept().is_ok());
+    let result = lookup(port, true);
+    assert!(
+        (Duration::from_secs(12)..Duration::from_millis(14_500)).contains(&started.elapsed()),
+        "{result:?}"
+    );
+    peer.join().unwrap();
     assert_eq!(result.status.code(), Some(1));
     let value = serde_json::from_slice::<Value>(&result.stdout).unwrap();
     assert_eq!(value["error"]["code"], "deadline_exceeded");
+    assert_eq!(value["error"]["cause"], "client_deadline");
     assert_eq!(value["error"]["effect"], "unknown");
 }
 

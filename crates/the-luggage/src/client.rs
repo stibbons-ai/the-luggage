@@ -1,7 +1,6 @@
 mod reply;
 
 use std::{
-    error::Error,
     ffi::OsStr,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -10,17 +9,8 @@ use std::{
 };
 
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability};
-use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, ServiceError,
-    model::CallToolRequestParams,
-    service::ClientInitializeError,
-    transport::{
-        StreamableHttpClientTransport,
-        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
-    },
-};
+use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
-use tokio::time::timeout;
 
 use crate::{config::ClientConfig, wire};
 
@@ -109,87 +99,105 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         .timeout(CALL_DEADLINE)
         .build()
         .map_err(|_| wire::failure(ErrorCode::Internal, "job", "http_client_unavailable"))?;
-    let transport = StreamableHttpClientTransport::with_client(
-        client,
-        StreamableHttpClientTransportConfig::with_uri(config.url.as_str())
-            .auth_header(config.token)
-            .max_json_response_size(MAX_JSON_RESPONSE)
-            .reinit_on_expired_session(false),
-    );
-    let connection = timeout(
-        CONNECT_DEADLINE,
-        ().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize),
-    )
-    .await
-    .map_err(|_| deadline())?;
-    let connection = match connection {
-        Ok(connection) => connection,
-        Err(error) if error.auth_challenge().is_some() => return Err(unauthorized()),
-        Err(ClientInitializeError::JsonRpcError(error)) => return rejected(error, id),
-        // rmcp keeps this error outside `source()`.
-        Err(ClientInitializeError::TransportError { error, .. }) => {
-            return Err(transport_failure(&error));
+    let mut response = client
+        .post(config.url)
+        .bearer_auth(config.token)
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "luggage_job", "arguments": {"job_id": id.as_str()}},
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .map_err(transport_failure)?;
+    let status = response.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            deadline()
+        } else {
+            refusal(status)
         }
-        Err(error) => return Err(transport_failure(&error)),
-    };
-    let args = [("job_id".into(), json!(id.as_str()))]
-        .into_iter()
-        .collect();
-    let result = timeout(
-        CALL_DEADLINE,
-        connection.call_tool(CallToolRequestParams::new("luggage_job").with_arguments(args)),
-    )
-    .await
-    .map_err(|_| deadline())?;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) if error.auth_challenge().is_some() => return Err(unauthorized()),
-        Err(ServiceError::McpError(error)) => return rejected(error, id),
-        Err(ServiceError::Timeout { .. }) => return Err(deadline()),
-        Err(error) => return Err(transport_failure(&error)),
-    };
-    let value = result.structured_content.ok_or_else(invalid_response)?;
-    let success = !result.is_error.unwrap_or(false);
-    let value = if success {
-        reply::receipt(value, id)
-    } else {
-        reply::failure(value, id)
-    };
-    Ok((success, value.ok_or_else(invalid_response)?))
-}
-
-fn rejected(error: rmcp::ErrorData, id: &JobId) -> Result<(bool, Value), DomainError> {
-    let value = error.data.and_then(|value| reply::failure(value, id));
-    Ok((false, value.ok_or_else(invalid_response)?))
-}
-
-fn transport_failure(error: &(dyn Error + 'static)) -> DomainError {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        let request_error = match error.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
-            Some(StreamableHttpError::Client(error)) => Some(error),
-            Some(StreamableHttpError::HttpStatus(error)) if error.status == 503 => {
-                return DomainError::new(
-                    ErrorCode::Overloaded,
-                    "http",
-                    "server_unavailable",
-                    Retryability::Retryable,
-                    EffectStatus::NotApplied,
-                );
-            }
-            _ => error.downcast_ref::<reqwest::Error>(),
-        };
-        if let Some(error) = request_error {
-            if error.is_timeout() {
-                return deadline();
-            }
-            if error.is_connect() {
-                return unavailable("server_unreachable");
-            }
+    })? {
+        if chunk.len() > MAX_JSON_RESPONSE - body.len() {
+            return Err(refusal(status));
         }
-        cause = error.source();
+        body.extend_from_slice(&chunk);
     }
-    unavailable("mcp_transport_failed")
+    let mut value: Value = serde_json::from_slice(&body).map_err(|_| refusal(status))?;
+    if status != StatusCode::OK {
+        if value["jsonrpc"] == "2.0" {
+            value = value
+                .pointer_mut("/error/data")
+                .map(Value::take)
+                .unwrap_or_default();
+        }
+        return reply::failure(value, id)
+            .map(|value| (false, value))
+            .ok_or_else(|| refusal(status));
+    }
+    if value["jsonrpc"] != "2.0" || value["id"] != 1 {
+        return Err(invalid_response());
+    }
+    match (value.get("result"), value.get("error")) {
+        (Some(_), None) => {
+            let result = &mut value["result"];
+            let success = match result.get("isError") {
+                None => true,
+                Some(Value::Bool(is_error)) => !is_error,
+                _ => return Err(invalid_response()),
+            };
+            let data = result
+                .get_mut("structuredContent")
+                .map(Value::take)
+                .ok_or_else(invalid_response)?;
+            let validated = if success {
+                reply::receipt(data, id)
+            } else {
+                reply::failure(data, id)
+            };
+            Ok((success, validated.ok_or_else(invalid_response)?))
+        }
+        (None, Some(_)) => Ok((
+            false,
+            value
+                .pointer_mut("/error/data")
+                .map(Value::take)
+                .and_then(|data| reply::failure(data, id))
+                .ok_or_else(invalid_response)?,
+        )),
+        _ => Err(invalid_response()),
+    }
+}
+
+fn refusal(status: StatusCode) -> DomainError {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        DomainError::new(
+            ErrorCode::Overloaded,
+            "http",
+            "server_unavailable",
+            Retryability::Retryable,
+            EffectStatus::NotApplied,
+        )
+    } else if status.is_server_error() {
+        unavailable("mcp_transport_failed")
+    } else {
+        invalid_response()
+    }
+}
+
+fn transport_failure(error: reqwest::Error) -> DomainError {
+    if error.is_timeout() {
+        deadline()
+    } else if error.is_connect() {
+        unavailable("server_unreachable")
+    } else {
+        unavailable("mcp_transport_failed")
+    }
 }
 
 fn unavailable(cause: &'static str) -> DomainError {
@@ -214,8 +222,4 @@ fn deadline() -> DomainError {
 
 fn invalid_response() -> DomainError {
     wire::failure(ErrorCode::TransportFailed, "job", "invalid_server_response")
-}
-
-fn unauthorized() -> DomainError {
-    wire::failure(ErrorCode::Unauthorized, "http", "invalid_bearer")
 }
