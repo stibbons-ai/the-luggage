@@ -4,7 +4,7 @@
 
 ## Run and configuration
 
-Run started 2026-12-23 18:02:53 UTC on a Mac Studio (`Mac16,9`, Apple M4 Max, 128 GiB) with Ollama 0.40.25. Initial 1/5/15-minute loads: 8.47 / 7.46 / 8.02. Reproduce from the repository root with `cargo run --release --locked --manifest-path spikes/embedding-model/Cargo.toml` after pulling the four tags and checking their digests. Ollama must be running locally and the pinned tokenizer files must be reachable. Every embed request used `truncate: false`; only the server-default context diagnostic omitted explicit `num_ctx` (the smaller of the card and tag limits). [Run metadata](run.json) records the exact tag manifests and pinned card URLs. The harness overwrites the result JSON only after all measurements finish and the tag digests are confirmed unchanged.
+Run started 2026-12-23 18:02:53 UTC on a Mac Studio (`Mac16,9`, Apple M4 Max, 128 GiB) with Ollama 0.40.25. Initial 1/5/15-minute loads: 8.47 / 7.46 / 8.02. Reproduce from the repository root with `cargo run --release --locked --manifest-path spikes/embedding-model/Cargo.toml` after pulling the four tags and checking their digests. Ollama must be running locally and the pinned tokenizer files must be reachable. Every embed request used `truncate: false`; only the server-default context diagnostic omitted explicit `num_ctx` (the smaller of the card and tag limits). [Run metadata](run.json) records the exact tag manifests and pinned card URLs. The harness overwrites its own result JSON only after all measurements finish and the tag digests are confirmed unchanged; it does not write `manual-probes.json`.
 
 | Ollama tag | Served weights / runner | Digest | Upstream license |
 | --- | --- | --- | --- |
@@ -99,11 +99,13 @@ The context probe uses the document prefix and repeated `apple`, calibrated to o
 | Model | Card tokens | Ollama tag metadata | Largest accepted, default | Explicit `num_ctx` | Largest accepted, explicit | Usable on this setup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | EmbeddingGemma 2 | 8,192 | 262,144 | 8,192 | 8,192 | 8,192 | 8,192 |
-| BGE-M3 | 8,192 | 8,192 | 2,048 | 8,192 | 2,048 | 2,048 |
+| BGE-M3 | 8,192 | 8,192 | 2,048 | 8,192 | 2,048 | 8,192 with `num_batch: 8192`; 2,048 with it omitted |
 | Qwen 0.6B | 32,768 | 32,768 | 32,767 | 32,768 | 32,767 | 32,767 |
 | Qwen 4B | 32,768 | 40,960 | 40,959 | 32,768 | 32,767 | 32,767 |
 
-Gemma's default refusal reported 8,193 tokens against 8,192; probing did not allocate the advertised 262,144. BGE's explicit `num_ctx` did not raise its observed limit. Both Qwen variants accepted 32,767 tokens with `num_ctx=32768` and rejected the next token, so 32,767 is the usable ceiling. The 4B server default accepted more than the upstream card limit.
+Gemma's default refusal reported 8,193 tokens against 8,192; probing did not allocate the advertised 262,144. Both Qwen variants accepted 32,767 tokens with `num_ctx=32768` and rejected the next token, so 32,767 is the usable ceiling. The 4B server default accepted more than the upstream card limit.
+
+BGE-M3 hit the batch limit with `num_batch` omitted, even at `num_ctx: 8192`. Setting `num_batch: 8192` as well reached the context limit. To repeat these [manual probes](manual-probes.json), not run by the harness, POST to `/api/embed` with `{"model":"bge-m3:latest","input":"apple apple …","truncate":false,"options":{"num_ctx":8192}}`. Replace `input` with the recorded number of space-separated `apple` words; include `num_batch` in `options` where recorded.
 
 ## Tokenizer audit
 

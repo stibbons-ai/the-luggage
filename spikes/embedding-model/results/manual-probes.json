@@ -1,0 +1,46 @@
+{
+  "date_utc": "2026-12-23T19:32:40Z",
+  "ollama_version": "0.40.25",
+  "repeated_word": "apple",
+  "truncate": false,
+  "bge_m3": {
+    "model": "bge-m3:latest",
+    "digest": "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+    "requests": [
+      {
+        "options": {
+          "num_ctx": 8192
+        },
+        "word_count": 2046,
+        "http_status": 200,
+        "prompt_eval_count": 2048
+      },
+      {
+        "options": {
+          "num_ctx": 8192
+        },
+        "word_count": 2047,
+        "http_status": 413,
+        "error": "the input length exceeds the context length"
+      },
+      {
+        "options": {
+          "num_ctx": 8192,
+          "num_batch": 8192
+        },
+        "word_count": 8190,
+        "http_status": 200,
+        "prompt_eval_count": 8192
+      },
+      {
+        "options": {
+          "num_ctx": 8192,
+          "num_batch": 8192
+        },
+        "word_count": 8191,
+        "http_status": 400,
+        "error": "the input length exceeds the context length"
+      }
+    ]
+  }
+}
