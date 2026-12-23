@@ -1,6 +1,6 @@
 # Validate source-revision workflows before selecting Durare
 
-Status: Proposed amendment in [ADR 0031](0031-use-a-sqlite-ingestion-pipeline.md).
+Status: Proposed amendment in [ADR 0031](0031-use-durare-for-source-revision-workflows.md).
 
 Use one independently recoverable workflow per source revision, grouped by ingestion job, so dispatch order does not determine source identity. Verify completion against the expected revisions. Validate the cost of this granularity in a Luggage-specific spike. Durare is the preferred candidate, not an adopted dependency.
 

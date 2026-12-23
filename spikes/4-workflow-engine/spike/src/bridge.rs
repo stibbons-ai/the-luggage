@@ -1,7 +1,7 @@
 use crate::error;
 use contract::*;
 use qdrant_client::{
-    Qdrant,
+    Qdrant, QdrantError,
     qdrant::{PointStruct, UpsertPointsBuilder},
 };
 use std::{
@@ -11,6 +11,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
+use tonic::Code;
 
 #[derive(Clone)]
 pub struct Bridge(Arc<Semaphore>);
@@ -62,8 +63,16 @@ impl PeerRuntime {
         effect: Effect,
         request: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
+        self.call_with_deadline(self.deadline, effect, request)
+    }
+
+    pub(crate) fn call_with_deadline<T: Send + 'static>(
+        &self,
+        deadline: Duration,
+        effect: Effect,
+        request: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
         let stop = self.stop.clone();
-        let deadline = self.deadline;
         let (send, receive) = mpsc::sync_channel(1);
         let task = self.runtime.as_ref().unwrap().spawn(async move {
             let result = tokio::select! {
@@ -107,19 +116,59 @@ fn peer_error(e: reqwest::Error, effect: Effect) -> Error {
     error(Cause::Unavailable, true, effect)
 }
 
+fn http_status(status: reqwest::StatusCode, effect: Effect) -> Error {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+            error(Cause::Deadline, true, effect)
+        }
+        StatusCode::TOO_MANY_REQUESTS => error(Cause::Unavailable, true, effect),
+        _ if status.is_success() || status.is_server_error() => {
+            error(Cause::Unavailable, true, effect)
+        }
+        _ if status.is_client_error() => error(Cause::Invalid, false, Effect::NotApplied),
+        _ => error(Cause::Unavailable, false, effect),
+    }
+}
+
+fn qdrant_error(e: QdrantError) -> Error {
+    use Effect::{NotApplied, Unknown};
+    let status = match e {
+        QdrantError::ResponseError { status }
+        | QdrantError::ResourceExhaustedError { status, .. } => status,
+        QdrantError::Io(_) => return error(Cause::Unavailable, true, Unknown),
+        _ => return error(Cause::Invalid, false, NotApplied),
+    };
+    match status.code() {
+        Code::DeadlineExceeded => error(Cause::Deadline, true, Unknown),
+        Code::Cancelled => error(Cause::Cancelled, true, Unknown),
+        Code::Unknown
+        | Code::ResourceExhausted
+        | Code::Aborted
+        | Code::Internal
+        | Code::Unavailable => error(Cause::Unavailable, true, Unknown),
+        Code::InvalidArgument
+        | Code::NotFound
+        | Code::AlreadyExists
+        | Code::PermissionDenied
+        | Code::Unauthenticated
+        | Code::FailedPrecondition
+        | Code::OutOfRange
+        | Code::Unimplemented => error(Cause::Invalid, false, NotApplied),
+        _ => error(Cause::Unavailable, false, Unknown),
+    }
+}
+
 impl Embedder for HttpPeer {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let request = self.client.post(&self.url).body(text.to_owned());
         self.runtime.call(Effect::NotApplied, async move {
             let effect = Effect::NotApplied;
-            request
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| peer_error(e, effect))?
-                .json()
-                .await
-                .map_err(|e| peer_error(e, effect))
+            let response = request.send().await.map_err(|e| peer_error(e, effect))?;
+            if !response.status().is_success() {
+                return Err(http_status(response.status(), effect));
+            }
+            response.json().await.map_err(|e| peer_error(e, effect))
         })
     }
 }
@@ -128,12 +177,15 @@ impl VectorStore for HttpPeer {
     fn upsert(&self, points: Vec<Point>) -> Result<()> {
         let request = self.client.post(&self.url).json(&points);
         self.runtime.call(Effect::Unknown, async move {
-            request
+            let response = request
                 .send()
                 .await
-                .and_then(reqwest::Response::error_for_status)
                 .map_err(|e| peer_error(e, Effect::Unknown))?;
-            Ok(())
+            if response.status() == reqwest::StatusCode::NO_CONTENT {
+                Ok(())
+            } else {
+                Err(http_status(response.status(), Effect::Unknown))
+            }
         })
     }
 }
@@ -151,7 +203,7 @@ impl VectorStore for QdrantStore {
             let response = q
                 .upsert_points(UpsertPointsBuilder::new("spike", points).wait(true))
                 .await
-                .map_err(|_| error(Cause::Unavailable, true, Effect::Unknown))?;
+                .map_err(qdrant_error)?;
             match response.result.map(|result| result.status()) {
                 Some(qdrant_client::qdrant::UpdateStatus::Completed) => Ok(()),
                 Some(qdrant_client::qdrant::UpdateStatus::WaitTimeout) => {

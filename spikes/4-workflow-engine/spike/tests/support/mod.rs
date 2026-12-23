@@ -26,16 +26,16 @@ pub const ENGINES: [&str; 2] = ["pipeline", "durare"];
 
 pub fn eventually<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + limit;
-    loop {
-        if let Some(value) = f() {
+    while Instant::now() < deadline {
+        let value = f();
+        if Instant::now() < deadline
+            && let Some(value) = value
+        {
             return value;
         }
-        assert!(
-            Instant::now() < deadline,
-            "condition did not converge in {limit:?}"
-        );
         thread::sleep(Duration::from_millis(12));
     }
+    panic!("condition did not converge in {limit:?}");
 }
 
 struct Process(Child);
@@ -60,6 +60,7 @@ pub struct Builds {
     pub base: PathBuf,
     pub rebuilt: PathBuf,
     pub changed: PathBuf,
+    pub changed_rebuilt: PathBuf,
 }
 
 pub fn builds() -> &'static Builds {
@@ -102,6 +103,7 @@ pub fn builds() -> &'static Builds {
         };
         let rebuilt = compile("rebuilt");
         let changed = compile("changed");
+        let changed_rebuilt = compile("changed-rebuilt");
         let hash = |path: &Path| {
             let out = Command::new("shasum")
                 .args(["-a", "256"])
@@ -116,14 +118,15 @@ pub fn builds() -> &'static Builds {
                 .unwrap()
                 .to_owned()
         };
-        let hashes = [&base, &rebuilt, &changed].map(|p| hash(p));
-        assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), 3);
-        eprintln!("binary SHA-256 (base/rebuilt/changed): {hashes:?}");
+        let hashes = [&base, &rebuilt, &changed, &changed_rebuilt].map(|p| hash(p));
+        assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), 4);
+        eprintln!("binary SHA-256 (base/rebuilt/changed/changed-rebuilt): {hashes:?}");
         Builds {
             _dir: dir,
             base,
             rebuilt,
             changed,
+            changed_rebuilt,
         }
     })
 }
@@ -131,8 +134,10 @@ pub fn builds() -> &'static Builds {
 pub struct Server {
     process: Process,
     events: mpsc::Receiver<String>,
+    diagnostics: mpsc::Receiver<String>,
     pub address: SocketAddr,
     pub version: String,
+    durare: bool,
     client: Client,
 }
 
@@ -163,18 +168,12 @@ impl Server {
                 .env_remove("ALL_PROXY")
                 .env_remove("all_proxy")
                 .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        let stdout = process.0.stdout.take().unwrap();
-        let (send, events) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let events = lines(process.0.stdout.take().unwrap(), false);
+        let diagnostics = lines(process.0.stderr.take().unwrap(), true);
         let ready = receive(&events, |line| line.starts_with("ready "));
         let address = ready.split_whitespace().nth(1).unwrap().parse().unwrap();
         let version = ready.split("version=").nth(1).unwrap().into();
@@ -186,8 +185,10 @@ impl Server {
         Self {
             process,
             events,
+            diagnostics,
             address,
             version,
+            durare: engine == "durare",
             client,
         }
     }
@@ -196,6 +197,10 @@ impl Server {
         receive(&self.events, |line| {
             line.strip_prefix("at ") == Some(marker)
         });
+    }
+
+    pub fn diagnostic(&self, message: &str) {
+        receive(&self.diagnostics, |line| line == message);
     }
 
     pub fn kill(mut self) {
@@ -212,7 +217,9 @@ impl Server {
             0
         );
         assert!(self.process.wait(Duration::from_secs(2)).success());
-        eprintln!("SIGTERM exit: {:?}", start.elapsed());
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        eprintln!("SIGTERM exit: {elapsed:?}");
     }
 
     fn url(&self, path: &str) -> String {
@@ -264,6 +271,21 @@ impl Server {
     }
 }
 
+fn lines(reader: impl std::io::Read + Send + 'static, stderr: bool) -> mpsc::Receiver<String> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if stderr {
+                eprintln!("{line}");
+            }
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receive
+}
+
 fn receive(rx: &mpsc::Receiver<String>, predicate: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + WAIT;
     let mut seen = Vec::new();
@@ -304,6 +326,43 @@ pub fn db(path: &Path) -> Connection {
     c
 }
 
+pub fn workflow_states(path: &Path) -> BTreeMap<String, String> {
+    db(path)
+        .prepare("SELECT workflow_uuid,status FROM workflow_status")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+pub fn successful_workflows(path: &Path, jobs: &[u32], revisions: &[u32]) {
+    let expected: BTreeMap<_, _> = jobs
+        .iter()
+        .map(|id| format!("job-{id}"))
+        .chain(revisions.iter().map(|id| format!("revision-{id}")))
+        .map(|id| (id, "SUCCESS".to_owned()))
+        .collect();
+    eventually(WAIT, || {
+        let actual = workflow_states(path);
+        assert!(
+            actual.keys().all(|id| expected.contains_key(id)),
+            "{actual:?}"
+        );
+        (actual == expected).then_some(())
+    });
+}
+
+pub fn job_ids(path: &Path) -> Vec<u32> {
+    db(path)
+        .prepare("SELECT id FROM jobs ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 pub fn complete(server: &Server, path: &Path, store: &Fake, job: u32, expected: &[u32]) {
     let ids = expected
         .iter()
@@ -317,6 +376,9 @@ pub fn complete(server: &Server, path: &Path, store: &Fake, job: u32, expected: 
     assert_eq!(status.expected, ids);
     assert_eq!(status.indexed, ids);
     assert_eq!(status.lexical, ids);
+    if server.durare {
+        successful_workflows(path, &job_ids(path), expected);
+    }
     let conn = db(path);
     let mut stmt = conn
         .prepare("SELECT id, original, stage FROM revisions ORDER BY id")
@@ -370,7 +432,12 @@ pub fn complete(server: &Server, path: &Path, store: &Fake, job: u32, expected: 
         points.keys().copied().collect::<Vec<_>>(),
         wanted.iter().map(|m| m.0).collect::<Vec<_>>()
     );
-    assert!(points.values().all(|p| p == &SENTINEL));
+    for (id, _, _) in wanted {
+        assert_eq!(
+            points[&id],
+            [SENTINEL[0], SENTINEL[1], SENTINEL[2], id as f32]
+        );
+    }
 }
 
 #[derive(Default)]
@@ -384,13 +451,16 @@ pub struct PeerState {
 pub enum Hold {
     None,
     EmbedFirst,
+    EmbedTwo,
     UpsertFirst,
+    UpsertTwo,
 }
 
 pub struct Fake {
     pub addr: SocketAddr,
     pub state: Arc<PeerState>,
     hold: watch::Sender<Hold>,
+    replies: watch::Sender<Replies>,
     stop: tokio_util::sync::CancellationToken,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -399,6 +469,13 @@ pub struct Fake {
 struct Peer {
     state: Arc<PeerState>,
     hold: watch::Receiver<Hold>,
+    replies: watch::Receiver<Replies>,
+}
+
+struct Replies {
+    malformed: bool,
+    publication: StatusCode,
+    grpc: tonic::Code,
 }
 
 impl Fake {
@@ -410,10 +487,16 @@ impl Fake {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let (hold, rx) = watch::channel(hold);
+        let (replies, reply) = watch::channel(Replies {
+            malformed: false,
+            publication: StatusCode::NO_CONTENT,
+            grpc: tonic::Code::Unavailable,
+        });
         let state = Arc::new(PeerState::default());
         let peer = Peer {
             state: state.clone(),
             hold: rx,
+            replies: reply,
         };
         let stop = tokio_util::sync::CancellationToken::new();
         let cancel = stop.clone();
@@ -424,7 +507,11 @@ impl Fake {
                 .unwrap();
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let router = Router::new().route("/embed", post(embed)).route("/upsert", post(upsert)).with_state(peer);
+                let router = Router::new()
+                    .route("/embed", post(embed))
+                    .route("/upsert", post(upsert))
+                    .route("/qdrant.Points/Upsert", post(grpc_upsert))
+                    .with_state(peer);
                 tokio::select! { _ = cancel.cancelled() => {}, result = axum::serve(listener, router) => result.unwrap() }
             });
         });
@@ -432,23 +519,45 @@ impl Fake {
             addr,
             state,
             hold,
+            replies,
             stop,
             thread: Some(thread),
         }
     }
 
+    pub fn hold(&self, hold: Hold) {
+        self.hold.send_replace(hold);
+    }
+
     pub fn release(&self) {
-        self.hold.send_replace(Hold::None);
+        self.hold(Hold::None);
+    }
+
+    pub fn malformed_embedding(&self) {
+        self.replies.send_modify(|reply| reply.malformed = true);
+    }
+
+    pub fn publication_reply(&self, code: StatusCode) {
+        self.replies.send_modify(|reply| reply.publication = code);
+    }
+
+    pub fn grpc_reply(&self, code: tonic::Code) {
+        self.replies.send_modify(|reply| reply.grpc = code);
     }
 
     pub fn embedding(&self) {
+        self.embedding_for(1);
+    }
+
+    pub fn embedding_for(&self, id: u32) {
+        let expected = format!("{id} verbatim first");
         eventually(WAIT, || {
             self.state
                 .embeds
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|text| text == "1 verbatim first")
+                .any(|text| text == &expected)
                 .then_some(())
         });
     }
@@ -472,29 +581,58 @@ impl Drop for Fake {
     }
 }
 
-async fn embed(State(mut peer): State<Peer>, text: String) -> Json<Vec<f32>> {
-    peer.state.embeds.lock().unwrap().push(text.clone());
-    if text == "1 verbatim first" {
-        peer.hold
-            .wait_for(|h| *h != Hold::EmbedFirst)
-            .await
-            .unwrap();
+async fn embed(State(mut peer): State<Peer>, text: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let first = text == "1 verbatim first";
+    let second = text == "2 verbatim first";
+    let mut words = text.split_whitespace();
+    let revision: u32 = words.next().unwrap().parse().unwrap();
+    assert_eq!(words.next(), Some("verbatim"));
+    let slot = match words.next().unwrap() {
+        "first" => 0,
+        "second" => 1,
+        "third" => 2,
+        unexpected => panic!("unexpected text: {unexpected}"),
+    };
+    peer.state.embeds.lock().unwrap().push(text);
+    peer.hold
+        .wait_for(|h| match h {
+            Hold::EmbedFirst => !first,
+            Hold::EmbedTwo => !first && !second,
+            _ => true,
+        })
+        .await
+        .unwrap();
+    if peer.replies.borrow().malformed {
+        return "not a vector".into_response();
     }
-    Json(SENTINEL.to_vec())
+    let mut vector = SENTINEL.to_vec();
+    vector.push((revision * 10 + slot) as f32);
+    Json(vector).into_response()
 }
 
 async fn upsert(State(mut peer): State<Peer>, Json(points): Json<Vec<Point>>) -> StatusCode {
-    let mut first = false;
+    let code = peer.replies.borrow().publication;
+    if code != StatusCode::NO_CONTENT {
+        return code;
+    }
+    let first = points.iter().any(|point| point.id == 10);
+    let second = points.iter().any(|point| point.id == 20);
     for p in points {
-        first |= p.id == 10;
         *peer.state.writes.lock().unwrap().entry(p.id).or_default() += 1;
         peer.state.points.lock().unwrap().insert(p.id, p.vector);
     }
-    if first {
-        peer.hold
-            .wait_for(|h| *h != Hold::UpsertFirst)
-            .await
-            .unwrap();
-    }
+    peer.hold
+        .wait_for(|h| match h {
+            Hold::UpsertFirst => !first,
+            Hold::UpsertTwo => !first && !second,
+            _ => true,
+        })
+        .await
+        .unwrap();
     StatusCode::NO_CONTENT
+}
+
+async fn grpc_upsert(State(peer): State<Peer>) -> axum::response::Response {
+    tonic::Status::new(peer.replies.borrow().grpc, "fake Qdrant response").into_http()
 }

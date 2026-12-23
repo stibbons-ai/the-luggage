@@ -120,28 +120,32 @@ impl SqliteVault {
     }
 }
 
-impl Vault for SqliteVault {
+pub fn canonical(mut submission: Submission) -> Result<Submission> {
+    let revisions = &mut submission.revisions;
+    revisions.sort_unstable_by_key(|r| r.id);
+    if revisions.is_empty()
+        || revisions
+            .iter()
+            .any(|r| r.original.lines().count() != 3 || r.original.lines().any(str::is_empty))
+        || revisions.windows(2).any(|pair| pair[0].id == pair[1].id)
+    {
+        return Err(error(Cause::Invalid, false, Effect::NotApplied));
+    }
+    Ok(submission)
+}
+
+impl Submit for SqliteVault {
     fn accept(&self, submission: Submission) -> Result<JobId> {
+        let submission = canonical(submission)?;
         let job = submission.request;
         let revisions = &submission.revisions;
-        let mut ids = std::collections::BTreeSet::new();
-        if revisions.is_empty()
-            || revisions
-                .iter()
-                .any(|r| r.original.lines().count() != 3 || r.original.lines().any(str::is_empty))
-            || revisions.iter().any(|r| !ids.insert(r.id))
-        {
-            return Err(error(Cause::Invalid, false, Effect::NotApplied));
-        }
         let conflict = || error(Cause::Conflict, false, Effect::NotApplied);
         self.write("accept.before", "accept.after", |tx| {
             if tx.execute("INSERT OR IGNORE INTO jobs VALUES (?)", [job.0]).map_err(storage)? == 0 {
                 let mut stmt = tx.prepare("SELECT r.id,r.original FROM job_revisions j JOIN revisions r ON r.id=j.revision WHERE j.job=? ORDER BY r.id").map_err(storage)?;
                 let previous = stmt.query_map([job.0], |r| Ok(Revision { id: RevisionId(r.get(0)?), original: r.get(1)? }))
                     .map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
-                let mut proposed: Vec<_> = revisions.iter().collect();
-                proposed.sort_unstable_by_key(|r| r.id);
-                return if previous.iter().eq(proposed) { Ok(()) } else { Err(conflict()) };
+                return if previous == *revisions { Ok(()) } else { Err(conflict()) };
             }
             let due = now_ms();
             for revision in revisions {
@@ -156,7 +160,9 @@ impl Vault for SqliteVault {
         })?;
         Ok(job)
     }
+}
 
+impl Vault for SqliteVault {
     fn read(&self, id: RevisionId) -> Result<Revision> {
         self.connect()?
             .query_row("SELECT original FROM revisions WHERE id=?", [id.0], |r| {
@@ -173,10 +179,11 @@ impl Vault for SqliteVault {
     fn status(&self, job: JobId) -> Result<Status> {
         let conn = self.connect()?;
         let sql = if self.pipeline {
-            "SELECT r.id, r.stage, r.stage = -1, EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
+            "SELECT r.id, r.stage = 3, r.stage = -1, EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
              FROM job_revisions j JOIN revisions r ON r.id=j.revision WHERE j.job=? ORDER BY r.id"
         } else {
-            "SELECT r.id, r.stage, coalesce(w.status IN ('ERROR','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0),
+            "SELECT r.id, coalesce(r.stage = 3 AND w.status = 'SUCCESS',0),
+             r.stage = -1 OR coalesce(w.status IN ('ERROR','CANCELLED','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0),
              EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
              FROM job_revisions j JOIN revisions r ON r.id=j.revision
              LEFT JOIN workflow_status w ON w.workflow_uuid = 'revision-' || r.id WHERE j.job=? ORDER BY r.id"
@@ -186,7 +193,7 @@ impl Vault for SqliteVault {
             .query_map([job.0], |r| {
                 Ok((
                     RevisionId(r.get(0)?),
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(1)?,
                     r.get::<_, bool>(2)?,
                     r.get::<_, bool>(3)?,
                 ))
@@ -199,16 +206,15 @@ impl Vault for SqliteVault {
             failed: vec![],
         };
         for row in rows {
-            let (id, stage, failed, lexical) = row.map_err(storage)?;
+            let (id, indexed, failed, lexical) = row.map_err(storage)?;
             status.expected.push(id);
             if lexical {
                 status.lexical.push(id);
             }
-            if stage == 3 {
-                status.indexed.push(id);
-            }
             if failed {
                 status.failed.push(id);
+            } else if indexed {
+                status.indexed.push(id);
             }
         }
         if status.expected.is_empty() {

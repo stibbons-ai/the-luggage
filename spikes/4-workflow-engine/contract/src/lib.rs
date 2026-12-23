@@ -41,7 +41,7 @@ pub struct Status {
 
 impl Status {
     pub fn complete(&self) -> bool {
-        !self.expected.is_empty() && self.expected == self.indexed
+        self.failed.is_empty() && !self.expected.is_empty() && self.expected == self.indexed
     }
 }
 
@@ -84,8 +84,11 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub trait Vault {
+pub trait Submit {
     fn accept(&self, submission: Submission) -> Result<JobId>;
+}
+
+pub trait Vault {
     fn read(&self, revision: RevisionId) -> Result<Revision>;
     fn status(&self, job: JobId) -> Result<Status>;
     fn search(&self, query: &str) -> Result<Vec<Memory>>;
@@ -100,4 +103,29 @@ pub trait Embedder {
 
 pub trait VectorStore {
     fn upsert(&self, points: Vec<Point>) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_requires_nonempty_exact_set_without_failures() {
+        let first = RevisionId(1.try_into().unwrap());
+        let second = RevisionId(2.try_into().unwrap());
+        let mut status = Status {
+            expected: vec![],
+            lexical: vec![],
+            indexed: vec![],
+            failed: vec![],
+        };
+        assert!(!status.complete());
+        status.expected.push(first);
+        status.indexed.push(second);
+        assert!(!status.complete());
+        status.indexed[0] = first;
+        assert!(status.complete());
+        status.failed.push(first);
+        assert!(!status.complete());
+    }
 }

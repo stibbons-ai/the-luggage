@@ -12,7 +12,7 @@ use axum::{
 };
 use bridge::{Bridge, HttpPeer, PeerRuntime, QdrantStore};
 use contract::*;
-use engines::Ingestion;
+use engines::{DurareSubmit, Ingestion};
 use fault::Fault;
 use std::{future::IntoFuture, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -57,12 +57,9 @@ impl IntoResponse for HttpError {
 
 struct HttpState {
     vault: Arc<dyn Vault + Send + Sync>,
+    submit: Arc<dyn Submit + Send + Sync>,
     bridge: Bridge,
-    engine: Option<DurableEngine>,
-    fault: Fault,
 }
-
-use durare::DurableEngine;
 
 type HttpResult<T> = std::result::Result<Json<T>, HttpError>;
 
@@ -70,21 +67,10 @@ async fn submit(
     State(state): State<Arc<HttpState>>,
     Json(submission): Json<Submission>,
 ) -> HttpResult<JobId> {
-    let vault = state.vault.clone();
-    let revisions = state.engine.as_ref().map(|_| {
-        submission
-            .revisions
-            .iter()
-            .map(|r| r.id)
-            .collect::<Vec<_>>()
-    });
-    let job = state.bridge.run(move || vault.accept(submission)).await?;
-    if let Some((engine, revisions)) = state.engine.as_ref().zip(revisions) {
-        for id in revisions {
-            engines::enqueue(engine, &state.fault, id).await?;
-        }
-    }
-    Ok(Json(job))
+    let port = state.submit.clone();
+    Ok(Json(
+        state.bridge.run(move || port.accept(submission)).await?,
+    ))
 }
 
 async fn status(State(state): State<Arc<HttpState>>, Path(id): Path<JobId>) -> HttpResult<Status> {
@@ -136,15 +122,18 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(400),
     );
     let peer = Arc::new(PeerRuntime::new(stop.clone(), deadline)?);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let http = |url: &str| HttpPeer {
         runtime: peer.clone(),
-        client: reqwest::Client::new(),
+        client: client.clone(),
         url: url.into(),
     };
     let embedder = Box::new(http(get("--embedder").unwrap_or("http://127.0.0.1:9")));
     let store: Box<dyn VectorStore + Send + Sync> = if let Some(url) = get("--qdrant") {
         Box::new(QdrantStore(
-            peer,
+            peer.clone(),
             qdrant_client::Qdrant::from_url(url)
                 .skip_compatibility_check()
                 .build()?,
@@ -168,13 +157,18 @@ fn main() -> anyhow::Result<()> {
         .build()?;
     let result = runtime.block_on(async {
         let mut term = signal(SignalKind::terminate())?;
-        let engine = if pipeline { None } else { Some(engines::start_durare(ingestion.clone(), get("--version").unwrap_or("pinned")).await?) };
+        let engine = if pipeline { None } else { Some(Arc::new(engines::start_durare(ingestion.clone(), get("--version").unwrap_or("pinned")).await?)) };
         let mut dispatcher = pipeline.then(|| tokio::spawn(engines::pipeline(ingestion)));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let state = Arc::new(HttpState { vault: Arc::new(vault), bridge: Bridge::new(4), engine, fault });
-        let app = Router::new().route("/submit", post(submit)).route("/status/{job}", get_route(status)).route("/search", get_route(search)).with_state(state.clone());
-        println!("ready {} rebuilt={} changed={} version={}", listener.local_addr()?, cfg!(feature = "rebuilt"), cfg!(feature = "changed"),
-            state.engine.as_ref().map_or("pipeline", DurableEngine::app_version));
+        let vault = Arc::new(vault);
+        let submit_port: Arc<dyn Submit + Send + Sync> = match &engine {
+            Some(engine) => Arc::new(DurareSubmit { engine: engine.clone(), runtime: peer, fault }),
+            None => vault.clone(),
+        };
+        let state = Arc::new(HttpState { vault, submit: submit_port, bridge: Bridge::new(4) });
+        let app = Router::new().route("/submit", post(submit)).route("/status/{job}", get_route(status)).route("/search", get_route(search)).with_state(state);
+        println!("ready {} rebuilt={} changed={} changed-rebuilt={} version={}", listener.local_addr()?, cfg!(feature = "rebuilt"), cfg!(feature = "changed"), cfg!(feature = "changed-rebuilt"),
+            engine.as_deref().map_or("pipeline", durare::DurableEngine::app_version));
         let mut server = Box::pin(axum::serve(listener, app).into_future());
         let result = tokio::select! {
             result = &mut server => result.map_err(anyhow::Error::from),
@@ -186,7 +180,7 @@ fn main() -> anyhow::Result<()> {
         // In-flight connection tasks, including incomplete request bodies, are not drained.
         drop(server);
         stop.cancel();
-        if let Some(engine) = &state.engine { engine.shutdown(DRAIN).await?; }
+        if let Some(engine) = &engine { engine.shutdown(DRAIN).await?; }
         result
     });
     runtime.shutdown_timeout(DRAIN);

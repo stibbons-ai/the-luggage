@@ -1,8 +1,8 @@
 use crate::{
     Fault, LIMIT, PIPELINE_VERSION,
-    bridge::Bridge,
+    bridge::{Bridge, PeerRuntime},
     error,
-    vault::{SAVE, STAGE, SqliteVault},
+    vault::{SAVE, STAGE, SqliteVault, canonical},
 };
 use contract::*;
 use durare::{DurableContext, DurableEngine, SqliteProvider, WorkflowOptions, WorkflowQueue};
@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 const QUEUE: &str = "ingestion";
 const WORKFLOW: &str = "ingest-revision";
+const JOB: &str = "ingest-job";
+const JOB_QUEUE: &str = "acceptance";
+const CONFLICT: &str = "OriginalConflict";
+const ACCEPT_DEADLINE: Duration = Duration::from_secs(1);
 
 pub(crate) struct Ingestion {
     pub vault: SqliteVault,
@@ -79,6 +83,7 @@ pub async fn start_durare(
         builder.app_version("luggage-v1");
     }
     let patched = version != "unpatched";
+    let jobs = ingestion.clone();
     builder
         .recover_on_launch(true)
         .register_queue(
@@ -87,6 +92,15 @@ pub async fn start_durare(
                 .base_polling_interval(Duration::from_millis(20))
                 .max_polling_interval(Duration::from_millis(100)),
         )
+        .register_queue(
+            WorkflowQueue::new(JOB_QUEUE)
+                .worker_concurrency(1)
+                .base_polling_interval(Duration::from_millis(20))
+                .max_polling_interval(Duration::from_millis(100)),
+        )
+        .register(JOB, move |ctx, submission| {
+            durare_job(ctx, submission, jobs.clone(), patched)
+        })
         .register(WORKFLOW, move |ctx, revision| {
             durare_workflow(ctx, revision, ingestion.clone(), patched)
         });
@@ -95,21 +109,114 @@ pub async fn start_durare(
     Ok(engine)
 }
 
-pub async fn enqueue(engine: &DurableEngine, fault: &Fault, id: RevisionId) -> Result<()> {
-    fault.asynchronous("enqueue.before").await;
-    engine
-        .start::<_, ()>(
+pub(crate) struct DurareSubmit {
+    pub engine: Arc<DurableEngine>,
+    pub runtime: Arc<PeerRuntime>,
+    pub fault: Fault,
+}
+
+impl Submit for DurareSubmit {
+    fn accept(&self, submission: Submission) -> Result<JobId> {
+        let input = canonical(submission)?;
+        let job = input.request;
+        let engine = self.engine.clone();
+        let fault = self.fault.clone();
+        self.runtime
+            .call_with_deadline(ACCEPT_DEADLINE, Effect::Unknown, async move {
+                let input = serde_json::to_value(input).expect("serializable submission");
+                fault.asynchronous("parent.before").await;
+                let handle = engine
+                    .start::<_, JobId>(
+                        JOB,
+                        &input,
+                        WorkflowOptions::with_id(format!("job-{}", job.0)).queue(JOB_QUEUE),
+                    )
+                    .await
+                    .map_err(accept_error)?;
+                fault.asynchronous("parent.after").await;
+                if handle.get_status().await.map_err(accept_error)?.input != input {
+                    return Err(error(Cause::Conflict, false, Effect::NotApplied));
+                }
+                drop(input);
+                handle.result().await.map_err(accept_error)
+            })
+    }
+}
+
+fn accept_error(e: durare::Error) -> Error {
+    if matches!(&e, durare::Error::Portable(p) if p.name == CONFLICT) {
+        return error(Cause::Conflict, false, Effect::NotApplied);
+    }
+    eprintln!("accept: {e}");
+    error(
+        Cause::Storage,
+        e.is_retryable()
+            || matches!(
+                e,
+                durare::Error::RecoveryRequired(_) | durare::Error::ObservationFailed(_)
+            ),
+        Effect::Unknown,
+    )
+}
+
+async fn durare_job(
+    ctx: DurableContext,
+    submission: Submission,
+    app: Arc<Ingestion>,
+    patched: bool,
+) -> durare::Result<JobId> {
+    let fault = &app.vault.fault;
+    let originals = Arc::new(submission.revisions);
+    let job = submission.request;
+    let job_key = i64::from(job.0.get());
+    let input = originals.clone();
+    let marker = fault.clone();
+    ctx.transaction("accept-originals", move |tx| {
+        let input = input.clone();
+        let marker = marker.clone();
+        Box::pin(async move {
+            tx.execute("INSERT INTO jobs VALUES (?)", &durare::params![job_key]).await?;
+            for revision in input.iter() {
+                let rid = i64::from(revision.id.0.get());
+                let n = tx.execute(
+                    "INSERT INTO revisions(id,original,version) VALUES (?,?,1) ON CONFLICT(id) DO NOTHING",
+                    &durare::params![rid, revision.original.as_str()],
+                ).await?;
+                if n == 0 && tx.query_one("SELECT original FROM revisions WHERE id=?", &durare::params![rid])
+                    .await?.get::<String>("original") != revision.original {
+                    return Err(durare::Error::portable(CONFLICT, "revision belongs to different original"));
+                }
+                tx.execute("INSERT INTO job_revisions VALUES (?,?)", &durare::params![job_key, rid]).await?;
+            }
+            marker.asynchronous("accept.before").await;
+            Ok(())
+        })
+    }).await?;
+    fault.asynchronous("accept.after").await;
+
+    if cfg!(feature = "changed") && patched && ctx.patch("verify-job-v2").await? {
+        ctx.transaction("verify-job-v2", move |tx| {
+            Box::pin(async move {
+                tx.query_one("SELECT id FROM jobs WHERE id=?", &durare::params![job_key])
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    }
+
+    for (i, revision) in originals.iter().enumerate() {
+        let id = revision.id;
+        fault.asynchronous(&format!("child.{i}.before")).await;
+        ctx.start_workflow::<_, ()>(
             WORKFLOW,
             id,
             WorkflowOptions::with_id(format!("revision-{}", id.0)).queue(QUEUE),
         )
-        .await
-        .map_err(|e| {
-            eprintln!("enqueue: {e}");
-            error(Cause::Storage, true, Effect::Applied)
-        })?;
-    fault.asynchronous("enqueue.after").await;
-    Ok(())
+        .await?;
+        fault.asynchronous(&format!("child.{i}.after")).await;
+    }
+    Ok(job)
 }
 
 async fn durare_workflow(
@@ -188,29 +295,55 @@ async fn durare_workflow(
                 fault.asynchronous("retry.after").await;
                 attempt = attempt.saturating_add(1);
             }
-            Err(e) => return Err(durare::Error::app(e.to_string())),
+            Err(e) => {
+                durare_stage(&ctx, fault, rid, -1, "fail", "fail.before", "fail.after").await?;
+                return Err(durare::Error::app(e.to_string()));
+            }
         }
     }
     fault.asynchronous("publish.after").await;
+    durare_stage(
+        &ctx,
+        fault,
+        rid,
+        3,
+        "indexed",
+        "indexed.before",
+        "indexed.after",
+    )
+    .await?;
+    fault.asynchronous("terminal.before").await;
+    Ok(())
+}
+
+async fn durare_stage(
+    ctx: &DurableContext,
+    fault: &Fault,
+    rid: i64,
+    stage: i64,
+    name: &'static str,
+    before: &'static str,
+    after: &'static str,
+) -> durare::Result<()> {
     let marker = fault.clone();
-    ctx.transaction("indexed", move |tx| {
+    ctx.transaction(name, move |tx| {
         let marker = marker.clone();
         Box::pin(async move {
-            tx.execute(STAGE, &durare::params![3_i64, rid]).await?;
-            marker.asynchronous("indexed.before").await;
+            tx.execute(STAGE, &durare::params![stage, rid]).await?;
+            marker.asynchronous(before).await;
             Ok(())
         })
     })
     .await?;
-    fault.asynchronous("indexed.after").await;
-    fault.asynchronous("terminal.before").await;
+    fault.asynchronous(after).await;
     Ok(())
 }
 
 pub async fn pipeline(app: Arc<Ingestion>) -> anyhow::Result<()> {
     let mut active = BTreeSet::new();
-    let mut tasks = JoinSet::new();
+    let mut tasks = JoinSet::<(RevisionId, Result<()>)>::new();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
@@ -218,13 +351,21 @@ pub async fn pipeline(app: Arc<Ingestion>) -> anyhow::Result<()> {
             Some(outcome) = tasks.join_next() => {
                 let (id, result) = outcome?;
                 active.remove(&id);
-                if let Err(e) = result { eprintln!("pipeline: {e}"); }
+                if let Err(e) = result { eprintln!("pipeline revision {}: could not persist outcome: {e}", id.0); }
             }
             _ = tick.tick(), if active.len() < LIMIT => {
                 let vault = app.vault.clone();
-                // Fetch at most LIMIT rows including claims owned by this single dispatcher.
-                for (id, stage, version, attempts) in app.bridge.run(move || vault.due(LIMIT)).await? {
-                    if !active.insert(id) { continue; }
+                let rows = match app.bridge.run(move || vault.due(LIMIT)).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        eprintln!("pipeline could not read due revisions: {e}");
+                        continue;
+                    }
+                };
+                for (id, stage, version, attempts) in rows {
+                    if active.contains(&id) { continue; }
+                    if active.len() == LIMIT { break; }
+                    active.insert(id);
                     let app = app.clone();
                     tasks.spawn(async move {
                         let task = app.clone();
@@ -250,18 +391,30 @@ fn pipeline_step(
     attempts: u32,
 ) -> Result<()> {
     let vault = &app.vault;
-    match (stage, version) {
-        (_, version) if version > PIPELINE_VERSION => vault.fail(id),
-        (0, _) => vault.save_memories(id, &extract(vault.read(id)?)),
+    if version > PIPELINE_VERSION {
+        eprintln!(
+            "pipeline revision {}: unsupported stage version {version}",
+            id.0
+        );
+        return vault.fail(id);
+    }
+    let outcome = match (stage, version) {
+        (0, _) => vault
+            .read(id)
+            .and_then(|revision| vault.save_memories(id, &extract(revision))),
         (1, 2) => vault.check_source(id),
-        (1 | 4, _) => match app.publish(id) {
-            Ok(()) => vault.record_publication(id),
-            Err(_) if app.stop.is_cancelled() => Ok(()),
-            // All upserts use stable point IDs, so unknown acknowledgements are replayable.
-            Err(e) if e.retryable => vault.retry(id, backoff(attempts)),
-            Err(_) => vault.fail(id),
-        },
+        (1 | 4, _) => app.publish(id).and_then(|()| vault.record_publication(id)),
         (2, _) => vault.mark_indexed(id),
         _ => unreachable!("dispatcher selects due work only"),
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(_) if app.stop.is_cancelled() => Ok(()),
+        // All upserts use stable point IDs, so unknown acknowledgements are replayable.
+        Err(e) if e.retryable => vault.retry(id, backoff(attempts)),
+        Err(e) => {
+            eprintln!("pipeline revision {}: {e}", id.0);
+            vault.fail(id)
+        }
     }
 }
