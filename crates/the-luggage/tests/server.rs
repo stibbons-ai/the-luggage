@@ -151,6 +151,63 @@ fn bearer_is_required_on_every_path_before_body_read() {
 }
 
 #[test]
+fn tools_list_exposes_both_input_schemas() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let reply: Value = server
+        .post(
+            "/mcp",
+            Some(&format!("Bearer {TOKEN}")),
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        )
+        .json()
+        .unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    let schemas = tools
+        .iter()
+        .map(|tool| (tool["name"].as_str().unwrap(), &tool["inputSchema"]))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        *schemas["luggage_ingest"],
+        json!({
+            "type":"object", "required":["request_id","sources"], "additionalProperties":false,
+            "properties":{
+                "request_id":{"type":"string"},
+                "sources":{"type":"array","minItems":1,"items":{
+                    "type":"object","required":["key","content"],"additionalProperties":false,
+                    "properties":{"key":{"type":"string"},"content":{"type":"string"}}
+                }}
+            }
+        })
+    );
+    assert_eq!(
+        *schemas["luggage_job"],
+        json!({
+            "type":"object","required":["job_id"],"additionalProperties":false,
+            "properties":{"job_id":{"type":"string"}}
+        })
+    );
+}
+
+#[test]
+fn server_accepts_original_above_sdk_default_body_limit() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let bytes = 4 * 1024 * 1024 + 1;
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id":"large-original",
+            "sources":[{"key":"large","content":"x".repeat(bytes)}]
+        }),
+    );
+    let receipt = &reply["result"]["structuredContent"];
+    assert_eq!(receipt["state"], "accepted", "{reply}");
+    assert_eq!(receipt["sources"][0]["bytes"], bytes);
+}
+
+#[test]
 fn mcp_replay_conflict_and_validation_have_safe_attribution() {
     let fixture = Fixture::new();
     let server = fixture.start();
