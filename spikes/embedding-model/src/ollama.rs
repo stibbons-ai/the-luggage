@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{error::Error, time::Duration};
+use std::{error::Error, num::NonZeroUsize, time::Duration};
 
 pub type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 const ORIGIN: &str = "http://localhost:11434";
@@ -81,8 +81,11 @@ impl Error for HttpFailure {}
 
 impl HttpFailure {
     pub fn is_context_overflow(&self) -> bool {
-        self.status == 413
-            || (self.status == 400 && self.message.to_ascii_lowercase().contains("context length"))
+        matches!(self.status, 400 | 413)
+            && self
+                .message
+                .to_ascii_lowercase()
+                .contains("exceeds the context length")
     }
 }
 
@@ -118,7 +121,56 @@ fn selected_tags(response: Value) -> Result<Vec<Tag>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MODELS, json, selected_tags};
+    use super::{Embed, HttpFailure, MODELS, json, selected_tags};
+
+    #[test]
+    fn only_explicit_context_errors_count_as_overflow() {
+        for (status, message, expected) in [
+            (
+                400,
+                r#"{"error":"the input length exceeds the context length"}"#,
+                true,
+            ),
+            (
+                413,
+                r#"{"error":"the input length (8193 tokens) exceeds the context length (8192)"}"#,
+                true,
+            ),
+            (413, r#"{"error":"request body too large"}"#, false),
+        ] {
+            let error = HttpFailure {
+                status,
+                message: message.to_owned(),
+            };
+            assert_eq!(error.is_context_overflow(), expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn embedding_response_requires_a_positive_token_count() {
+        let missing = json!({"embeddings": [[1.0]]});
+        let zero = json!({"embeddings": [[1.0]], "prompt_eval_count": 0});
+        let valid = json!({"embeddings": [[1.0]], "prompt_eval_count": 1});
+        assert!(
+            serde_json::from_value::<Embed>(missing)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field `prompt_eval_count`")
+        );
+        assert!(
+            serde_json::from_value::<Embed>(zero)
+                .unwrap_err()
+                .to_string()
+                .contains("nonzero usize")
+        );
+        assert_eq!(
+            serde_json::from_value::<Embed>(valid)
+                .unwrap()
+                .prompt_eval_count
+                .get(),
+            1
+        );
+    }
 
     #[test]
     fn unrelated_installed_models_need_not_report_embedding_context() {
@@ -135,11 +187,10 @@ mod tests {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Embed {
     pub embeddings: Vec<Vec<f32>>,
-    #[serde(default)]
-    pub prompt_eval_count: usize,
+    pub prompt_eval_count: NonZeroUsize,
     #[serde(default)]
     pub load_duration: u64,
 }

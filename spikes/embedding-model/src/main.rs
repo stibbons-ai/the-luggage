@@ -19,6 +19,9 @@ use std::{
 
 const RESULTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/results");
 const BATCH: usize = 16;
+const MEMORIES_PER_LONG_DOCUMENT: usize = 15;
+// Cover the 40,960-token default observed on Qwen 4B, without probing Gemma's 262K tag value.
+const DEFAULT_PROBE_LIMIT: usize = 40_960 + 16;
 const REPEATS: usize = 3;
 const LATENCY_QUERIES: usize = 12;
 
@@ -64,10 +67,15 @@ struct Quality<'a> {
     queries: Vec<QueryResult<'a>>,
 }
 
-fn collect_vectors(client: &Ollama, model: Model, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+fn collect_vectors(
+    client: &Ollama,
+    model: Model,
+    num_ctx: usize,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>> {
     let mut vectors = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH) {
-        vectors.extend(client.embed(model, batch, None)?.embeddings);
+        vectors.extend(client.embed(model, batch, Some(num_ctx))?.embeddings);
     }
     Ok(vectors)
 }
@@ -75,13 +83,14 @@ fn collect_vectors(client: &Ollama, model: Model, texts: &[String]) -> Result<Ve
 fn quality<'a>(
     client: &Ollama,
     model: Model,
+    num_ctx: usize,
     memories: &'a [Memory],
     queries: &'a [Query],
     docs: &[String],
     questions: &[String],
 ) -> Result<Quality<'a>> {
-    let doc_vectors = collect_vectors(client, model, docs)?;
-    let query_vectors = collect_vectors(client, model, questions)?;
+    let doc_vectors = collect_vectors(client, model, num_ctx, docs)?;
+    let query_vectors = collect_vectors(client, model, num_ctx, questions)?;
     let dimensions = doc_vectors[0].len();
     if doc_vectors
         .iter()
@@ -174,54 +183,62 @@ struct Timing {
     ollama_load_ns: u64,
 }
 
-fn timed(client: &Ollama, model: Model, texts: &[String]) -> Result<Timing> {
+fn timed(client: &Ollama, model: Model, num_ctx: usize, texts: &[String]) -> Result<Timing> {
     let start = Instant::now();
-    let response = client.embed(model, texts, None)?;
+    let response = client.embed(model, texts, Some(num_ctx))?;
     Ok(Timing {
         seconds: start.elapsed().as_secs_f64(),
         count: texts.len(),
-        ollama_tokens: response.prompt_eval_count,
+        ollama_tokens: response.prompt_eval_count.get(),
         ollama_load_ns: response.load_duration,
     })
+}
+
+fn document_throughput(
+    client: &Ollama,
+    model: Model,
+    num_ctx: usize,
+    docs: &[String],
+    batch_size: usize,
+) -> Result<Value> {
+    let warmup = timed(client, model, num_ctx, &docs[..batch_size])?;
+    let batches = docs
+        .chunks(batch_size)
+        .map(|batch| timed(client, model, num_ctx, batch))
+        .collect::<Result<Vec<_>>>()?;
+    let seconds: f64 = batches.iter().map(|b| b.seconds).sum();
+    let tokens: usize = batches.iter().map(|b| b.ollama_tokens).sum();
+    Ok(json!({
+        "warmup": warmup, "batches": batches,
+        "texts_per_second": docs.len() as f64 / seconds, "tokens_per_second": tokens as f64 / seconds,
+    }))
 }
 
 fn throughput(
     client: &Ollama,
     model: Model,
+    num_ctx: usize,
     repeat: usize,
     docs: &[String],
+    long_docs: &[String],
     questions: &[String],
 ) -> Result<Value> {
     let before = output("sysctl", &["-n", "vm.loadavg"])?;
-    let warmed = timed(client, model, &docs[..BATCH])?;
-    let batches = docs
-        .chunks(BATCH)
-        .map(|batch| timed(client, model, batch))
-        .collect::<Result<Vec<_>>>()?;
-    let seconds: f64 = batches.iter().map(|b| b.seconds).sum();
-    let tokens: usize = batches.iter().map(|b| b.ollama_tokens).sum();
-    if tokens == 0 {
-        return Err(format!(
-            "{}: no document token counts in throughput response",
-            model.tag
-        )
-        .into());
-    }
+    let short = document_throughput(client, model, num_ctx, docs, BATCH)?;
+    let long = document_throughput(client, model, num_ctx, long_docs, long_docs.len())?;
     let query_samples = questions
         .iter()
         .step_by(questions.len() / LATENCY_QUERIES)
-        .map(|q| timed(client, model, std::slice::from_ref(q)))
+        .map(|q| timed(client, model, num_ctx, std::slice::from_ref(q)))
         .collect::<Result<Vec<_>>>()?;
     let after = output("sysctl", &["-n", "vm.loadavg"])?;
     Ok(json!({
         "model": model.tag, "repeat": repeat, "load_before": before, "load_after": after,
-        "warmup": warmed, "document_batches": batches, "query_samples": query_samples,
-        "document_texts_per_second": docs.len() as f64 / seconds, "document_tokens_per_second": tokens as f64 / seconds,
+        "short": short, "long": long, "query_samples": query_samples,
     }))
 }
 
 fn main() -> Result<()> {
-    fs::create_dir_all(RESULTS)?;
     let (memories, queries) = corpus::load()?;
     let client = Ollama::new();
     let tags = client.tags()?;
@@ -233,22 +250,22 @@ fn main() -> Result<()> {
                 .ok_or_else(|| format!("{}: model is not pulled", model.tag))
         })
         .collect::<std::result::Result<_, _>>()?;
-    save(
-        "run.json",
-        &json!({
+    let num_ctx: [usize; MODELS.len()] =
+        std::array::from_fn(|i| tags[i].details.context_length.min(MODELS[i].card_context));
+    let run = json!({
             "started_utc": output("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])?,
             "machine": output("sysctl", &["-n", "hw.model"])?,
             "cpu": output("sysctl", &["-n", "machdep.cpu.brand_string"])?,
             "memory_bytes": output("sysctl", &["-n", "hw.memsize"])?.parse::<u64>()?,
             "load_average": output("sysctl", &["-n", "vm.loadavg"])?,
             "ollama": client.version()?, "served_tags": tags,
-            "configuration": MODELS.iter().map(|model| json!({"model": model, "card_url": model.file_url("README.md")})).collect::<Vec<_>>(),
+            "configuration": MODELS.iter().zip(num_ctx).map(|(model, num_ctx)| json!({"model": model, "card_url": model.file_url("README.md"), "num_ctx": num_ctx})).collect::<Vec<_>>(),
             "memories": memories.len(), "queries": queries.len(), "batch_size": BATCH,
+            "memories_per_long_document": MEMORIES_PER_LONG_DOCUMENT,
             "throughput_repeats": REPEATS, "query_samples_per_repeat": LATENCY_QUERIES,
             "bootstrap_draws": metrics::BOOTSTRAP_DRAWS, "bootstrap_seed": metrics::BOOTSTRAP_SEED,
             "truncate": false,
-        }),
-    )?;
+    });
 
     let inputs = MODELS.map(|model| {
         let docs = memories
@@ -259,67 +276,84 @@ fn main() -> Result<()> {
             .iter()
             .map(|q| format!("{}{}", model.query_prefix, q.text))
             .collect::<Vec<_>>();
-        (docs, questions)
+        let long_docs = memories
+            .chunks(MEMORIES_PER_LONG_DOCUMENT)
+            .map(|chunk| {
+                let mut text = format!("{}{}", model.document_prefix, chunk[0].text);
+                for memory in &chunk[1..] {
+                    text.push_str("\n\n");
+                    text.push_str(&memory.text);
+                }
+                text
+            })
+            .collect::<Vec<_>>();
+        (docs, long_docs, questions)
     });
 
     let mut quality_results = Vec::new();
-    for (model, (docs, questions)) in MODELS.into_iter().zip(&inputs) {
+    for ((model, num_ctx), (docs, _, questions)) in MODELS.into_iter().zip(num_ctx).zip(&inputs) {
         eprintln!("Quality: {}", model.tag);
         quality_results.push(quality(
-            &client, model, &memories, &queries, docs, questions,
+            &client, model, num_ctx, &memories, &queries, docs, questions,
         )?);
     }
-    save(
-        "quality.json",
-        &json!({"models": quality_results, "paired_bootstrap": intervals(&quality_results)}),
-    )?;
+    let paired_bootstrap = intervals(&quality_results);
 
     let mut timings = Vec::new();
     for round in 0..REPEATS {
         for offset in 0..MODELS.len() {
             let index = (round + offset) % MODELS.len();
             let model = MODELS[index];
-            let (docs, questions) = &inputs[index];
+            let (docs, long_docs, questions) = &inputs[index];
             eprintln!("Throughput: {} repeat {}", model.tag, round + 1);
-            timings.push(throughput(&client, model, round + 1, docs, questions)?);
+            timings.push(throughput(
+                &client,
+                model,
+                num_ctx[index],
+                round + 1,
+                docs,
+                long_docs,
+                questions,
+            )?);
         }
     }
-    save("throughput.json", &timings)?;
 
     let mut token_counts = Vec::new();
-    for (model, (docs, questions)) in MODELS.into_iter().zip(&inputs) {
+    let mut long_document_counts = BTreeMap::new();
+    for ((model, num_ctx), (docs, long_docs, questions)) in
+        MODELS.into_iter().zip(num_ctx).zip(&inputs)
+    {
+        let counts = long_docs
+            .iter()
+            .map(|text| {
+                Ok(client
+                    .embed(model, std::slice::from_ref(text), Some(num_ctx))?
+                    .prompt_eval_count
+                    .get())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        long_document_counts.insert(model.tag, counts);
         eprintln!("Tokenizer audit: {}", model.tag);
         token_counts.push(probes::tokenizer_audit(
             &client,
             model,
+            num_ctx,
             memories.iter().map(|m| m.id.as_str()).zip(docs),
             queries.iter().map(|q| q.id.as_str()).zip(questions),
         )?);
     }
-    save("token-counts.json", &token_counts)?;
 
     let mut contexts = Vec::new();
-    for (model, tag) in MODELS.into_iter().zip(&tags) {
-        let manifest_limit = tag.details.context_length;
-        // Don't exercise a 262K MLX metadata value on a shared host when the card supports only 8K.
-        let explicit = if tag.details.runner == "mlx" {
-            model.card_context
-        } else {
-            manifest_limit
-        };
-        let ceiling = explicit + 16;
+    for (model, explicit) in MODELS.into_iter().zip(num_ctx) {
         eprintln!("Context: {} server default", model.tag);
-        let default = probes::context(&client, model, ceiling, None)?;
+        let default = probes::context(&client, model, DEFAULT_PROBE_LIMIT, None)?;
         eprintln!("Context: {} explicit num_ctx={explicit}", model.tag);
-        let configured = probes::context(&client, model, ceiling, Some(explicit))?;
-        let accepted = configured["largest_accepted_tokens"]
-            .as_u64()
-            .ok_or("missing context result")?;
+        let configured = probes::context(&client, model, explicit + 16, Some(explicit))?;
+        let accepted = configured.largest_accepted_tokens;
         contexts.push(
             json!({"model": model.tag, "default": default, "explicit": configured,
-            "usable_with_explicit_num_ctx": accepted.min(model.card_context as u64)}),
+            "usable_with_explicit_num_ctx": accepted.min(explicit)}),
         );
-        save("context.json", &contexts)?;
     }
     let after = client.tags()?;
     for tag in tags {
@@ -330,6 +364,18 @@ fn main() -> Result<()> {
             return Err(format!("{}: tag digest changed during the run", tag.name).into());
         }
     }
+    fs::create_dir_all(RESULTS)?;
+    save("run.json", &run)?;
+    save(
+        "quality.json",
+        &json!({"models": quality_results, "paired_bootstrap": paired_bootstrap}),
+    )?;
+    save(
+        "throughput.json",
+        &json!({"repeats": timings, "long_document_tokens_by_input": long_document_counts}),
+    )?;
+    save("token-counts.json", &token_counts)?;
+    save("context.json", &contexts)?;
     Ok(())
 }
 
