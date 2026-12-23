@@ -1,1802 +1,2094 @@
-[
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 303958,
-        "ollama_tokens": 617,
-        "seconds": 0.072840209
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 299458,
-        "ollama_tokens": 566,
-        "seconds": 0.060819459
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 271459,
-        "ollama_tokens": 563,
-        "seconds": 0.065813334
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 263208,
-        "ollama_tokens": 554,
-        "seconds": 0.051667125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 266625,
-        "ollama_tokens": 559,
-        "seconds": 0.057578458
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 277458,
-        "ollama_tokens": 548,
-        "seconds": 0.067897333
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 323250,
-        "ollama_tokens": 566,
-        "seconds": 0.063620416
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 261125,
-        "ollama_tokens": 592,
-        "seconds": 0.060927167
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 277167,
-        "ollama_tokens": 555,
-        "seconds": 0.062668375
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 256833,
-        "ollama_tokens": 194,
-        "seconds": 0.028496042
-      }
+{
+  "long_document_tokens_by_input": {
+    "bge-m3:latest": [
+      537,
+      474,
+      459,
+      465,
+      478,
+      470,
+      475,
+      471,
+      506,
+      445
     ],
-    "document_texts_per_second": 253.23810585608766,
-    "document_tokens_per_second": 8971.381963461665,
-    "load_after": "{ 8.48 9.58 12.04 }",
-    "load_before": "{ 8.48 9.58 12.04 }",
-    "model": "embeddinggemma-2:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 267625,
-        "ollama_tokens": 30,
-        "seconds": 0.008650292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 256291,
-        "ollama_tokens": 30,
-        "seconds": 0.008548083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 203125,
-        "ollama_tokens": 24,
-        "seconds": 0.00760075
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 221708,
-        "ollama_tokens": 29,
-        "seconds": 0.008260458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 202208,
-        "ollama_tokens": 25,
-        "seconds": 0.007924916
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 541000,
-        "ollama_tokens": 34,
-        "seconds": 0.008760917
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 204250,
-        "ollama_tokens": 26,
-        "seconds": 0.008215417
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 210250,
-        "ollama_tokens": 33,
-        "seconds": 0.008461042
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 223208,
-        "ollama_tokens": 20,
-        "seconds": 0.007924583
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 207917,
-        "ollama_tokens": 30,
-        "seconds": 0.008341333
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 211875,
-        "ollama_tokens": 26,
-        "seconds": 0.008341125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 238833,
-        "ollama_tokens": 29,
-        "seconds": 0.008901584
-      }
+    "embeddinggemma-2:latest": [
+      487,
+      425,
+      425,
+      423,
+      435,
+      416,
+      429,
+      429,
+      466,
+      400
     ],
-    "repeat": 1,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 351125,
-      "ollama_tokens": 617,
-      "seconds": 0.117529375
-    }
+    "qwen3-embedding:0.6b": [
+      493,
+      453,
+      451,
+      429,
+      452,
+      433,
+      453,
+      446,
+      474,
+      411
+    ],
+    "qwen3-embedding:4b": [
+      493,
+      453,
+      451,
+      429,
+      452,
+      433,
+      453,
+      446,
+      474,
+      411
+    ]
   },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 455084,
-        "ollama_tokens": 596,
-        "seconds": 0.196229791
+  "repeats": [
+    {
+      "load_after": "{ 16.04 9.83 8.48 }",
+      "load_before": "{ 16.04 9.83 8.48 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 586917,
+            "ollama_tokens": 4335,
+            "seconds": 0.167633459
+          }
+        ],
+        "texts_per_second": 59.65396204107439,
+        "tokens_per_second": 25859.992544805747,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 337125,
+          "ollama_tokens": 4335,
+          "seconds": 0.181261917
+        }
       },
-      {
-        "count": 16,
-        "ollama_load_ns": 418542,
-        "ollama_tokens": 542,
-        "seconds": 0.198023667
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 398458,
-        "ollama_tokens": 527,
-        "seconds": 0.188757917
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 367750,
-        "ollama_tokens": 522,
-        "seconds": 0.194191875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 387875,
-        "ollama_tokens": 538,
-        "seconds": 0.20163075
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 383375,
-        "ollama_tokens": 535,
-        "seconds": 0.19889075
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 389916,
-        "ollama_tokens": 526,
-        "seconds": 0.191017209
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 402125,
-        "ollama_tokens": 567,
-        "seconds": 0.196020708
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 436417,
-        "ollama_tokens": 521,
-        "seconds": 0.199272708
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 395875,
-        "ollama_tokens": 186,
-        "seconds": 0.078295167
+      "model": "embeddinggemma-2:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 1552083,
+          "ollama_tokens": 30,
+          "seconds": 0.010886375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 612583,
+          "ollama_tokens": 30,
+          "seconds": 0.013345291
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 627208,
+          "ollama_tokens": 24,
+          "seconds": 0.007887
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 350375,
+          "ollama_tokens": 29,
+          "seconds": 0.007916917
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 748667,
+          "ollama_tokens": 25,
+          "seconds": 0.008116375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 572166,
+          "ollama_tokens": 34,
+          "seconds": 0.008342416
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 438125,
+          "ollama_tokens": 26,
+          "seconds": 0.007957459
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 234667,
+          "ollama_tokens": 33,
+          "seconds": 0.007995
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 337584,
+          "ollama_tokens": 20,
+          "seconds": 0.007596167
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 322416,
+          "ollama_tokens": 30,
+          "seconds": 0.008200667
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 497291,
+          "ollama_tokens": 26,
+          "seconds": 0.007860833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 277000,
+          "ollama_tokens": 29,
+          "seconds": 0.008384834
+        }
+      ],
+      "repeat": 1,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 310833,
+            "ollama_tokens": 617,
+            "seconds": 0.094486209
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 300042,
+            "ollama_tokens": 566,
+            "seconds": 0.054879834
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 294041,
+            "ollama_tokens": 563,
+            "seconds": 0.055595417
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 308583,
+            "ollama_tokens": 554,
+            "seconds": 0.06305675
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 257167,
+            "ollama_tokens": 559,
+            "seconds": 0.060912167
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 264958,
+            "ollama_tokens": 548,
+            "seconds": 0.060685125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 302000,
+            "ollama_tokens": 566,
+            "seconds": 0.065554541
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 271791,
+            "ollama_tokens": 592,
+            "seconds": 0.064064083
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 295750,
+            "ollama_tokens": 555,
+            "seconds": 0.055008542
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 248792,
+            "ollama_tokens": 194,
+            "seconds": 0.02337675
+          }
+        ],
+        "texts_per_second": 250.99586037882054,
+        "tokens_per_second": 8891.946680353682,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 397875,
+          "ollama_tokens": 617,
+          "seconds": 0.074937959
+        }
       }
-    ],
-    "document_texts_per_second": 81.41861440193179,
-    "document_tokens_per_second": 2746.521259158499,
-    "load_after": "{ 8.12 9.49 11.99 }",
-    "load_before": "{ 8.48 9.58 12.04 }",
-    "model": "bge-m3:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 378709,
-        "ollama_tokens": 25,
-        "seconds": 0.01410075
+    },
+    {
+      "load_after": "{ 15.63 9.85 8.49 }",
+      "load_before": "{ 16.04 9.83 8.48 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 450584,
+            "ollama_tokens": 4780,
+            "seconds": 0.3796765
+          }
+        ],
+        "texts_per_second": 26.338211609093534,
+        "tokens_per_second": 12589.66514914671,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 498792,
+          "ollama_tokens": 4780,
+          "seconds": 0.381546666
+        }
       },
-      {
-        "count": 1,
-        "ollama_load_ns": 370541,
-        "ollama_tokens": 23,
-        "seconds": 0.014422375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 467666,
-        "ollama_tokens": 21,
-        "seconds": 0.014774959
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 480083,
-        "ollama_tokens": 24,
-        "seconds": 0.015337417
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 428416,
-        "ollama_tokens": 20,
-        "seconds": 0.015811292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 337875,
-        "ollama_tokens": 25,
-        "seconds": 0.013902167
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 335041,
-        "ollama_tokens": 20,
-        "seconds": 0.013153708
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 278375,
-        "ollama_tokens": 27,
-        "seconds": 0.013884584
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 338875,
-        "ollama_tokens": 18,
-        "seconds": 0.015451709
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 366875,
-        "ollama_tokens": 26,
-        "seconds": 0.013443791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 310500,
-        "ollama_tokens": 22,
-        "seconds": 0.013196959
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 325750,
-        "ollama_tokens": 24,
-        "seconds": 0.012696917
+      "model": "bge-m3:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 392334,
+          "ollama_tokens": 25,
+          "seconds": 0.012576125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 348041,
+          "ollama_tokens": 23,
+          "seconds": 0.011908
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 324667,
+          "ollama_tokens": 21,
+          "seconds": 0.011985
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 307417,
+          "ollama_tokens": 24,
+          "seconds": 0.011950542
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 333083,
+          "ollama_tokens": 20,
+          "seconds": 0.0118505
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 402334,
+          "ollama_tokens": 25,
+          "seconds": 0.012181958
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 330958,
+          "ollama_tokens": 20,
+          "seconds": 0.011922541
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 388709,
+          "ollama_tokens": 27,
+          "seconds": 0.012977958
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 421292,
+          "ollama_tokens": 18,
+          "seconds": 0.013678791
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 378500,
+          "ollama_tokens": 26,
+          "seconds": 0.012403916
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 338625,
+          "ollama_tokens": 22,
+          "seconds": 0.011923375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 363750,
+          "ollama_tokens": 24,
+          "seconds": 0.01224875
+        }
+      ],
+      "repeat": 1,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 413834,
+            "ollama_tokens": 596,
+            "seconds": 0.184002
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 434917,
+            "ollama_tokens": 542,
+            "seconds": 0.186173667
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 410666,
+            "ollama_tokens": 527,
+            "seconds": 0.183371709
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 417792,
+            "ollama_tokens": 522,
+            "seconds": 0.187678458
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 405209,
+            "ollama_tokens": 538,
+            "seconds": 0.182047416
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 415583,
+            "ollama_tokens": 535,
+            "seconds": 0.182135375
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 401292,
+            "ollama_tokens": 526,
+            "seconds": 0.182907208
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 690416,
+            "ollama_tokens": 567,
+            "seconds": 0.187804208
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 408375,
+            "ollama_tokens": 521,
+            "seconds": 0.183705125
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 408000,
+            "ollama_tokens": 186,
+            "seconds": 0.073059375
+          }
+        ],
+        "texts_per_second": 86.56087376337211,
+        "tokens_per_second": 2919.986808284419,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 369375,
+          "ollama_tokens": 596,
+          "seconds": 0.184143584
+        }
       }
-    ],
-    "repeat": 1,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 454250,
-      "ollama_tokens": 596,
-      "seconds": 0.195535792
+    },
+    {
+      "load_after": "{ 15.63 9.85 8.49 }",
+      "load_before": "{ 15.63 9.85 8.49 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 591916,
+            "ollama_tokens": 4495,
+            "seconds": 0.453942667
+          }
+        ],
+        "texts_per_second": 22.029213658384748,
+        "tokens_per_second": 9902.131539443944,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 448833,
+          "ollama_tokens": 4495,
+          "seconds": 0.451771375
+        }
+      },
+      "model": "qwen3-embedding:0.6b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 441583,
+          "ollama_tokens": 37,
+          "seconds": 0.013626833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 385417,
+          "ollama_tokens": 45,
+          "seconds": 0.013074917
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 349250,
+          "ollama_tokens": 38,
+          "seconds": 0.012940208
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 551375,
+          "ollama_tokens": 46,
+          "seconds": 0.013829625
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 378083,
+          "ollama_tokens": 33,
+          "seconds": 0.013092167
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 359375,
+          "ollama_tokens": 45,
+          "seconds": 0.012961625
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 373167,
+          "ollama_tokens": 35,
+          "seconds": 0.012901583
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 373875,
+          "ollama_tokens": 45,
+          "seconds": 0.012961542
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 357375,
+          "ollama_tokens": 28,
+          "seconds": 0.012074792
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 351708,
+          "ollama_tokens": 41,
+          "seconds": 0.013010833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 345250,
+          "ollama_tokens": 35,
+          "seconds": 0.013245084
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 354542,
+          "ollama_tokens": 43,
+          "seconds": 0.013222875
+        }
+      ],
+      "repeat": 1,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 402333,
+            "ollama_tokens": 532,
+            "seconds": 0.186616584
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 368583,
+            "ollama_tokens": 511,
+            "seconds": 0.187775209
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 464125,
+            "ollama_tokens": 500,
+            "seconds": 0.187181875
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 387292,
+            "ollama_tokens": 477,
+            "seconds": 0.184742333
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 397792,
+            "ollama_tokens": 483,
+            "seconds": 0.191523709
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 471000,
+            "ollama_tokens": 478,
+            "seconds": 0.187420541
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 398708,
+            "ollama_tokens": 497,
+            "seconds": 0.184810208
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 401708,
+            "ollama_tokens": 522,
+            "seconds": 0.185922166
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 408750,
+            "ollama_tokens": 475,
+            "seconds": 0.185190875
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 398542,
+            "ollama_tokens": 160,
+            "seconds": 0.069311958
+          }
+        ],
+        "texts_per_second": 85.69002525226774,
+        "tokens_per_second": 2647.8217802950735,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 407292,
+          "ollama_tokens": 532,
+          "seconds": 0.196786375
+        }
+      }
+    },
+    {
+      "load_after": "{ 18.59 10.80 8.86 }",
+      "load_before": "{ 15.63 9.85 8.49 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 526667,
+            "ollama_tokens": 4495,
+            "seconds": 3.000771917
+          }
+        ],
+        "texts_per_second": 3.332475868408362,
+        "tokens_per_second": 1497.947902849559,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 648875,
+          "ollama_tokens": 4495,
+          "seconds": 2.986621542
+        }
+      },
+      "model": "qwen3-embedding:4b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 431875,
+          "ollama_tokens": 37,
+          "seconds": 0.059618083
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 402125,
+          "ollama_tokens": 45,
+          "seconds": 0.059760833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 404917,
+          "ollama_tokens": 38,
+          "seconds": 0.059507583
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 400875,
+          "ollama_tokens": 46,
+          "seconds": 0.060144166
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 433209,
+          "ollama_tokens": 33,
+          "seconds": 0.05944
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 461208,
+          "ollama_tokens": 45,
+          "seconds": 0.059975584
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 474916,
+          "ollama_tokens": 35,
+          "seconds": 0.059712125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 399209,
+          "ollama_tokens": 45,
+          "seconds": 0.059961834
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 432084,
+          "ollama_tokens": 28,
+          "seconds": 0.042878459
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 376625,
+          "ollama_tokens": 41,
+          "seconds": 0.059591
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 375125,
+          "ollama_tokens": 35,
+          "seconds": 0.059315667
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 392167,
+          "ollama_tokens": 43,
+          "seconds": 0.059684958
+        }
+      ],
+      "repeat": 1,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 504416,
+            "ollama_tokens": 532,
+            "seconds": 0.799060583
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 522708,
+            "ollama_tokens": 511,
+            "seconds": 0.801099167
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 464250,
+            "ollama_tokens": 500,
+            "seconds": 0.765057334
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 463791,
+            "ollama_tokens": 477,
+            "seconds": 0.782480584
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 523000,
+            "ollama_tokens": 483,
+            "seconds": 0.782063
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 482291,
+            "ollama_tokens": 478,
+            "seconds": 0.798725167
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 479750,
+            "ollama_tokens": 497,
+            "seconds": 0.779947541
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 477250,
+            "ollama_tokens": 522,
+            "seconds": 0.7836875
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 406125,
+            "ollama_tokens": 475,
+            "seconds": 0.764913958
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 517625,
+            "ollama_tokens": 160,
+            "seconds": 0.268212584
+          }
+        ],
+        "texts_per_second": 20.477124039716635,
+        "tokens_per_second": 632.7431328272439,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 395416,
+          "ollama_tokens": 532,
+          "seconds": 0.803594875
+        }
+      }
+    },
+    {
+      "load_after": "{ 19.66 11.15 8.99 }",
+      "load_before": "{ 18.59 10.80 8.86 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 545417,
+            "ollama_tokens": 4780,
+            "seconds": 0.364638416
+          }
+        ],
+        "texts_per_second": 27.42442803941974,
+        "tokens_per_second": 13108.876602842636,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 487083,
+          "ollama_tokens": 4780,
+          "seconds": 0.365076625
+        }
+      },
+      "model": "bge-m3:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 401625,
+          "ollama_tokens": 25,
+          "seconds": 0.012582958
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 502500,
+          "ollama_tokens": 23,
+          "seconds": 0.012781291
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 363541,
+          "ollama_tokens": 21,
+          "seconds": 0.011818084
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 329667,
+          "ollama_tokens": 24,
+          "seconds": 0.011696125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 330167,
+          "ollama_tokens": 20,
+          "seconds": 0.011742709
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 330209,
+          "ollama_tokens": 25,
+          "seconds": 0.0118395
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 361750,
+          "ollama_tokens": 20,
+          "seconds": 0.011868375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 332583,
+          "ollama_tokens": 27,
+          "seconds": 0.01160575
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 349292,
+          "ollama_tokens": 18,
+          "seconds": 0.0119705
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 328750,
+          "ollama_tokens": 26,
+          "seconds": 0.012195
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 331333,
+          "ollama_tokens": 22,
+          "seconds": 0.0120185
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 312000,
+          "ollama_tokens": 24,
+          "seconds": 0.011701625
+        }
+      ],
+      "repeat": 2,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 389583,
+            "ollama_tokens": 596,
+            "seconds": 0.188996
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 399416,
+            "ollama_tokens": 542,
+            "seconds": 0.183957958
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 396167,
+            "ollama_tokens": 527,
+            "seconds": 0.180682042
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 386541,
+            "ollama_tokens": 522,
+            "seconds": 0.181948125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 500000,
+            "ollama_tokens": 538,
+            "seconds": 0.188040459
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 389208,
+            "ollama_tokens": 535,
+            "seconds": 0.185894125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 397833,
+            "ollama_tokens": 526,
+            "seconds": 0.183817333
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 406417,
+            "ollama_tokens": 567,
+            "seconds": 0.189680916
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 413917,
+            "ollama_tokens": 521,
+            "seconds": 0.186134
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 408959,
+            "ollama_tokens": 186,
+            "seconds": 0.070363541
+          }
+        ],
+        "texts_per_second": 86.23095702061177,
+        "tokens_per_second": 2908.8576168286368,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 383042,
+          "ollama_tokens": 596,
+          "seconds": 0.187030625
+        }
+      }
+    },
+    {
+      "load_after": "{ 19.66 11.15 8.99 }",
+      "load_before": "{ 19.66 11.15 8.99 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 356125,
+            "ollama_tokens": 4495,
+            "seconds": 0.446477625
+          }
+        ],
+        "texts_per_second": 22.39753895841925,
+        "tokens_per_second": 10067.693761809453,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 439417,
+          "ollama_tokens": 4495,
+          "seconds": 0.445166042
+        }
+      },
+      "model": "qwen3-embedding:0.6b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 297125,
+          "ollama_tokens": 37,
+          "seconds": 0.01315775
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 255708,
+          "ollama_tokens": 45,
+          "seconds": 0.012788042
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 354791,
+          "ollama_tokens": 38,
+          "seconds": 0.012975375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 274875,
+          "ollama_tokens": 46,
+          "seconds": 0.012727541
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 347541,
+          "ollama_tokens": 33,
+          "seconds": 0.012741959
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 259666,
+          "ollama_tokens": 45,
+          "seconds": 0.012698833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 253458,
+          "ollama_tokens": 35,
+          "seconds": 0.0125655
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 346042,
+          "ollama_tokens": 45,
+          "seconds": 0.013240958
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 289625,
+          "ollama_tokens": 28,
+          "seconds": 0.012213584
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 253833,
+          "ollama_tokens": 41,
+          "seconds": 0.013227042
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 330792,
+          "ollama_tokens": 35,
+          "seconds": 0.0134095
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 243792,
+          "ollama_tokens": 43,
+          "seconds": 0.012992917
+        }
+      ],
+      "repeat": 2,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 386333,
+            "ollama_tokens": 532,
+            "seconds": 0.196972
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 446667,
+            "ollama_tokens": 511,
+            "seconds": 0.189807167
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 428792,
+            "ollama_tokens": 500,
+            "seconds": 0.185943875
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 513875,
+            "ollama_tokens": 477,
+            "seconds": 0.18801325
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 421333,
+            "ollama_tokens": 483,
+            "seconds": 0.186934416
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 411417,
+            "ollama_tokens": 478,
+            "seconds": 0.1881725
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 435500,
+            "ollama_tokens": 497,
+            "seconds": 0.185755417
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 399833,
+            "ollama_tokens": 522,
+            "seconds": 0.187899
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 382333,
+            "ollama_tokens": 475,
+            "seconds": 0.185015291
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 383375,
+            "ollama_tokens": 160,
+            "seconds": 0.068393
+          }
+        ],
+        "texts_per_second": 85.08678690031692,
+        "tokens_per_second": 2629.1817152197927,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 393875,
+          "ollama_tokens": 532,
+          "seconds": 0.190651042
+        }
+      }
+    },
+    {
+      "load_after": "{ 17.53 11.09 9.01 }",
+      "load_before": "{ 19.66 11.15 8.99 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 380375,
+            "ollama_tokens": 4495,
+            "seconds": 2.993509375
+          }
+        ],
+        "texts_per_second": 3.3405607757617264,
+        "tokens_per_second": 1501.5820687048958,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 458334,
+          "ollama_tokens": 4495,
+          "seconds": 2.978957417
+        }
+      },
+      "model": "qwen3-embedding:4b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 419667,
+          "ollama_tokens": 37,
+          "seconds": 0.060300417
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 364416,
+          "ollama_tokens": 45,
+          "seconds": 0.060559666
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 319833,
+          "ollama_tokens": 38,
+          "seconds": 0.060057
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 419166,
+          "ollama_tokens": 46,
+          "seconds": 0.060729917
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 376583,
+          "ollama_tokens": 33,
+          "seconds": 0.059806291
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 356417,
+          "ollama_tokens": 45,
+          "seconds": 0.060404875
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 375042,
+          "ollama_tokens": 35,
+          "seconds": 0.06038725
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 343167,
+          "ollama_tokens": 45,
+          "seconds": 0.060316375
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 333291,
+          "ollama_tokens": 28,
+          "seconds": 0.043575209
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 352792,
+          "ollama_tokens": 41,
+          "seconds": 0.059771125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 341667,
+          "ollama_tokens": 35,
+          "seconds": 0.059890916
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 380083,
+          "ollama_tokens": 43,
+          "seconds": 0.060837333
+        }
+      ],
+      "repeat": 2,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 415416,
+            "ollama_tokens": 532,
+            "seconds": 0.794303625
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 329583,
+            "ollama_tokens": 511,
+            "seconds": 0.796246
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 394791,
+            "ollama_tokens": 500,
+            "seconds": 0.761115125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 313666,
+            "ollama_tokens": 477,
+            "seconds": 0.780634458
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 531542,
+            "ollama_tokens": 483,
+            "seconds": 0.781371833
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 379041,
+            "ollama_tokens": 478,
+            "seconds": 0.797922792
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 409000,
+            "ollama_tokens": 497,
+            "seconds": 0.777627542
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 462375,
+            "ollama_tokens": 522,
+            "seconds": 0.780061917
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 364541,
+            "ollama_tokens": 475,
+            "seconds": 0.761466083
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 297667,
+            "ollama_tokens": 160,
+            "seconds": 0.264616167
+          }
+        ],
+        "texts_per_second": 20.560998504658613,
+        "tokens_per_second": 635.3348537939512,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 305375,
+          "ollama_tokens": 532,
+          "seconds": 0.799691875
+        }
+      }
+    },
+    {
+      "load_after": "{ 16.77 11.04 9.00 }",
+      "load_before": "{ 17.53 11.09 9.01 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 348209,
+            "ollama_tokens": 4335,
+            "seconds": 0.1651445
+          }
+        ],
+        "texts_per_second": 60.55303083057565,
+        "tokens_per_second": 26249.738865054544,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 291042,
+          "ollama_tokens": 4335,
+          "seconds": 0.242316167
+        }
+      },
+      "model": "embeddinggemma-2:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 1460584,
+          "ollama_tokens": 30,
+          "seconds": 0.010948667
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 218584,
+          "ollama_tokens": 30,
+          "seconds": 0.008217458
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 313500,
+          "ollama_tokens": 24,
+          "seconds": 0.007806583
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 262292,
+          "ollama_tokens": 29,
+          "seconds": 0.008458084
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 219083,
+          "ollama_tokens": 25,
+          "seconds": 0.007568166
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 299292,
+          "ollama_tokens": 34,
+          "seconds": 0.007877083
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 570083,
+          "ollama_tokens": 26,
+          "seconds": 0.008291209
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 186792,
+          "ollama_tokens": 33,
+          "seconds": 0.008247042
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 202833,
+          "ollama_tokens": 20,
+          "seconds": 0.007434125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 247958,
+          "ollama_tokens": 30,
+          "seconds": 0.008879584
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 209250,
+          "ollama_tokens": 26,
+          "seconds": 0.007712875
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 212250,
+          "ollama_tokens": 29,
+          "seconds": 0.008665583
+        }
+      ],
+      "repeat": 2,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 254333,
+            "ollama_tokens": 617,
+            "seconds": 0.066367459
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 276917,
+            "ollama_tokens": 566,
+            "seconds": 0.066661416
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 270167,
+            "ollama_tokens": 563,
+            "seconds": 0.065227292
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 246250,
+            "ollama_tokens": 554,
+            "seconds": 0.063270583
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 285750,
+            "ollama_tokens": 559,
+            "seconds": 0.060539834
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 258667,
+            "ollama_tokens": 548,
+            "seconds": 0.063452833
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 244208,
+            "ollama_tokens": 566,
+            "seconds": 0.056619042
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 241000,
+            "ollama_tokens": 592,
+            "seconds": 0.061926583
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 247042,
+            "ollama_tokens": 555,
+            "seconds": 0.063894375
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 236500,
+            "ollama_tokens": 194,
+            "seconds": 0.031549459
+          }
+        ],
+        "texts_per_second": 250.20480263915223,
+        "tokens_per_second": 8863.922141496367,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 285542,
+          "ollama_tokens": 617,
+          "seconds": 0.072437792
+        }
+      }
+    },
+    {
+      "load_after": "{ 16.77 11.04 9.00 }",
+      "load_before": "{ 16.77 11.04 9.00 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 804333,
+            "ollama_tokens": 4495,
+            "seconds": 0.630926375
+          }
+        ],
+        "texts_per_second": 15.849709880966696,
+        "tokens_per_second": 7124.44459149453,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 986000,
+          "ollama_tokens": 4495,
+          "seconds": 0.626987
+        }
+      },
+      "model": "qwen3-embedding:0.6b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 734125,
+          "ollama_tokens": 37,
+          "seconds": 0.01790525
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 649875,
+          "ollama_tokens": 45,
+          "seconds": 0.024247875
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 889250,
+          "ollama_tokens": 38,
+          "seconds": 0.0199535
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 671875,
+          "ollama_tokens": 46,
+          "seconds": 0.018940917
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 705292,
+          "ollama_tokens": 33,
+          "seconds": 0.018618458
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 755875,
+          "ollama_tokens": 45,
+          "seconds": 0.019529667
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 660083,
+          "ollama_tokens": 35,
+          "seconds": 0.0200445
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 729875,
+          "ollama_tokens": 45,
+          "seconds": 0.018196
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 706417,
+          "ollama_tokens": 28,
+          "seconds": 0.015308625
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 814958,
+          "ollama_tokens": 41,
+          "seconds": 0.017842959
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 812334,
+          "ollama_tokens": 35,
+          "seconds": 0.018192083
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 1826042,
+          "ollama_tokens": 43,
+          "seconds": 0.020014
+        }
+      ],
+      "repeat": 3,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 373333,
+            "ollama_tokens": 532,
+            "seconds": 0.1887155
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 382667,
+            "ollama_tokens": 511,
+            "seconds": 0.183638416
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 375000,
+            "ollama_tokens": 500,
+            "seconds": 0.186031375
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 362250,
+            "ollama_tokens": 477,
+            "seconds": 0.185451125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 393416,
+            "ollama_tokens": 483,
+            "seconds": 0.183998333
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 393375,
+            "ollama_tokens": 478,
+            "seconds": 0.185419208
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 422833,
+            "ollama_tokens": 497,
+            "seconds": 0.274389084
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 725834,
+            "ollama_tokens": 522,
+            "seconds": 0.238998167
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 1272958,
+            "ollama_tokens": 475,
+            "seconds": 0.243229208
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 634291,
+            "ollama_tokens": 160,
+            "seconds": 0.088320167
+          }
+        ],
+        "texts_per_second": 76.60132844178834,
+        "tokens_per_second": 2366.98104885126,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 347833,
+          "ollama_tokens": 532,
+          "seconds": 0.190622209
+        }
+      }
+    },
+    {
+      "load_after": "{ 25.94 13.42 9.89 }",
+      "load_before": "{ 16.77 11.04 9.00 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 593875,
+            "ollama_tokens": 4495,
+            "seconds": 2.989225959
+          }
+        ],
+        "texts_per_second": 3.345347637535353,
+        "tokens_per_second": 1503.733763072141,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 458250,
+          "ollama_tokens": 4495,
+          "seconds": 2.999996125
+        }
+      },
+      "model": "qwen3-embedding:4b",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 461875,
+          "ollama_tokens": 37,
+          "seconds": 0.059647833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 445959,
+          "ollama_tokens": 45,
+          "seconds": 0.059435625
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 387959,
+          "ollama_tokens": 38,
+          "seconds": 0.059593125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 390583,
+          "ollama_tokens": 46,
+          "seconds": 0.05969825
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 374041,
+          "ollama_tokens": 33,
+          "seconds": 0.059165291
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 404542,
+          "ollama_tokens": 45,
+          "seconds": 0.059615708
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 406750,
+          "ollama_tokens": 35,
+          "seconds": 0.059511709
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 390750,
+          "ollama_tokens": 45,
+          "seconds": 0.059865542
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 422625,
+          "ollama_tokens": 28,
+          "seconds": 0.043105708
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 385167,
+          "ollama_tokens": 41,
+          "seconds": 0.059717
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 446125,
+          "ollama_tokens": 35,
+          "seconds": 0.059657083
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 415416,
+          "ollama_tokens": 43,
+          "seconds": 0.069764125
+        }
+      ],
+      "repeat": 3,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 712209,
+            "ollama_tokens": 532,
+            "seconds": 0.88122275
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 798042,
+            "ollama_tokens": 511,
+            "seconds": 0.874216875
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 749125,
+            "ollama_tokens": 500,
+            "seconds": 0.871419667
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 495834,
+            "ollama_tokens": 477,
+            "seconds": 0.84659225
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 2069750,
+            "ollama_tokens": 483,
+            "seconds": 0.835034667
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 655167,
+            "ollama_tokens": 478,
+            "seconds": 0.806784375
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 361750,
+            "ollama_tokens": 497,
+            "seconds": 0.780953458
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 404375,
+            "ollama_tokens": 522,
+            "seconds": 0.799752083
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 392583,
+            "ollama_tokens": 475,
+            "seconds": 0.851353958
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 380250,
+            "ollama_tokens": 160,
+            "seconds": 0.267091708
+          }
+        ],
+        "texts_per_second": 19.195278167958314,
+        "tokens_per_second": 593.134095389912,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 734292,
+          "ollama_tokens": 532,
+          "seconds": 0.874129292
+        }
+      }
+    },
+    {
+      "load_after": "{ 24.34 13.30 9.87 }",
+      "load_before": "{ 25.94 13.42 9.89 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 416125,
+            "ollama_tokens": 4335,
+            "seconds": 0.172672
+          }
+        ],
+        "texts_per_second": 57.9132690882135,
+        "tokens_per_second": 25105.40214974055,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 303750,
+          "ollama_tokens": 4335,
+          "seconds": 0.175824666
+        }
+      },
+      "model": "embeddinggemma-2:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 1714125,
+          "ollama_tokens": 30,
+          "seconds": 0.011595125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 718791,
+          "ollama_tokens": 30,
+          "seconds": 0.017497541
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 308750,
+          "ollama_tokens": 24,
+          "seconds": 0.008352958
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 273291,
+          "ollama_tokens": 29,
+          "seconds": 0.008485416
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 514041,
+          "ollama_tokens": 25,
+          "seconds": 0.008109792
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 414000,
+          "ollama_tokens": 34,
+          "seconds": 0.010252292
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 697625,
+          "ollama_tokens": 26,
+          "seconds": 0.008418125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 373792,
+          "ollama_tokens": 33,
+          "seconds": 0.009140792
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 294833,
+          "ollama_tokens": 20,
+          "seconds": 0.008246417
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 279458,
+          "ollama_tokens": 30,
+          "seconds": 0.008828792
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 412667,
+          "ollama_tokens": 26,
+          "seconds": 0.008466
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 443292,
+          "ollama_tokens": 29,
+          "seconds": 0.00883625
+        }
+      ],
+      "repeat": 3,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 249000,
+            "ollama_tokens": 617,
+            "seconds": 0.064401083
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 237875,
+            "ollama_tokens": 566,
+            "seconds": 0.055711667
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 275916,
+            "ollama_tokens": 563,
+            "seconds": 0.055906
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 270417,
+            "ollama_tokens": 554,
+            "seconds": 0.063986916
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 287417,
+            "ollama_tokens": 559,
+            "seconds": 0.056967084
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 273042,
+            "ollama_tokens": 548,
+            "seconds": 0.062740166
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 280167,
+            "ollama_tokens": 566,
+            "seconds": 0.062284875
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 264667,
+            "ollama_tokens": 592,
+            "seconds": 0.063968209
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 242875,
+            "ollama_tokens": 555,
+            "seconds": 0.053075458
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 223625,
+            "ollama_tokens": 194,
+            "seconds": 0.024700167
+          }
+        ],
+        "texts_per_second": 266.0793408682568,
+        "tokens_per_second": 9426.304115826111,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 295125,
+          "ollama_tokens": 617,
+          "seconds": 0.071598958
+        }
+      }
+    },
+    {
+      "load_after": "{ 24.34 13.30 9.87 }",
+      "load_before": "{ 24.34 13.30 9.87 }",
+      "long": {
+        "batches": [
+          {
+            "count": 10,
+            "ollama_load_ns": 621333,
+            "ollama_tokens": 4780,
+            "seconds": 0.429726625
+          }
+        ],
+        "texts_per_second": 23.27060837805896,
+        "tokens_per_second": 11123.350804712183,
+        "warmup": {
+          "count": 10,
+          "ollama_load_ns": 517709,
+          "ollama_tokens": 4780,
+          "seconds": 0.404809875
+        }
+      },
+      "model": "bge-m3:latest",
+      "query_samples": [
+        {
+          "count": 1,
+          "ollama_load_ns": 418875,
+          "ollama_tokens": 25,
+          "seconds": 0.01271825
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 407083,
+          "ollama_tokens": 23,
+          "seconds": 0.012432292
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 389292,
+          "ollama_tokens": 21,
+          "seconds": 0.012387917
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 370833,
+          "ollama_tokens": 24,
+          "seconds": 0.012084
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 382750,
+          "ollama_tokens": 20,
+          "seconds": 0.012146458
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 364667,
+          "ollama_tokens": 25,
+          "seconds": 0.013347125
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 426375,
+          "ollama_tokens": 20,
+          "seconds": 0.012980833
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 554375,
+          "ollama_tokens": 27,
+          "seconds": 0.013528875
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 484291,
+          "ollama_tokens": 18,
+          "seconds": 0.015320625
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 537792,
+          "ollama_tokens": 26,
+          "seconds": 0.014740792
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 620583,
+          "ollama_tokens": 22,
+          "seconds": 0.016775417
+        },
+        {
+          "count": 1,
+          "ollama_load_ns": 498291,
+          "ollama_tokens": 24,
+          "seconds": 0.014615125
+        }
+      ],
+      "repeat": 3,
+      "short": {
+        "batches": [
+          {
+            "count": 16,
+            "ollama_load_ns": 466834,
+            "ollama_tokens": 596,
+            "seconds": 0.192439125
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 1052375,
+            "ollama_tokens": 542,
+            "seconds": 0.195569833
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 374834,
+            "ollama_tokens": 527,
+            "seconds": 0.18418325
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 378791,
+            "ollama_tokens": 522,
+            "seconds": 0.196259917
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 702375,
+            "ollama_tokens": 538,
+            "seconds": 0.189979958
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 391583,
+            "ollama_tokens": 535,
+            "seconds": 0.241151375
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 419083,
+            "ollama_tokens": 526,
+            "seconds": 0.185409417
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 413625,
+            "ollama_tokens": 567,
+            "seconds": 0.18835225
+          },
+          {
+            "count": 16,
+            "ollama_load_ns": 402834,
+            "ollama_tokens": 521,
+            "seconds": 0.1982645
+          },
+          {
+            "count": 6,
+            "ollama_load_ns": 471583,
+            "ollama_tokens": 186,
+            "seconds": 0.07167225
+          }
+        ],
+        "texts_per_second": 81.37659358257402,
+        "tokens_per_second": 2745.1037568521638,
+        "warmup": {
+          "count": 16,
+          "ollama_load_ns": 436083,
+          "ollama_tokens": 596,
+          "seconds": 0.193552917
+        }
+      }
     }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 417959,
-        "ollama_tokens": 532,
-        "seconds": 0.207682166
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 430083,
-        "ollama_tokens": 511,
-        "seconds": 0.206794584
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 421333,
-        "ollama_tokens": 500,
-        "seconds": 0.204818834
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 546417,
-        "ollama_tokens": 477,
-        "seconds": 0.200841875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 519000,
-        "ollama_tokens": 483,
-        "seconds": 0.195001125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 406250,
-        "ollama_tokens": 478,
-        "seconds": 0.198460333
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 411458,
-        "ollama_tokens": 497,
-        "seconds": 0.189735417
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 367584,
-        "ollama_tokens": 522,
-        "seconds": 0.202511208
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 478833,
-        "ollama_tokens": 475,
-        "seconds": 0.204920709
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 387375,
-        "ollama_tokens": 160,
-        "seconds": 0.074546458
-      }
-    ],
-    "document_texts_per_second": 79.56239794275953,
-    "document_tokens_per_second": 2458.4780964312695,
-    "load_after": "{ 8.12 9.49 11.99 }",
-    "load_before": "{ 8.12 9.49 11.99 }",
-    "model": "qwen3-embedding:0.6b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 444792,
-        "ollama_tokens": 37,
-        "seconds": 0.015183667
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 586500,
-        "ollama_tokens": 45,
-        "seconds": 0.015505166
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 459958,
-        "ollama_tokens": 38,
-        "seconds": 0.014671834
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 442792,
-        "ollama_tokens": 46,
-        "seconds": 0.015444916
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 351708,
-        "ollama_tokens": 33,
-        "seconds": 0.01381875
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 367458,
-        "ollama_tokens": 45,
-        "seconds": 0.013903167
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 380875,
-        "ollama_tokens": 35,
-        "seconds": 0.013962375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 392875,
-        "ollama_tokens": 45,
-        "seconds": 0.014415792
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 386333,
-        "ollama_tokens": 28,
-        "seconds": 0.014017625
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 372833,
-        "ollama_tokens": 41,
-        "seconds": 0.01505675
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 399208,
-        "ollama_tokens": 35,
-        "seconds": 0.017222708
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 385375,
-        "ollama_tokens": 43,
-        "seconds": 0.013831917
-      }
-    ],
-    "repeat": 1,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 380375,
-      "ollama_tokens": 532,
-      "seconds": 0.21312925
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 550958,
-        "ollama_tokens": 532,
-        "seconds": 0.816981792
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 439875,
-        "ollama_tokens": 511,
-        "seconds": 0.806079958
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 414459,
-        "ollama_tokens": 500,
-        "seconds": 0.786693917
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 451875,
-        "ollama_tokens": 477,
-        "seconds": 0.790401209
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 563833,
-        "ollama_tokens": 483,
-        "seconds": 0.791672541
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 556667,
-        "ollama_tokens": 478,
-        "seconds": 0.810158666
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 521334,
-        "ollama_tokens": 497,
-        "seconds": 0.795526
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 538584,
-        "ollama_tokens": 522,
-        "seconds": 0.798535833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 490292,
-        "ollama_tokens": 475,
-        "seconds": 0.783137458
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 505167,
-        "ollama_tokens": 160,
-        "seconds": 0.277338666
-      }
-    ],
-    "document_texts_per_second": 20.116606472683895,
-    "document_tokens_per_second": 621.6031400059323,
-    "load_after": "{ 9.26 9.69 12.03 }",
-    "load_before": "{ 8.12 9.49 11.99 }",
-    "model": "qwen3-embedding:4b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 477291,
-        "ollama_tokens": 37,
-        "seconds": 0.06164575
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 478292,
-        "ollama_tokens": 45,
-        "seconds": 0.062042209
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 427750,
-        "ollama_tokens": 38,
-        "seconds": 0.06247125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 500042,
-        "ollama_tokens": 46,
-        "seconds": 0.063353291
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 594166,
-        "ollama_tokens": 33,
-        "seconds": 0.0635185
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 515416,
-        "ollama_tokens": 45,
-        "seconds": 0.06338125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 403042,
-        "ollama_tokens": 35,
-        "seconds": 0.063196958
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 489375,
-        "ollama_tokens": 45,
-        "seconds": 0.063233375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 380209,
-        "ollama_tokens": 28,
-        "seconds": 0.047654291
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 444208,
-        "ollama_tokens": 41,
-        "seconds": 0.060929125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 353500,
-        "ollama_tokens": 35,
-        "seconds": 0.063303083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 368292,
-        "ollama_tokens": 43,
-        "seconds": 0.062021625
-      }
-    ],
-    "repeat": 1,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 480417,
-      "ollama_tokens": 532,
-      "seconds": 0.820721875
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 407125,
-        "ollama_tokens": 596,
-        "seconds": 0.195577958
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 331583,
-        "ollama_tokens": 542,
-        "seconds": 0.187517083
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 320458,
-        "ollama_tokens": 527,
-        "seconds": 0.185853916
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 527083,
-        "ollama_tokens": 522,
-        "seconds": 0.206292167
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 492458,
-        "ollama_tokens": 538,
-        "seconds": 0.198907208
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 399167,
-        "ollama_tokens": 535,
-        "seconds": 0.191842667
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 376291,
-        "ollama_tokens": 526,
-        "seconds": 0.194709291
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 447541,
-        "ollama_tokens": 567,
-        "seconds": 0.191805916
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 401709,
-        "ollama_tokens": 521,
-        "seconds": 0.200577708
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 362875,
-        "ollama_tokens": 186,
-        "seconds": 0.073176917
-      }
-    ],
-    "document_texts_per_second": 82.13503649304297,
-    "document_tokens_per_second": 2770.6885643653163,
-    "load_after": "{ 9.26 9.69 12.03 }",
-    "load_before": "{ 9.26 9.69 12.03 }",
-    "model": "bge-m3:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 421666,
-        "ollama_tokens": 25,
-        "seconds": 0.013536292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 371542,
-        "ollama_tokens": 23,
-        "seconds": 0.013476792
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 371042,
-        "ollama_tokens": 21,
-        "seconds": 0.013327458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 394792,
-        "ollama_tokens": 24,
-        "seconds": 0.014027292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 372000,
-        "ollama_tokens": 20,
-        "seconds": 0.014127541
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 427916,
-        "ollama_tokens": 25,
-        "seconds": 0.014123791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 406958,
-        "ollama_tokens": 20,
-        "seconds": 0.014682458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 374958,
-        "ollama_tokens": 27,
-        "seconds": 0.014582125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 352750,
-        "ollama_tokens": 18,
-        "seconds": 0.013342166
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 354625,
-        "ollama_tokens": 26,
-        "seconds": 0.013524083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 353625,
-        "ollama_tokens": 22,
-        "seconds": 0.013314458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 375333,
-        "ollama_tokens": 24,
-        "seconds": 0.013112958
-      }
-    ],
-    "repeat": 2,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 419083,
-      "ollama_tokens": 596,
-      "seconds": 0.19811125
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 343875,
-        "ollama_tokens": 532,
-        "seconds": 0.185451375
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 309625,
-        "ollama_tokens": 511,
-        "seconds": 0.193903083
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 309583,
-        "ollama_tokens": 500,
-        "seconds": 0.186518125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 303125,
-        "ollama_tokens": 477,
-        "seconds": 0.184832166
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 313875,
-        "ollama_tokens": 483,
-        "seconds": 0.19404725
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 330375,
-        "ollama_tokens": 478,
-        "seconds": 0.193042125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 402334,
-        "ollama_tokens": 497,
-        "seconds": 0.205206875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 443542,
-        "ollama_tokens": 522,
-        "seconds": 0.194532958
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 401375,
-        "ollama_tokens": 475,
-        "seconds": 0.1980055
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 401375,
-        "ollama_tokens": 160,
-        "seconds": 0.074883167
-      }
-    ],
-    "document_texts_per_second": 82.85358236884251,
-    "document_tokens_per_second": 2560.1756951972334,
-    "load_after": "{ 9.00 9.63 12.00 }",
-    "load_before": "{ 9.26 9.69 12.03 }",
-    "model": "qwen3-embedding:0.6b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 404125,
-        "ollama_tokens": 37,
-        "seconds": 0.014430833
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 380750,
-        "ollama_tokens": 45,
-        "seconds": 0.0143045
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 466084,
-        "ollama_tokens": 38,
-        "seconds": 0.015124
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 444708,
-        "ollama_tokens": 46,
-        "seconds": 0.015950166
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 362125,
-        "ollama_tokens": 33,
-        "seconds": 0.014791541
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 357708,
-        "ollama_tokens": 45,
-        "seconds": 0.013971125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 355208,
-        "ollama_tokens": 35,
-        "seconds": 0.014267125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 362334,
-        "ollama_tokens": 45,
-        "seconds": 0.014890291
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 384042,
-        "ollama_tokens": 28,
-        "seconds": 0.014410166
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 431667,
-        "ollama_tokens": 41,
-        "seconds": 0.015435292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 432667,
-        "ollama_tokens": 35,
-        "seconds": 0.015802292
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 410958,
-        "ollama_tokens": 43,
-        "seconds": 0.015686625
-      }
-    ],
-    "repeat": 2,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 291750,
-      "ollama_tokens": 532,
-      "seconds": 0.197383792
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 443625,
-        "ollama_tokens": 532,
-        "seconds": 0.797225834
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 462125,
-        "ollama_tokens": 511,
-        "seconds": 0.811303125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 564583,
-        "ollama_tokens": 500,
-        "seconds": 0.775064833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 523417,
-        "ollama_tokens": 477,
-        "seconds": 0.795644584
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 510083,
-        "ollama_tokens": 483,
-        "seconds": 0.803124542
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 533750,
-        "ollama_tokens": 478,
-        "seconds": 0.818097292
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 506458,
-        "ollama_tokens": 497,
-        "seconds": 0.80259125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 444459,
-        "ollama_tokens": 522,
-        "seconds": 0.810542042
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 560250,
-        "ollama_tokens": 475,
-        "seconds": 0.795030375
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 414750,
-        "ollama_tokens": 160,
-        "seconds": 0.277397792
-      }
-    ],
-    "document_texts_per_second": 20.03734515238684,
-    "document_tokens_per_second": 619.1539652087533,
-    "load_after": "{ 8.44 9.49 11.92 }",
-    "load_before": "{ 9.00 9.63 12.00 }",
-    "model": "qwen3-embedding:4b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 505042,
-        "ollama_tokens": 37,
-        "seconds": 0.062077875
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 368500,
-        "ollama_tokens": 45,
-        "seconds": 0.059982
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 393500,
-        "ollama_tokens": 38,
-        "seconds": 0.060315125
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 486750,
-        "ollama_tokens": 46,
-        "seconds": 0.060819167
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 421792,
-        "ollama_tokens": 33,
-        "seconds": 0.059888958
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 514083,
-        "ollama_tokens": 45,
-        "seconds": 0.061003334
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 515666,
-        "ollama_tokens": 35,
-        "seconds": 0.060556916
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 415958,
-        "ollama_tokens": 45,
-        "seconds": 0.060833417
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 465792,
-        "ollama_tokens": 28,
-        "seconds": 0.04451775
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 412833,
-        "ollama_tokens": 41,
-        "seconds": 0.060439833
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 464291,
-        "ollama_tokens": 35,
-        "seconds": 0.06042275
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 464833,
-        "ollama_tokens": 43,
-        "seconds": 0.060991291
-      }
-    ],
-    "repeat": 2,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 376250,
-      "ollama_tokens": 532,
-      "seconds": 0.824323334
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 297125,
-        "ollama_tokens": 617,
-        "seconds": 0.067576042
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 320208,
-        "ollama_tokens": 566,
-        "seconds": 0.065709583
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 323000,
-        "ollama_tokens": 563,
-        "seconds": 0.062975417
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 267375,
-        "ollama_tokens": 554,
-        "seconds": 0.065871083
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 335459,
-        "ollama_tokens": 559,
-        "seconds": 0.065351667
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 298750,
-        "ollama_tokens": 548,
-        "seconds": 0.061666583
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 332208,
-        "ollama_tokens": 566,
-        "seconds": 0.063854708
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 429625,
-        "ollama_tokens": 592,
-        "seconds": 0.069820167
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 320042,
-        "ollama_tokens": 555,
-        "seconds": 0.060144625
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 388125,
-        "ollama_tokens": 194,
-        "seconds": 0.026706875
-      }
-    ],
-    "document_texts_per_second": 246.03201614626113,
-    "document_tokens_per_second": 8716.094225341543,
-    "load_after": "{ 8.44 9.49 11.92 }",
-    "load_before": "{ 8.44 9.49 11.92 }",
-    "model": "embeddinggemma-2:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 351000,
-        "ollama_tokens": 30,
-        "seconds": 0.009979375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 667292,
-        "ollama_tokens": 30,
-        "seconds": 0.009058792
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 646375,
-        "ollama_tokens": 24,
-        "seconds": 0.008335625
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 314708,
-        "ollama_tokens": 29,
-        "seconds": 0.009460916
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 394917,
-        "ollama_tokens": 25,
-        "seconds": 0.008229667
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 368083,
-        "ollama_tokens": 34,
-        "seconds": 0.008659459
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 508667,
-        "ollama_tokens": 26,
-        "seconds": 0.008853083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 382250,
-        "ollama_tokens": 33,
-        "seconds": 0.008363416
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 266750,
-        "ollama_tokens": 20,
-        "seconds": 0.007729791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 269958,
-        "ollama_tokens": 30,
-        "seconds": 0.010060792
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 1017542,
-        "ollama_tokens": 26,
-        "seconds": 0.008876541
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 274208,
-        "ollama_tokens": 29,
-        "seconds": 0.008812833
-      }
-    ],
-    "repeat": 2,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 494959,
-      "ollama_tokens": 617,
-      "seconds": 0.066151833
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 867667,
-        "ollama_tokens": 532,
-        "seconds": 0.195136875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 493583,
-        "ollama_tokens": 511,
-        "seconds": 0.197109916
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 446792,
-        "ollama_tokens": 500,
-        "seconds": 0.192968042
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 541792,
-        "ollama_tokens": 477,
-        "seconds": 0.196400791
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 462916,
-        "ollama_tokens": 483,
-        "seconds": 0.19371825
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 540250,
-        "ollama_tokens": 478,
-        "seconds": 0.194400833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 589166,
-        "ollama_tokens": 497,
-        "seconds": 0.196967417
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 485000,
-        "ollama_tokens": 522,
-        "seconds": 0.197080833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 464459,
-        "ollama_tokens": 475,
-        "seconds": 0.1931995
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 601625,
-        "ollama_tokens": 160,
-        "seconds": 0.071398292
-      }
-    ],
-    "document_texts_per_second": 82.03980493780621,
-    "document_tokens_per_second": 2535.0299725782115,
-    "load_after": "{ 8.44 9.49 11.92 }",
-    "load_before": "{ 8.44 9.49 11.92 }",
-    "model": "qwen3-embedding:0.6b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 490083,
-        "ollama_tokens": 37,
-        "seconds": 0.01454275
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 445583,
-        "ollama_tokens": 45,
-        "seconds": 0.0139355
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 424041,
-        "ollama_tokens": 38,
-        "seconds": 0.013727875
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 419917,
-        "ollama_tokens": 46,
-        "seconds": 0.013723208
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 540167,
-        "ollama_tokens": 33,
-        "seconds": 0.014749
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 507750,
-        "ollama_tokens": 45,
-        "seconds": 0.014598375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 433625,
-        "ollama_tokens": 35,
-        "seconds": 0.014275875
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 467000,
-        "ollama_tokens": 45,
-        "seconds": 0.014957083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 448708,
-        "ollama_tokens": 28,
-        "seconds": 0.013163666
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 428250,
-        "ollama_tokens": 41,
-        "seconds": 0.013703833
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 383917,
-        "ollama_tokens": 35,
-        "seconds": 0.013992791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 419875,
-        "ollama_tokens": 43,
-        "seconds": 0.014321542
-      }
-    ],
-    "repeat": 3,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 410375,
-      "ollama_tokens": 532,
-      "seconds": 0.199983292
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 419625,
-        "ollama_tokens": 532,
-        "seconds": 0.799167458
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 472958,
-        "ollama_tokens": 511,
-        "seconds": 0.798939542
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 519084,
-        "ollama_tokens": 500,
-        "seconds": 0.76932975
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 652917,
-        "ollama_tokens": 477,
-        "seconds": 0.808514083
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 598042,
-        "ollama_tokens": 483,
-        "seconds": 0.804061916
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 586250,
-        "ollama_tokens": 478,
-        "seconds": 0.827780875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 611792,
-        "ollama_tokens": 497,
-        "seconds": 0.81707125
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 485458,
-        "ollama_tokens": 522,
-        "seconds": 0.818065709
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 411833,
-        "ollama_tokens": 475,
-        "seconds": 0.792390459
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 472083,
-        "ollama_tokens": 160,
-        "seconds": 0.2807935
-      }
-    ],
-    "document_texts_per_second": 19.957120020164805,
-    "document_tokens_per_second": 616.6750086230924,
-    "load_after": "{ 8.40 9.44 11.88 }",
-    "load_before": "{ 8.44 9.49 11.92 }",
-    "model": "qwen3-embedding:4b",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 521250,
-        "ollama_tokens": 37,
-        "seconds": 0.063278084
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 533708,
-        "ollama_tokens": 45,
-        "seconds": 0.064850375
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 356000,
-        "ollama_tokens": 38,
-        "seconds": 0.060722208
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 369750,
-        "ollama_tokens": 46,
-        "seconds": 0.06091225
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 373834,
-        "ollama_tokens": 33,
-        "seconds": 0.060274334
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 361708,
-        "ollama_tokens": 45,
-        "seconds": 0.060682458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 372500,
-        "ollama_tokens": 35,
-        "seconds": 0.060217792
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 337042,
-        "ollama_tokens": 45,
-        "seconds": 0.060309791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 382458,
-        "ollama_tokens": 28,
-        "seconds": 0.043632958
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 342708,
-        "ollama_tokens": 41,
-        "seconds": 0.060354083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 363042,
-        "ollama_tokens": 35,
-        "seconds": 0.060723791
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 362792,
-        "ollama_tokens": 43,
-        "seconds": 0.061161416
-      }
-    ],
-    "repeat": 3,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 402459,
-      "ollama_tokens": 532,
-      "seconds": 0.800448042
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 271541,
-        "ollama_tokens": 617,
-        "seconds": 0.065134958
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 258958,
-        "ollama_tokens": 566,
-        "seconds": 0.054926833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 260458,
-        "ollama_tokens": 563,
-        "seconds": 0.065204167
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 213125,
-        "ollama_tokens": 554,
-        "seconds": 0.0683885
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 276667,
-        "ollama_tokens": 559,
-        "seconds": 0.064438792
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 1312250,
-        "ollama_tokens": 548,
-        "seconds": 0.06648025
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 248500,
-        "ollama_tokens": 566,
-        "seconds": 0.065357209
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 287875,
-        "ollama_tokens": 592,
-        "seconds": 0.063023833
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 283708,
-        "ollama_tokens": 555,
-        "seconds": 0.06386975
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 256000,
-        "ollama_tokens": 194,
-        "seconds": 0.024157625
-      }
-    ],
-    "document_texts_per_second": 249.59153637895568,
-    "document_tokens_per_second": 8842.19616211847,
-    "load_after": "{ 8.40 9.44 11.88 }",
-    "load_before": "{ 8.40 9.44 11.88 }",
-    "model": "embeddinggemma-2:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 217792,
-        "ollama_tokens": 30,
-        "seconds": 0.008526625
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 213250,
-        "ollama_tokens": 30,
-        "seconds": 0.008558458
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 197125,
-        "ollama_tokens": 24,
-        "seconds": 0.008097167
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 193250,
-        "ollama_tokens": 29,
-        "seconds": 0.00827825
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 190500,
-        "ollama_tokens": 25,
-        "seconds": 0.007886208
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 197625,
-        "ollama_tokens": 34,
-        "seconds": 0.008365166
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 196375,
-        "ollama_tokens": 26,
-        "seconds": 0.008637958
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 185125,
-        "ollama_tokens": 33,
-        "seconds": 0.008557625
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 187833,
-        "ollama_tokens": 20,
-        "seconds": 0.00810025
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 192375,
-        "ollama_tokens": 30,
-        "seconds": 0.008196875
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 240500,
-        "ollama_tokens": 26,
-        "seconds": 0.008228541
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 176708,
-        "ollama_tokens": 29,
-        "seconds": 0.008740334
-      }
-    ],
-    "repeat": 3,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 268250,
-      "ollama_tokens": 617,
-      "seconds": 0.071546042
-    }
-  },
-  {
-    "document_batches": [
-      {
-        "count": 16,
-        "ollama_load_ns": 394583,
-        "ollama_tokens": 596,
-        "seconds": 0.1902405
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 602750,
-        "ollama_tokens": 542,
-        "seconds": 0.188898333
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 332125,
-        "ollama_tokens": 527,
-        "seconds": 0.188219167
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 332334,
-        "ollama_tokens": 522,
-        "seconds": 0.191737875
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 380084,
-        "ollama_tokens": 538,
-        "seconds": 0.191580375
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 449000,
-        "ollama_tokens": 535,
-        "seconds": 0.217888667
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 466584,
-        "ollama_tokens": 526,
-        "seconds": 0.22587325
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 488000,
-        "ollama_tokens": 567,
-        "seconds": 0.213230417
-      },
-      {
-        "count": 16,
-        "ollama_load_ns": 402458,
-        "ollama_tokens": 521,
-        "seconds": 0.207080625
-      },
-      {
-        "count": 6,
-        "ollama_load_ns": 930209,
-        "ollama_tokens": 186,
-        "seconds": 0.077948167
-      }
-    ],
-    "document_texts_per_second": 79.25197229205648,
-    "document_tokens_per_second": 2673.4331986520383,
-    "load_after": "{ 8.77 9.50 11.88 }",
-    "load_before": "{ 8.40 9.44 11.88 }",
-    "model": "bge-m3:latest",
-    "query_samples": [
-      {
-        "count": 1,
-        "ollama_load_ns": 487750,
-        "ollama_tokens": 25,
-        "seconds": 0.014368417
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 368375,
-        "ollama_tokens": 23,
-        "seconds": 0.01451725
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 396375,
-        "ollama_tokens": 21,
-        "seconds": 0.013803208
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 502541,
-        "ollama_tokens": 24,
-        "seconds": 0.015067209
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 499083,
-        "ollama_tokens": 20,
-        "seconds": 0.015491958
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 597958,
-        "ollama_tokens": 25,
-        "seconds": 0.015584083
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 494750,
-        "ollama_tokens": 20,
-        "seconds": 0.015427708
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 382667,
-        "ollama_tokens": 27,
-        "seconds": 0.013695084
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 594000,
-        "ollama_tokens": 18,
-        "seconds": 0.0165965
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 408458,
-        "ollama_tokens": 26,
-        "seconds": 0.015258417
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 380667,
-        "ollama_tokens": 22,
-        "seconds": 0.01370625
-      },
-      {
-        "count": 1,
-        "ollama_load_ns": 394125,
-        "ollama_tokens": 24,
-        "seconds": 0.014197334
-      }
-    ],
-    "repeat": 3,
-    "warmup": {
-      "count": 16,
-      "ollama_load_ns": 341917,
-      "ollama_tokens": 596,
-      "seconds": 0.190414292
-    }
-  }
-]
+  ]
+}

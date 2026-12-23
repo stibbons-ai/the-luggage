@@ -1899,6 +1899,20 @@
         "without_special": 22
       },
       {
+        "id": "nfc_sentence",
+        "kind": "edge",
+        "ollama": 14,
+        "with_special": 14,
+        "without_special": 12
+      },
+      {
+        "id": "nfd_sentence",
+        "kind": "edge",
+        "ollama": 19,
+        "with_special": 19,
+        "without_special": 17
+      },
+      {
         "id": "emoji",
         "kind": "edge",
         "ollama": 24,
@@ -1940,6 +1954,14 @@
         "Äußerst süße Grüße aus dem Süden; Ö und Ö."
       ],
       [
+        "nfc_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
+        "nfd_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
         "emoji",
         "Status 👩🏽‍💻 ✅ 🧳 🇩🇪"
       ],
@@ -1961,7 +1983,7 @@
       ]
     ],
     "mismatch_with_special": 0,
-    "mismatch_without_special": 276,
+    "mismatch_without_special": 278,
     "model": "embeddinggemma-2:latest",
     "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
     "sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
@@ -3867,6 +3889,20 @@
         "without_special": 17
       },
       {
+        "id": "nfc_sentence",
+        "kind": "edge",
+        "ollama": 7,
+        "with_special": 7,
+        "without_special": 5
+      },
+      {
+        "id": "nfd_sentence",
+        "kind": "edge",
+        "ollama": 7,
+        "with_special": 7,
+        "without_special": 5
+      },
+      {
         "id": "emoji",
         "kind": "edge",
         "ollama": 15,
@@ -3908,6 +3944,14 @@
         "Äußerst süße Grüße aus dem Süden; Ö und Ö."
       ],
       [
+        "nfc_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
+        "nfd_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
         "emoji",
         "Status 👩🏽‍💻 ✅ 🧳 🇩🇪"
       ],
@@ -3929,7 +3973,7 @@
       ]
     ],
     "mismatch_with_special": 2,
-    "mismatch_without_special": 276,
+    "mismatch_without_special": 278,
     "model": "bge-m3:latest",
     "revision": "5617a9f61b028005a4858fdac845db406aefb181",
     "sha256": "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
@@ -5835,6 +5879,20 @@
         "without_special": 34
       },
       {
+        "id": "nfc_sentence",
+        "kind": "edge",
+        "ollama": 26,
+        "with_special": 26,
+        "without_special": 25
+      },
+      {
+        "id": "nfd_sentence",
+        "kind": "edge",
+        "ollama": 31,
+        "with_special": 26,
+        "without_special": 25
+      },
+      {
         "id": "emoji",
         "kind": "edge",
         "ollama": 35,
@@ -5876,6 +5934,14 @@
         "Äußerst süße Grüße aus dem Süden; Ö und Ö."
       ],
       [
+        "nfc_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
+        "nfd_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
         "emoji",
         "Status 👩🏽‍💻 ✅ 🧳 🇩🇪"
       ],
@@ -5896,8 +5962,8 @@
         "Raw input: Schlüssel \t✅"
       ]
     ],
-    "mismatch_with_special": 1,
-    "mismatch_without_special": 276,
+    "mismatch_with_special": 2,
+    "mismatch_without_special": 278,
     "model": "qwen3-embedding:0.6b",
     "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
     "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
@@ -7803,6 +7869,20 @@
         "without_special": 34
       },
       {
+        "id": "nfc_sentence",
+        "kind": "edge",
+        "ollama": 26,
+        "with_special": 26,
+        "without_special": 25
+      },
+      {
+        "id": "nfd_sentence",
+        "kind": "edge",
+        "ollama": 31,
+        "with_special": 26,
+        "without_special": 25
+      },
+      {
         "id": "emoji",
         "kind": "edge",
         "ollama": 35,
@@ -7844,6 +7924,14 @@
         "Äußerst süße Grüße aus dem Süden; Ö und Ö."
       ],
       [
+        "nfc_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
+        "nfd_sentence",
+        "Die Tür ist geöffnet."
+      ],
+      [
         "emoji",
         "Status 👩🏽‍💻 ✅ 🧳 🇩🇪"
       ],
@@ -7864,8 +7952,8 @@
         "Raw input: Schlüssel \t✅"
       ]
     ],
-    "mismatch_with_special": 1,
-    "mismatch_without_special": 276,
+    "mismatch_with_special": 2,
+    "mismatch_without_special": 278,
     "model": "qwen3-embedding:4b",
     "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
     "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",

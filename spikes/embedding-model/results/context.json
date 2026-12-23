@@ -26,7 +26,7 @@
       "first_rejected_words": 8185,
       "largest_accepted_tokens": 8192,
       "num_ctx": null,
-      "probe_limit": 8208
+      "probe_limit": 40976
     },
     "explicit": {
       "attempts": [
@@ -146,7 +146,7 @@
       "first_rejected_words": 2047,
       "largest_accepted_tokens": 2048,
       "num_ctx": null,
-      "probe_limit": 8208
+      "probe_limit": 40976
     },
     "explicit": {
       "attempts": [
@@ -346,7 +346,7 @@
       "first_rejected_words": 32767,
       "largest_accepted_tokens": 32767,
       "num_ctx": null,
-      "probe_limit": 32784
+      "probe_limit": 40976
     },
     "explicit": {
       "attempts": [
@@ -561,92 +561,92 @@
           "words": 128
         },
         {
-          "error": null,
-          "ollama_tokens": 32768,
+          "error": "Ollama HTTP 400: {\"error\":\"the input length exceeds the context length\"}",
+          "ollama_tokens": null,
           "words": 32767
         },
         {
           "error": null,
-          "ollama_tokens": 32769,
-          "words": 32768
-        },
-        {
-          "error": "Ollama HTTP 400: {\"error\":\"the input length exceeds the context length\"}",
-          "ollama_tokens": null,
-          "words": 40959
+          "ollama_tokens": 16448,
+          "words": 16447
         },
         {
           "error": null,
-          "ollama_tokens": 36864,
-          "words": 36863
+          "ollama_tokens": 24608,
+          "words": 24607
         },
         {
           "error": null,
-          "ollama_tokens": 38912,
-          "words": 38911
+          "ollama_tokens": 28688,
+          "words": 28687
         },
         {
           "error": null,
-          "ollama_tokens": 39936,
-          "words": 39935
+          "ollama_tokens": 30728,
+          "words": 30727
         },
         {
           "error": null,
-          "ollama_tokens": 40448,
-          "words": 40447
+          "ollama_tokens": 31748,
+          "words": 31747
         },
         {
           "error": null,
-          "ollama_tokens": 40704,
-          "words": 40703
+          "ollama_tokens": 32258,
+          "words": 32257
         },
         {
           "error": null,
-          "ollama_tokens": 40832,
-          "words": 40831
+          "ollama_tokens": 32513,
+          "words": 32512
         },
         {
           "error": null,
-          "ollama_tokens": 40896,
-          "words": 40895
+          "ollama_tokens": 32640,
+          "words": 32639
         },
         {
           "error": null,
-          "ollama_tokens": 40928,
-          "words": 40927
+          "ollama_tokens": 32704,
+          "words": 32703
         },
         {
           "error": null,
-          "ollama_tokens": 40944,
-          "words": 40943
+          "ollama_tokens": 32736,
+          "words": 32735
         },
         {
           "error": null,
-          "ollama_tokens": 40952,
-          "words": 40951
+          "ollama_tokens": 32752,
+          "words": 32751
         },
         {
           "error": null,
-          "ollama_tokens": 40956,
-          "words": 40955
+          "ollama_tokens": 32760,
+          "words": 32759
         },
         {
           "error": null,
-          "ollama_tokens": 40958,
-          "words": 40957
+          "ollama_tokens": 32764,
+          "words": 32763
         },
         {
           "error": null,
-          "ollama_tokens": 40959,
-          "words": 40958
+          "ollama_tokens": 32766,
+          "words": 32765
+        },
+        {
+          "error": null,
+          "ollama_tokens": 32767,
+          "words": 32766
         }
       ],
-      "first_rejected_words": 40959,
-      "largest_accepted_tokens": 40959,
-      "num_ctx": 40960,
-      "probe_limit": 40976
+      "first_rejected_words": 32767,
+      "largest_accepted_tokens": 32767,
+      "num_ctx": 32768,
+      "probe_limit": 32784
     },
     "model": "qwen3-embedding:4b",
-    "usable_with_explicit_num_ctx": 32768
+    "usable_with_explicit_num_ctx": 32767
   }
 ]
