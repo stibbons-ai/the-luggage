@@ -453,6 +453,45 @@ fn refuses_truncated_vault_without_wal_without_rewriting() {
 }
 
 #[test]
+fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let wal = dir.path().join("vault-wal");
+    let app = Ingestion::new(open(&path));
+    submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
+    drop(app);
+    leave_pending_wal(&path)
+        .execute_batch("PRAGMA user_version=1")
+        .unwrap();
+    let pending = fs::read(&wal).unwrap();
+    assert!(!pending.is_empty());
+
+    let mut main = fs::read(&path).unwrap();
+    main.truncate(main.len() / 2);
+    fs::write(&path, &main).unwrap();
+    let immutable = Connection::open_with_flags(
+        format!("file:{}?immutable=1", path.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    let error = immutable
+        .query_row("SELECT name FROM vault", [], |row| row.get::<_, String>(0))
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt)
+    );
+    drop(immutable);
+
+    let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+        .err()
+        .expect("partial WAL cannot recover the truncated vault");
+    assert_eq!(error.cause, "storage_corrupt");
+    assert_eq!(fs::read(path).unwrap(), main);
+    assert_eq!(fs::read(wal).unwrap(), pending);
+}
+
+#[test]
 fn all_opens_succeed_during_commits_and_checkpoints() {
     const ROUNDS: usize = 50;
     let dir = tempfile::tempdir().unwrap();

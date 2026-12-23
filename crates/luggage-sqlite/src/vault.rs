@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use luggage_application::{StoreError, StoreFailure};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultName};
 use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 
@@ -47,9 +48,18 @@ pub(crate) fn open(
     };
     let path = fs::canonicalize(path).map_err(file_error)?;
     let identity = identity(&path)?;
-    verify_main(&path, vault)?;
+    let main_conclusive = verify_main(&path, vault)?;
     let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
     verify(&read, vault)?;
+    if !main_conclusive {
+        // A WAL can restore page 1 without restoring the missing pages it describes.
+        let result: String = read
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if result != "ok" {
+            return Err(store_error(StoreFailure::Corrupt));
+        }
+    }
     let write = open_writer(&path, identity, vault)?;
     let mode: String = write
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -106,7 +116,7 @@ fn open_writer(
     Ok(db)
 }
 
-fn verify_main(path: &Path, vault: &VaultName) -> Result<(), DomainError> {
+fn verify_main(path: &Path, vault: &VaultName) -> Result<bool, DomainError> {
     use std::fmt::Write as _;
 
     let mut uri = String::from("file:");
@@ -126,10 +136,11 @@ fn verify_main(path: &Path, vault: &VaultName) -> Result<(), DomainError> {
     .and_then(|db| mismatch(&db, vault));
     match result {
         Ok(Some(cause)) => Err(startup_error(cause)),
+        Ok(None) => Ok(true),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
             Err(sql_error(error))
         }
-        _ => Ok(()),
+        Err(_) => Ok(false),
     }
 }
 
@@ -238,9 +249,11 @@ fn file_error(error: io::Error) -> DomainError {
 }
 
 fn sql_error(error: rusqlite::Error) -> DomainError {
-    let mut error = DomainError::from(luggage_application::StoreError::read(super::failure(
-        &error,
-    )));
+    store_error(super::failure(&error))
+}
+
+fn store_error(failure: StoreFailure) -> DomainError {
+    let mut error = DomainError::from(StoreError::read(failure));
     error.operation = "open_vault";
     error
 }
