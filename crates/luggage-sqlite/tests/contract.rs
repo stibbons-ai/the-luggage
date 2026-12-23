@@ -366,27 +366,155 @@ fn uri_path_and_pending_wal_are_preserved_on_open() {
     );
 }
 
+fn interrupt_checkpoint(dir: &Path) -> AcceptedJob {
+    let path = dir.join("vault");
+    let mut main = {
+        drop(open(&path));
+        fs::read(&path).unwrap()
+    };
+    let app = Ingestion::new(open(&path));
+    let guard = leave_pending_wal(&path);
+    guard.execute_batch("BEGIN; SELECT * FROM jobs").unwrap();
+    let job = submit(&app, "only-in-wal", &[("a", &[42; 32 * 1024])]).unwrap();
+    drop(app);
+    drop(guard);
+    assert!(fs::read(&path).unwrap() == main);
+
+    let wal = fs::read(dir.join("vault-wal")).unwrap();
+    let u32_be = |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    // The WAL header gives the page size. Each frame has a 24-byte header;
+    // a nonzero database size marks a commit.
+    let page_size = u32_be(&wal[8..]) as usize;
+    let frames = wal[32..].chunks_exact(24 + page_size);
+    let last_commit = frames
+        .clone()
+        .rposition(|frame| u32_be(&frame[4..]) != 0)
+        .unwrap();
+    let page_one = frames
+        .take(last_commit + 1)
+        .rfind(|frame| u32_be(frame) == 1)
+        .unwrap();
+    main[..page_size].copy_from_slice(&page_one[24..]);
+    assert!(u32_be(&main[28..]) as usize > main.len() / page_size);
+    fs::write(&path, main).unwrap();
+
+    let immutable = Connection::open_with_flags(
+        format!("file:{}?immutable=1", path.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    let error = immutable
+        .query_row("SELECT name FROM vault", [], |row| row.get::<_, String>(0))
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt)
+    );
+    job
+}
+
 #[test]
-fn refuses_newer_schema_in_wal_without_changing_main_or_wal() {
+fn opens_vault_after_interrupted_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
+    let job = interrupt_checkpoint(dir.path());
+    let app = Ingestion::new(open(&dir.path().join("vault")));
+    assert_eq!(app.job(job.job_id.clone()).unwrap(), job);
+}
+
+#[test]
+fn interrupted_checkpoint_leaves_wrong_vault_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    interrupt_checkpoint(dir.path());
     let path = dir.path().join("vault");
     let wal = dir.path().join("vault-wal");
-    drop(open(&path));
-    let main = fs::read(&path).unwrap();
-    leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=999")
+    let snapshot = || [fs::read(&path).unwrap(), fs::read(&wal).unwrap()];
+    let before = snapshot();
+    let error = SqliteStore::open(&path, VaultName::new("other".into()).unwrap())
+        .err()
         .unwrap();
-    let pending = fs::read(&wal).unwrap();
-    assert!(!pending.is_empty());
-    assert_eq!(
-        SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-            .err()
-            .unwrap()
-            .cause,
-        "unsupported_vault_schema"
-    );
+    assert_eq!(error.cause, "vault_identity_mismatch");
+    assert!(snapshot() == before);
+}
+
+#[test]
+fn refuses_truncated_vault_without_wal_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    drop(open(&path));
+    let mut main = fs::read(&path).unwrap();
+    main.truncate(main.len() / 2);
+    fs::write(&path, &main).unwrap();
+    assert!(!dir.path().join("vault-wal").exists());
+    let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.cause, "storage_corrupt");
     assert_eq!(fs::read(path).unwrap(), main);
-    assert!(fs::read(wal).unwrap() == pending);
+}
+
+#[test]
+fn all_opens_succeed_during_commits_and_checkpoints() {
+    const ROUNDS: usize = 50;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let checkpoint = Connection::open(&path).unwrap();
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        let opener = scope.spawn(|| {
+            let name = VaultName::new("work".into()).unwrap();
+            (0..ROUNDS)
+                .filter_map(|_| {
+                    start.wait();
+                    SqliteStore::open(&path, name.clone())
+                        .err()
+                        .map(|error| error.cause)
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut writes_ok = true;
+        for i in 0..ROUNDS {
+            start.wait();
+            writes_ok &= submit(&app, &format!("req-{i}"), &[("a", &[i as u8; 8192])]).is_ok();
+            writes_ok &= checkpoint
+                .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
+                .is_ok();
+        }
+        let failures = opener.join().unwrap();
+        assert!(writes_ok, "submit or checkpoint failed");
+        assert!(
+            failures.is_empty(),
+            "{} of {ROUNDS} opens failed: {failures:?}",
+            failures.len()
+        );
+    });
+}
+
+#[test]
+fn refuses_incompatible_changes_in_wal_without_changing_main_or_wal() {
+    for (change, cause) in [
+        ("PRAGMA user_version=999", "unsupported_vault_schema"),
+        ("UPDATE vault SET name='other'", "vault_identity_mismatch"),
+        ("PRAGMA application_id=42", "foreign_vault"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let wal = dir.path().join("vault-wal");
+        drop(open(&path));
+        let main = fs::read(&path).unwrap();
+        leave_pending_wal(&path).execute_batch(change).unwrap();
+        let pending = fs::read(&wal).unwrap();
+        assert!(!pending.is_empty());
+        assert_eq!(
+            SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+                .err()
+                .unwrap()
+                .cause,
+            cause
+        );
+        assert_eq!(fs::read(path).unwrap(), main);
+        assert!(fs::read(wal).unwrap() == pending);
+    }
 }
 
 #[test]

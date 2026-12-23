@@ -118,13 +118,19 @@ fn verify_main(path: &Path, vault: &VaultName) -> Result<(), DomainError> {
         }
     }
     uri.push_str("?immutable=1");
-    // Identity is published in the main file and never changes. Check it without touching sidecars.
-    let db = Connection::open_with_flags(
+    // Refuse definite mismatches without touching sidecars; an incomplete checkpoint needs the WAL.
+    let result = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
-    .map_err(sql_error)?;
-    verify(&db, vault)
+    .and_then(|db| mismatch(&db, vault));
+    match result {
+        Ok(Some(cause)) => Err(startup_error(cause)),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
+            Err(sql_error(error))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
@@ -191,29 +197,27 @@ fn create(path: &Path, parent: &Path, vault: &VaultName) -> Result<bool, DomainE
 }
 
 fn verify(db: &Connection, vault: &VaultName) -> Result<(), DomainError> {
-    let id: i32 = db
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .map_err(sql_error)?;
+    match mismatch(db, vault).map_err(sql_error)? {
+        Some(cause) => Err(startup_error(cause)),
+        None => Ok(()),
+    }
+}
+
+fn mismatch(db: &Connection, vault: &VaultName) -> rusqlite::Result<Option<&'static str>> {
+    let id: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     if id != APPLICATION_ID {
-        return Err(startup_error("foreign_vault"));
+        return Ok(Some("foreign_vault"));
     }
-    let version: i32 = db
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(sql_error)?;
+    let version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != SCHEMA_VERSION {
-        return Err(startup_error("unsupported_vault_schema"));
+        return Ok(Some("unsupported_vault_schema"));
     }
-    let (name, backend): (String, String) = db
-        .query_row(
-            "SELECT name, backend FROM vault WHERE singleton=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(sql_error)?;
-    if name != vault.as_str() || backend != "sqlite" {
-        return Err(startup_error("vault_identity_mismatch"));
-    }
-    Ok(())
+    let (name, backend): (String, String) = db.query_row(
+        "SELECT name, backend FROM vault WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((name != vault.as_str() || backend != "sqlite").then_some("vault_identity_mismatch"))
 }
 
 fn startup_error(cause: &'static str) -> DomainError {
