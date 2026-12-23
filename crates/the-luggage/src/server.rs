@@ -49,6 +49,7 @@ struct Http {
     small: Arc<Semaphore>,
     large: Arc<Semaphore>,
     stop: CancellationToken,
+    body_deadline: Duration,
 }
 
 pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
@@ -100,7 +101,7 @@ async fn run(
         .map_err(|_| startup("listen_failed"))?;
     let stop = CancellationToken::new();
     let tools = Tools::new(store);
-    let app = router(token, &tools, stop.clone(), hosts);
+    let app = router(token, &tools, stop.clone(), hosts, BODY_DEADLINE);
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
@@ -130,6 +131,7 @@ fn router(
     tools: &Tools<SqliteStore>,
     stop: CancellationToken,
     hosts: Option<Vec<String>>,
+    body_deadline: Duration,
 ) -> Router {
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -149,6 +151,7 @@ fn router(
         token,
         mcp,
         stop,
+        body_deadline,
         small: Arc::new(Semaphore::new(8)),
         large: Arc::new(Semaphore::new(2)),
     };
@@ -230,7 +233,7 @@ async fn admitted(state: &Http, request: Request, correlation: Uuid, limit: usiz
     let body = tokio::select! {
         biased;
         _ = state.stop.cancelled() => return stopping(),
-        result = timeout(BODY_DEADLINE, to_bytes(body, limit)) => match result {
+        result = timeout(state.body_deadline, to_bytes(body, limit)) => match result {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) if error.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) => return body_limit(correlation),
             Ok(Err(_)) => return refuse(correlation, StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, "body_unreadable", Retryability::Permanent),
@@ -299,7 +302,8 @@ fn protocol_error(
 ) -> Response {
     use rmcp::model::ErrorCode as RpcCode;
 
-    if code == RpcCode::INVALID_PARAMS
+    if !status.is_server_error()
+        && code == RpcCode::INVALID_PARAMS
         && let Some(id) = id.as_ref()
         && let Ok(request) = serde_json::from_slice::<Value>(&body)
         && request["method"] == "tools/call"
@@ -311,7 +315,7 @@ fn protocol_error(
         );
         return Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
     }
-    let error = if code == RpcCode::INTERNAL_ERROR {
+    let error = if status.is_server_error() || code == RpcCode::INTERNAL_ERROR {
         sdk_failure("mcp", "mcp_internal_error", &body)
     } else {
         tools::invalid("mcp", "mcp_request_rejected")
@@ -338,26 +342,10 @@ fn rejected(correlation: Uuid, status: StatusCode, body: &[u8]) -> Response {
 }
 
 fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> DomainError {
-    #[derive(Deserialize)]
-    struct Request {
-        method: String,
-        params: Params,
-    }
-
-    #[derive(Deserialize)]
-    struct Params {
-        name: String,
-        arguments: Option<Arguments>,
-    }
-
-    #[derive(Deserialize)]
-    struct Arguments {
-        request_id: Option<String>,
-    }
-
-    if let Ok(request) = serde_json::from_slice::<Request>(body)
-        && request.method == "tools/call"
-        && tools::operation(&request.params.name) == "ingest"
+    // The SDK may fail after dispatch, so an ingestion's effect is not known here.
+    if let Ok(request) = serde_json::from_slice::<Value>(body)
+        && request["method"] == "tools/call"
+        && tools::operation(request["params"]["name"].as_str().unwrap_or_default()) == "ingest"
     {
         let mut error = DomainError::new(
             ErrorCode::Internal,
@@ -366,11 +354,9 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
             Retryability::Retryable,
             EffectStatus::Unknown,
         );
-        error.request_id = request
-            .params
-            .arguments
-            .and_then(|args| args.request_id)
-            .and_then(RequestId::new);
+        error.request_id = request["params"]["arguments"]["request_id"]
+            .as_str()
+            .and_then(|id| RequestId::new(id.to_owned()));
         return error;
     }
     wire::failure(ErrorCode::Internal, operation, cause)
@@ -425,6 +411,120 @@ mod tests {
     use rusqlite::Connection;
 
     #[tokio::test]
+    async fn sdk_failures_never_claim_an_ingestion_was_not_applied() {
+        let call = |name, arguments| json!({"method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let id = Some("request");
+        for (body, operation, effect, request_id) in [
+            (
+                call(
+                    "luggage_ingest",
+                    json!({"request_id": "request", "sources": 1}),
+                ),
+                "ingest",
+                "unknown",
+                id,
+            ),
+            (
+                call("luggage_ingest", json!({"request_id": "bad id"})),
+                "ingest",
+                "unknown",
+                None,
+            ),
+            (
+                call("luggage_ingest", json!({"request_id": 1})),
+                "ingest",
+                "unknown",
+                None,
+            ),
+            (
+                call("luggage_ingest", json!("private")),
+                "ingest",
+                "unknown",
+                None,
+            ),
+            (
+                call("luggage_job", json!({"job_id": "job"})),
+                "http",
+                "not_applied",
+                None,
+            ),
+        ] {
+            let body = Bytes::from(body.to_string());
+            let http = rejected(Uuid::nil(), StatusCode::INTERNAL_SERVER_ERROR, &body);
+            let rpc = protocol_error(
+                StatusCode::OK,
+                Uuid::nil(),
+                None,
+                rmcp::model::ErrorCode::INTERNAL_ERROR,
+                body.clone(),
+            );
+            for (response, pointer, operation) in [
+                (http, "/error", operation),
+                (
+                    rpc,
+                    "/error/data/error",
+                    if operation == "http" {
+                        "mcp"
+                    } else {
+                        operation
+                    },
+                ),
+            ] {
+                let reply = to_bytes(response.into_body(), SMALL_BODY).await.unwrap();
+                let reply: Value = serde_json::from_slice(&reply).unwrap();
+                let error = reply.pointer(pointer).unwrap();
+                assert_eq!(error["operation"], operation, "{body:?}");
+                assert_eq!(error["effect"], effect, "{body:?}");
+                assert_eq!(error["request_id"].as_str(), request_id, "{body:?}");
+                if effect == "unknown" {
+                    assert_eq!(error["retryability"], "retryable");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_body_times_out_before_dispatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &temp.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let tools = Tools::new(store);
+        let token = "upload-timeout";
+        let app = router(
+            Sha256::digest(token).into(),
+            &tools,
+            CancellationToken::new(),
+            None,
+            Duration::from_millis(25),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let reply = timeout(Duration::from_secs(2), async {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            reply
+        }).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"schema_version": 1, "error": {
+                "code": "deadline_exceeded", "cause": "body_deadline", "operation": "http",
+                "retryability": "retryable", "effect": "not_applied",
+            }})
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn stalled_receipts_hold_only_their_pool_and_expire() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("vault");
@@ -444,6 +544,7 @@ mod tests {
             &tools,
             CancellationToken::new(),
             None,
+            BODY_DEADLINE,
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());

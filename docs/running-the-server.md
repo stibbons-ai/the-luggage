@@ -18,7 +18,7 @@ token_file = "/Users/me/.config/luggage/token"
 path = "/Users/me/.config/luggage/vault.sqlite"
 ```
 
-The vault directory must already exist. The server creates a new vault if the file is absent; it refuses foreign files and incompatible vaults. Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` in `server.toml` to the hostnames it forwards.
+The vault directory must already exist. The server creates a new vault if the file is absent; it refuses foreign files and incompatible vaults. If the vault file is missing but its `-wal`, `-shm` or `-journal` file is still there, the server refuses to start with `orphaned_vault_sidecars` and leaves those files alone: restore the vault file next to them, because they can hold accepted originals. Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` in `server.toml` to the hostnames it forwards.
 
 Save `$HOME/.config/luggage/client.toml`:
 
@@ -29,7 +29,7 @@ token_file = "/Users/me/.config/luggage/token"
 
 The CLI only connects to plain HTTP on loopback. `serve` and `job` both accept `--config P` to select a different file.
 
-Start with `luggage serve`. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
+Start with `luggage serve`. It logs JSON events to stderr; keep reading them, because events are dropped while stderr is full. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
