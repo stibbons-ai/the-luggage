@@ -5,70 +5,54 @@ pub use ingestion::{
     AcceptedJob, ContentHash, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ErrorCode {
-    InvalidRequest,
-    RequestConflict,
-    JobNotFound,
-    StorageFailed,
-    Overloaded,
-    DeadlineExceeded,
-    Internal,
-    Unauthorized,
-    PayloadTooLarge,
-    ConfigurationFailed,
-    TransportFailed,
-}
-
-impl ErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidRequest => "invalid_request",
-            Self::RequestConflict => "request_conflict",
-            Self::JobNotFound => "job_not_found",
-            Self::StorageFailed => "storage_failed",
-            Self::Overloaded => "overloaded",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::Internal => "internal",
-            Self::Unauthorized => "unauthorized",
-            Self::PayloadTooLarge => "payload_too_large",
-            Self::ConfigurationFailed => "configuration_failed",
-            Self::TransportFailed => "transport_failed",
+macro_rules! named_enum {
+    ($name:ident { $($variant:ident = $text:literal),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum $name {
+            $($variant),*
         }
-    }
-}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Retryability {
-    Retryable,
-    Permanent,
-}
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),*
+                }
+            }
 
-impl Retryability {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Retryable => "retryable",
-            Self::Permanent => "permanent",
+            pub fn parse(text: &str) -> Option<Self> {
+                match text {
+                    $($text => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
-    }
+    };
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EffectStatus {
-    NotApplied,
-    Applied,
-    Unknown,
-}
+named_enum!(ErrorCode {
+    InvalidRequest = "invalid_request",
+    RequestConflict = "request_conflict",
+    JobNotFound = "job_not_found",
+    StorageFailed = "storage_failed",
+    Overloaded = "overloaded",
+    DeadlineExceeded = "deadline_exceeded",
+    Internal = "internal",
+    Unauthorized = "unauthorized",
+    PayloadTooLarge = "payload_too_large",
+    ConfigurationFailed = "configuration_failed",
+    TransportFailed = "transport_failed",
+});
 
-impl EffectStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NotApplied => "not_applied",
-            Self::Applied => "applied",
-            Self::Unknown => "unknown",
-        }
-    }
-}
+named_enum!(Retryability {
+    Retryable = "retryable",
+    Permanent = "permanent",
+});
+
+named_enum!(EffectStatus {
+    NotApplied = "not_applied",
+    Applied = "applied",
+    Unknown = "unknown",
+});
 
 #[derive(Debug)]
 pub struct DomainError {

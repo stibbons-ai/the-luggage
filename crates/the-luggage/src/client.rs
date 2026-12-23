@@ -1,3 +1,5 @@
+mod reply;
+
 use std::{
     error::Error,
     ffi::OsStr,
@@ -123,7 +125,11 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
     let connection = match connection {
         Ok(connection) => connection,
         Err(error) if error.auth_challenge().is_some() => return Err(unauthorized()),
-        Err(ClientInitializeError::JsonRpcError(error)) => return rejected(error),
+        Err(ClientInitializeError::JsonRpcError(error)) => return rejected(error, id),
+        // rmcp keeps this error outside `source()`.
+        Err(ClientInitializeError::TransportError { error, .. }) => {
+            return Err(transport_failure(&error));
+        }
         Err(error) => return Err(transport_failure(&error)),
     };
     let args = [("job_id".into(), json!(id.as_str()))]
@@ -138,31 +144,23 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
     let result = match result {
         Ok(result) => result,
         Err(error) if error.auth_challenge().is_some() => return Err(unauthorized()),
-        Err(ServiceError::McpError(error)) => return rejected(error),
+        Err(ServiceError::McpError(error)) => return rejected(error, id),
         Err(ServiceError::Timeout { .. }) => return Err(deadline()),
         Err(error) => return Err(transport_failure(&error)),
     };
     let value = result.structured_content.ok_or_else(invalid_response)?;
     let success = !result.is_error.unwrap_or(false);
-    if value["schema_version"] != 1
-        || (if success {
-            value["state"] != "accepted" || value["job_id"] != id.as_str()
-        } else {
-            !value["error"].is_object()
-        })
-    {
-        return Err(invalid_response());
-    }
-    Ok((success, value))
+    let value = if success {
+        reply::receipt(value, id)
+    } else {
+        reply::failure(value, id)
+    };
+    Ok((success, value.ok_or_else(invalid_response)?))
 }
 
-fn rejected(error: rmcp::ErrorData) -> Result<(bool, Value), DomainError> {
-    match error.data {
-        Some(value) if value["schema_version"] == 1 && value["error"].is_object() => {
-            Ok((false, value))
-        }
-        _ => Err(invalid_response()),
-    }
+fn rejected(error: rmcp::ErrorData, id: &JobId) -> Result<(bool, Value), DomainError> {
+    let value = error.data.and_then(|value| reply::failure(value, id));
+    Ok((false, value.ok_or_else(invalid_response)?))
 }
 
 fn transport_failure(error: &(dyn Error + 'static)) -> DomainError {
@@ -170,6 +168,15 @@ fn transport_failure(error: &(dyn Error + 'static)) -> DomainError {
     while let Some(error) = cause {
         let request_error = match error.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
             Some(StreamableHttpError::Client(error)) => Some(error),
+            Some(StreamableHttpError::HttpStatus(error)) if error.status == 503 => {
+                return DomainError::new(
+                    ErrorCode::Overloaded,
+                    "http",
+                    "server_unavailable",
+                    Retryability::Retryable,
+                    EffectStatus::NotApplied,
+                );
+            }
             _ => error.downcast_ref::<reqwest::Error>(),
         };
         if let Some(error) = request_error {
@@ -179,18 +186,6 @@ fn transport_failure(error: &(dyn Error + 'static)) -> DomainError {
             if error.is_connect() {
                 return unavailable("server_unreachable");
             }
-        }
-        if let Some(error) =
-            error.downcast_ref::<rmcp::transport::streamable_http_client::HttpStatusError>()
-            && error.status == 503
-        {
-            return DomainError::new(
-                ErrorCode::Overloaded,
-                "http",
-                "server_unavailable",
-                Retryability::Retryable,
-                EffectStatus::NotApplied,
-            );
         }
         cause = error.source();
     }
