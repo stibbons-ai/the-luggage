@@ -209,6 +209,35 @@ fn malformed_replies_are_refused_without_echoing_them() {
 }
 
 #[test]
+fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
+    for hash in ["ab".repeat(32), "cd".repeat(32)] {
+        let reply = with(
+            receipt(),
+            "/sources",
+            json!([
+                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3},
+                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3},
+                {"key": "a", "sha256": hash, "bytes": 3},
+            ]),
+        );
+        let port = peer(200, 200, structured(false, &reply), 2);
+        for json in [true, false] {
+            let output = lookup(port, json);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            if json {
+                let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(error["error"]["cause"], "invalid_server_response");
+            } else {
+                assert!(output.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("invalid_server_response")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn additive_reply_fields_are_dropped() {
     let mut accepted = receipt();
     accepted["later"] = json!(MARKER);

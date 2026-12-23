@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use luggage_domain::{
     AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey,
     SourceReceipt, VaultName,
@@ -65,7 +67,11 @@ pub(super) fn receipt(value: Value, id: &JobId) -> Option<Value> {
                 bytes: source.bytes,
             })
         })
-        .collect::<Option<_>>()?;
+        .collect::<Option<Vec<_>>>()?;
+    let mut keys = BTreeSet::new();
+    if sources.iter().any(|source| !keys.insert(&source.key)) {
+        return None;
+    }
     Some(wire::receipt(&AcceptedJob {
         job_id: id.clone(),
         request_id: RequestId::new(receipt.request_id)?,
