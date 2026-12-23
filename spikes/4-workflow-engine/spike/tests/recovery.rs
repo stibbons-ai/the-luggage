@@ -622,12 +622,7 @@ fn crash_at_retry_and_upgrade_checkpoints() {
                 &["--fault", marker],
             );
             let input = submission(1, &[1]);
-            let _request = if engine == "durare" && marker == "changed.before" {
-                Some(old.send_unacknowledged(&input))
-            } else {
-                old.accepted(&input);
-                None
-            };
+            old.accepted(&input);
             old.at(marker);
             assert_eq!(job_ids(&path), [1]);
             old.kill();
@@ -1043,7 +1038,7 @@ fn search_and_status_have_capacity_when_submit_is_saturated() {
             &["--fault", marker],
         );
         let _requests = (2..=5)
-            .map(|id| server.send_unacknowledged(&submission(id, &[id])))
+            .map(|id| server.send_unacknowledged(&submission(id, &[1])))
             .collect::<Vec<_>>();
         for _ in 0..4 {
             server.at(marker);
