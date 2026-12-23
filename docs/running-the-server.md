@@ -1,0 +1,46 @@
+# Run the Luggage server
+
+Create a private token file and the configuration directory:
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/luggage"
+openssl rand -hex 32 > "$HOME/.config/luggage/token"
+```
+
+Save `$HOME/.config/luggage/server.toml`, replacing `/Users/me` with your absolute home directory:
+
+```toml
+listen = "127.0.0.1:8765" # default
+token_file = "/Users/me/.config/luggage/token"
+
+[vaults.personal]
+path = "/Users/me/.config/luggage/vault.sqlite"
+```
+
+The vault directory must already exist. The server creates a new vault if the file is absent; it refuses foreign files and incompatible vaults. Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` in `server.toml` to the hostnames it forwards.
+
+Save `$HOME/.config/luggage/client.toml`:
+
+```toml
+url = "http://127.0.0.1:8765/mcp" # default
+token_file = "/Users/me/.config/luggage/token"
+```
+
+The CLI only connects to plain HTTP on loopback. `serve` and `job` both accept `--config P` to select a different file.
+
+Start with `luggage serve`. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
+  curl -sS -H @- -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luggage_ingest","arguments":{"request_id":"note-001","sources":[{"key":"example/note","content":"Hello\n"}]}}}' \
+    http://127.0.0.1:8765/mcp
+```
+
+A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`.
+
+Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
+
+For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means no write took effect. For `unknown`, reconcile first or replay the identical ingestion request with its original ID. Never repeat an applied write under a new ID.
