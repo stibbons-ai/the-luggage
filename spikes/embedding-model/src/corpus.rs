@@ -1,4 +1,4 @@
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
@@ -7,7 +7,7 @@ pub enum Lang {
     En,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     ExactTerm,
@@ -16,27 +16,30 @@ pub enum Category {
     EnToDe,
 }
 
+impl Category {
+    pub const ALL: [Self; 4] = [
+        Self::ExactTerm,
+        Self::Paraphrase,
+        Self::DeToEn,
+        Self::EnToDe,
+    ];
+}
+
 #[derive(Deserialize)]
 pub struct Memory {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub id: String,
     #[cfg_attr(not(test), allow(dead_code))]
     pub lang: Lang,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub text: String,
 }
 
 #[derive(Deserialize)]
 pub struct Query {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub id: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub category: Category,
     #[cfg_attr(not(test), allow(dead_code))]
     pub lang: Lang,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub text: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub relevant: Vec<String>,
 }
 

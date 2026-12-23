@@ -1,12 +1,372 @@
 mod corpus;
+mod metrics;
+mod ollama;
+mod probes;
 
-fn main() {}
+use corpus::{Category, Memory, Query};
+use metrics::{Ranker, Score, mean, paired_interval, score};
+use ollama::{MODELS, Model, Ollama, Result};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+    process::Command,
+    time::Instant,
+};
+
+const RESULTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/results");
+const BATCH: usize = 16;
+const REPEATS: usize = 3;
+const LATENCY_QUERIES: usize = 12;
+
+fn output(command: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(command).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{command} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn save(name: &str, value: &impl Serialize) -> Result<()> {
+    let file = Path::new(RESULTS).join(name);
+    let temporary = file.with_extension("tmp");
+    {
+        let mut writer = BufWriter::new(File::create(&temporary)?);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    fs::rename(temporary, file)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct QueryResult<'a> {
+    id: &'a str,
+    category: Category,
+    top_10: Vec<&'a str>,
+    score: Score,
+}
+
+#[derive(Serialize)]
+struct Quality<'a> {
+    model: &'static str,
+    dimensions: usize,
+    categories: BTreeMap<Category, Score>,
+    macro_average: Score,
+    queries: Vec<QueryResult<'a>>,
+}
+
+fn collect_vectors(client: &Ollama, model: Model, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    let mut vectors = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(BATCH) {
+        vectors.extend(client.embed(model, batch, None)?.embeddings);
+    }
+    Ok(vectors)
+}
+
+fn quality<'a>(
+    client: &Ollama,
+    model: Model,
+    memories: &'a [Memory],
+    queries: &'a [Query],
+    docs: &[String],
+    questions: &[String],
+) -> Result<Quality<'a>> {
+    let doc_vectors = collect_vectors(client, model, docs)?;
+    let query_vectors = collect_vectors(client, model, questions)?;
+    let dimensions = doc_vectors[0].len();
+    if doc_vectors
+        .iter()
+        .chain(&query_vectors)
+        .any(|v| v.len() != dimensions)
+    {
+        return Err(format!("{}: vector dimension changed between requests", model.tag).into());
+    }
+    let indices: BTreeMap<_, _> = memories
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.as_str(), i))
+        .collect();
+    let ranker = Ranker::new(&doc_vectors);
+    let queries: Vec<_> = queries
+        .iter()
+        .zip(&query_vectors)
+        .map(|(query, vector)| {
+            let ranks = ranker.rank(vector);
+            let relevant: Vec<_> = query
+                .relevant
+                .iter()
+                .map(|id| indices[id.as_str()])
+                .collect();
+            let top_10 = ranks
+                .iter()
+                .take(10)
+                .map(|&i| memories[i].id.as_str())
+                .collect();
+            QueryResult {
+                id: &query.id,
+                category: query.category,
+                top_10,
+                score: score(&ranks, &relevant),
+            }
+        })
+        .collect();
+    let categories: BTreeMap<_, _> = Category::ALL
+        .into_iter()
+        .map(|category| {
+            (
+                category,
+                mean(
+                    queries
+                        .iter()
+                        .filter(|q| q.category == category)
+                        .map(|q| q.score),
+                ),
+            )
+        })
+        .collect();
+    Ok(Quality {
+        model: model.tag,
+        dimensions,
+        macro_average: mean(categories.values().copied()),
+        categories,
+        queries,
+    })
+}
+
+fn intervals(quality: &[Quality<'_>]) -> Vec<Value> {
+    let mut pairs = Vec::new();
+    for (i, a) in quality.iter().enumerate() {
+        for b in &quality[i + 1..] {
+            let differences: Vec<Vec<_>> = Category::ALL
+                .into_iter()
+                .map(|cat| {
+                    a.queries
+                        .iter()
+                        .zip(&b.queries)
+                        .filter(|(a, _)| a.category == cat)
+                        .map(|(a, b)| a.score.mrr_10 - b.score.mrr_10)
+                        .collect()
+                })
+                .collect();
+            pairs.push(json!({
+                "left": a.model, "right": b.model, "left_minus_right": a.macro_average.mrr_10 - b.macro_average.mrr_10,
+                "interval_95": paired_interval(&differences),
+            }));
+        }
+    }
+    pairs
+}
+
+#[derive(Serialize)]
+struct Timing {
+    count: usize,
+    seconds: f64,
+    ollama_tokens: usize,
+    ollama_load_ns: u64,
+}
+
+fn timed(client: &Ollama, model: Model, texts: &[String]) -> Result<Timing> {
+    let start = Instant::now();
+    let response = client.embed(model, texts, None)?;
+    Ok(Timing {
+        seconds: start.elapsed().as_secs_f64(),
+        count: texts.len(),
+        ollama_tokens: response.prompt_eval_count,
+        ollama_load_ns: response.load_duration,
+    })
+}
+
+fn throughput(
+    client: &Ollama,
+    model: Model,
+    repeat: usize,
+    docs: &[String],
+    questions: &[String],
+) -> Result<Value> {
+    let before = output("sysctl", &["-n", "vm.loadavg"])?;
+    let warmed = timed(client, model, &docs[..BATCH])?;
+    let batches = docs
+        .chunks(BATCH)
+        .map(|batch| timed(client, model, batch))
+        .collect::<Result<Vec<_>>>()?;
+    let seconds: f64 = batches.iter().map(|b| b.seconds).sum();
+    let tokens: usize = batches.iter().map(|b| b.ollama_tokens).sum();
+    if tokens == 0 {
+        return Err(format!(
+            "{}: no document token counts in throughput response",
+            model.tag
+        )
+        .into());
+    }
+    let query_samples = questions
+        .iter()
+        .step_by(questions.len() / LATENCY_QUERIES)
+        .map(|q| timed(client, model, std::slice::from_ref(q)))
+        .collect::<Result<Vec<_>>>()?;
+    let after = output("sysctl", &["-n", "vm.loadavg"])?;
+    Ok(json!({
+        "model": model.tag, "repeat": repeat, "load_before": before, "load_after": after,
+        "warmup": warmed, "document_batches": batches, "query_samples": query_samples,
+        "document_texts_per_second": docs.len() as f64 / seconds, "document_tokens_per_second": tokens as f64 / seconds,
+    }))
+}
+
+fn main() -> Result<()> {
+    fs::create_dir_all(RESULTS)?;
+    let (memories, queries) = corpus::load()?;
+    let client = Ollama::new();
+    let tags = client.tags()?;
+    let tags: Vec<_> = MODELS
+        .iter()
+        .map(|model| {
+            tags.iter()
+                .find(|t| t.name == model.tag)
+                .ok_or_else(|| format!("{}: model is not pulled", model.tag))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    save(
+        "run.json",
+        &json!({
+            "started_utc": output("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])?,
+            "machine": output("sysctl", &["-n", "hw.model"])?,
+            "cpu": output("sysctl", &["-n", "machdep.cpu.brand_string"])?,
+            "memory_bytes": output("sysctl", &["-n", "hw.memsize"])?.parse::<u64>()?,
+            "load_average": output("sysctl", &["-n", "vm.loadavg"])?,
+            "ollama": client.version()?, "served_tags": tags,
+            "configuration": MODELS.iter().map(|model| json!({"model": model, "card_url": model.file_url("README.md")})).collect::<Vec<_>>(),
+            "memories": memories.len(), "queries": queries.len(), "batch_size": BATCH,
+            "throughput_repeats": REPEATS, "query_samples_per_repeat": LATENCY_QUERIES,
+            "bootstrap_draws": metrics::BOOTSTRAP_DRAWS, "bootstrap_seed": metrics::BOOTSTRAP_SEED,
+            "truncate": false,
+        }),
+    )?;
+
+    let inputs = MODELS.map(|model| {
+        let docs = memories
+            .iter()
+            .map(|m| format!("{}{}", model.document_prefix, m.text))
+            .collect::<Vec<_>>();
+        let questions = queries
+            .iter()
+            .map(|q| format!("{}{}", model.query_prefix, q.text))
+            .collect::<Vec<_>>();
+        (docs, questions)
+    });
+
+    let mut quality_results = Vec::new();
+    for (model, (docs, questions)) in MODELS.into_iter().zip(&inputs) {
+        eprintln!("Quality: {}", model.tag);
+        quality_results.push(quality(
+            &client, model, &memories, &queries, docs, questions,
+        )?);
+    }
+    save(
+        "quality.json",
+        &json!({"models": quality_results, "paired_bootstrap": intervals(&quality_results)}),
+    )?;
+
+    let mut timings = Vec::new();
+    for round in 0..REPEATS {
+        for offset in 0..MODELS.len() {
+            let index = (round + offset) % MODELS.len();
+            let model = MODELS[index];
+            let (docs, questions) = &inputs[index];
+            eprintln!("Throughput: {} repeat {}", model.tag, round + 1);
+            timings.push(throughput(&client, model, round + 1, docs, questions)?);
+        }
+    }
+    save("throughput.json", &timings)?;
+
+    let mut token_counts = Vec::new();
+    for (model, (docs, questions)) in MODELS.into_iter().zip(&inputs) {
+        eprintln!("Tokenizer audit: {}", model.tag);
+        token_counts.push(probes::tokenizer_audit(
+            &client,
+            model,
+            memories.iter().map(|m| m.id.as_str()).zip(docs),
+            queries.iter().map(|q| q.id.as_str()).zip(questions),
+        )?);
+    }
+    save("token-counts.json", &token_counts)?;
+
+    let mut contexts = Vec::new();
+    for (model, tag) in MODELS.into_iter().zip(&tags) {
+        let manifest_limit = tag.details.context_length;
+        // Don't exercise a 262K MLX metadata value on a shared host when the card supports only 8K.
+        let explicit = if tag.details.runner == "mlx" {
+            model.card_context
+        } else {
+            manifest_limit
+        };
+        let ceiling = explicit + 16;
+        eprintln!("Context: {} server default", model.tag);
+        let default = probes::context(&client, model, ceiling, None)?;
+        eprintln!("Context: {} explicit num_ctx={explicit}", model.tag);
+        let configured = probes::context(&client, model, ceiling, Some(explicit))?;
+        let accepted = configured["largest_accepted_tokens"]
+            .as_u64()
+            .ok_or("missing context result")?;
+        contexts.push(
+            json!({"model": model.tag, "default": default, "explicit": configured,
+            "usable_with_explicit_num_ctx": accepted.min(model.card_context as u64)}),
+        );
+        save("context.json", &contexts)?;
+    }
+    let after = client.tags()?;
+    for tag in tags {
+        if !after
+            .iter()
+            .any(|t| t.name == tag.name && t.digest == tag.digest)
+        {
+            return Err(format!("{}: tag digest changed during the run", tag.name).into());
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::corpus::{Category, Lang, load};
     use regex::Regex;
     use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn exact_ranking_counts_every_relevant_memory_and_only_the_first_hit_for_mrr() {
+        use super::metrics::{Ranker, score};
+
+        let query = [1., 0.];
+        let memories = [
+            [1., 0.],
+            [3., 1.],
+            [0., 1.],
+            [-1., 0.],
+            [2., 2.],
+            [1., 2.],
+            [1., 3.],
+            [1., 4.],
+            [1., 5.],
+            [1., 6.],
+            [1., 7.],
+        ];
+        let docs = memories.map(Vec::from);
+        let ranks = Ranker::new(&docs).rank(&query);
+        assert_eq!(&ranks[..5], &[0, 1, 4, 5, 6]);
+        let several = score(&ranks, &[1, 6, 3]);
+        assert_eq!(several.recall_1, 0.);
+        assert_eq!(several.recall_5, 2. / 3.);
+        assert_eq!(several.mrr_10, 0.5);
+        assert_eq!(score(&ranks, &[3]).mrr_10, 0.);
+        assert_eq!(score(&ranks, &[0]).recall_1, 1.);
+    }
 
     #[test]
     fn synthetic_corpus_has_judgments_in_each_direction_and_no_contact_data() {
