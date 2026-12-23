@@ -99,6 +99,7 @@ fn concurrent_first_open_and_replay_converge() {
         let work = || {
             barrier.wait();
             let app = Ingestion::new(open(&path));
+            barrier.wait();
             submit(&app, "same", &[("a", b"a")]).unwrap().job_id
         };
         let a = scope.spawn(work);
@@ -189,10 +190,91 @@ fn failure_at_real_commit_has_unknown_effect() {
         (error.cause, error.retryability.as_str(), error.effect),
         ("storage_constraint", "retryable", EffectStatus::Unknown)
     );
+    db.execute_batch("DROP TRIGGER reject_commit").unwrap();
+    let next = submit(&app, "next", &[("a", b"abc")]).unwrap();
+    assert_eq!(
+        db.query_row("SELECT request_id FROM jobs", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        next.request_id.as_str()
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        0
+        1
+    );
+}
+
+#[test]
+fn malformed_stored_jobs_never_produce_a_receipt() {
+    for sql in [
+        "UPDATE jobs SET request_id=''",
+        "UPDATE sources SET key=char(10)",
+        "UPDATE revisions SET size=-1",
+        "UPDATE revisions SET hash=x'00'",
+        "DELETE FROM job_revisions",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let app = Ingestion::new(open(&path));
+        let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        db.execute_batch(sql).unwrap();
+        assert_eq!(
+            app.job(job.job_id).unwrap_err().cause,
+            "storage_corrupt",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn orphan_sidecars_are_preserved_without_creating_a_vault() {
+    for suffixes in [&["-wal"][..], &["-wal", "-shm"][..], &["-journal"][..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        for suffix in suffixes {
+            fs::write(dir.path().join(format!("vault{suffix}")), suffix).unwrap();
+        }
+        let result = SqliteStore::open(&path, VaultName::new("work".into()).unwrap());
+        assert_eq!(
+            result.err().map(|error| error.cause),
+            Some("orphaned_vault_sidecars")
+        );
+        assert!(!path.exists());
+        for suffix in suffixes {
+            assert_eq!(
+                fs::read(dir.path().join(format!("vault{suffix}"))).unwrap(),
+                suffix.as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opens_a_symlink_to_a_vault_but_refuses_a_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let link = dir.path().join("link");
+    let app = Ingestion::new(open(&path));
+    let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        Ingestion::new(open(&link)).job(job.job_id.clone()).unwrap(),
+        job
+    );
+    let dangling = dir.path().join("dangling");
+    symlink(dir.path().join("missing"), &dangling).unwrap();
+    assert_eq!(
+        SqliteStore::open(&dangling, VaultName::new("work".into()).unwrap())
+            .err()
+            .unwrap()
+            .cause,
+        "vault_not_regular_file"
     );
 }
 

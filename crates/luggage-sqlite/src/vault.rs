@@ -1,12 +1,13 @@
 use std::{
     fs::{self, File},
     io,
+    os::unix::fs::MetadataExt,
     path::Path,
     time::Duration,
 };
 
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultName};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
 const SCHEMA_VERSION: i32 = 1;
@@ -29,13 +30,26 @@ pub(crate) fn open(
             false
         }
         Ok(_) => return Err(startup_error("vault_not_regular_file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => create(path, parent, vault)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if orphaned_sidecar(path)? {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => false,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(startup_error("orphaned_vault_sidecars"));
+                    }
+                    Err(error) => return Err(file_error(error)),
+                }
+            } else {
+                create(path, parent, vault)?
+            }
+        }
         Err(error) => return Err(file_error(error)),
     };
-    let read = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
-    // Even closing a write-capable connection can checkpoint a foreign WAL.
+    let path = fs::canonicalize(path).map_err(file_error)?;
+    let identity = identity(&path)?;
+    let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
     verify(&read, vault)?;
-    let write = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
+    let write = open_writer(&path, identity, vault)?;
     let mode: String = write
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(sql_error)?;
@@ -44,17 +58,98 @@ pub(crate) fn open(
     }
     configure_writer(&write).map_err(sql_error)?;
     // Also cover a concurrent creator that published but has not synced the directory.
-    File::open(parent)
+    File::open(path.parent().expect("canonical vault file has a parent"))
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
     Ok((write, read, new))
 }
 
+fn orphaned_sidecar(path: &Path) -> Result<bool, DomainError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(sidecar) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(file_error(error)),
+        }
+    }
+    Ok(false)
+}
+
+fn identity(path: &Path) -> Result<(u64, u64), DomainError> {
+    let metadata = fs::symlink_metadata(path).map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(startup_error("vault_not_regular_file"));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn open_writer(
+    path: &Path,
+    expected: (u64, u64),
+    vault: &VaultName,
+) -> Result<Connection, DomainError> {
+    let db =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
+    // Closing an unverified write connection must not checkpoint its WAL.
+    db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(sql_error)?;
+    if identity(path)? != expected {
+        return Err(startup_error("vault_file_replaced"));
+    }
+    configure_connection(&db).map_err(sql_error)?;
+    verify(&db, vault)?;
+    db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .map_err(sql_error)?;
+    Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_between_opens_is_refused_without_changes() {
+        for foreign in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault");
+            let displaced = dir.path().join("displaced");
+            let replacement = dir.path().join("replacement");
+            let name = VaultName::new("work".into()).unwrap();
+            create(&path, dir.path(), &name).unwrap();
+            if foreign {
+                Connection::open(&replacement)
+                    .unwrap()
+                    .execute_batch("CREATE TABLE sample (id INTEGER)")
+                    .unwrap();
+            } else {
+                create(&replacement, dir.path(), &name).unwrap();
+            }
+            let original_bytes = fs::read(&path).unwrap();
+            let replacement_bytes = fs::read(&replacement).unwrap();
+            let expected = identity(&path).unwrap();
+            let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            verify(&read, &name).unwrap();
+            fs::rename(&path, &displaced).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+            let result = open_writer(&path, expected, &name);
+            assert_eq!(fs::read(displaced).unwrap(), original_bytes);
+            assert_eq!(fs::read(path).unwrap(), replacement_bytes);
+            assert_eq!(result.unwrap_err().cause, "vault_file_replaced");
+        }
+    }
+}
+
 fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, flags)?;
-    db.busy_timeout(BUSY_TIMEOUT)?;
-    db.pragma_update(None, "foreign_keys", true)?;
+    configure_connection(&db)?;
     Ok(db)
+}
+
+fn configure_connection(db: &Connection) -> rusqlite::Result<()> {
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.pragma_update(None, "foreign_keys", true)
 }
 
 fn configure_writer(db: &Connection) -> rusqlite::Result<()> {

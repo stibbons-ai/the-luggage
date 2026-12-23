@@ -44,13 +44,18 @@ impl SqliteStore {
         let mut sources = Vec::new();
         while let Some(row) = rows.next().map_err(|error| failure(&error))? {
             let key = row.get(0).map_err(|error| failure(&error))?;
-            let hash = row.get::<_, [u8; 32]>(1).map_err(|error| failure(&error))?;
+            let hash = row
+                .get::<_, [u8; 32]>(1)
+                .map_err(|_| StoreFailure::Corrupt)?;
             let bytes: i64 = row.get(2).map_err(|error| failure(&error))?;
             sources.push(SourceReceipt {
                 key: SourceKey::new(key).ok_or(StoreFailure::Corrupt)?,
                 hash: ContentHash::new(hash),
                 bytes: bytes.try_into().map_err(|_| StoreFailure::Corrupt)?,
             });
+        }
+        if sources.is_empty() {
+            return Err(StoreFailure::Corrupt);
         }
         Ok(AcceptedJob {
             job_id,
