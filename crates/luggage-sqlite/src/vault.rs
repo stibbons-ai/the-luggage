@@ -47,6 +47,7 @@ pub(crate) fn open(
     };
     let path = fs::canonicalize(path).map_err(file_error)?;
     let identity = identity(&path)?;
+    verify_main(&path, vault)?;
     let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
     verify(&read, vault)?;
     let write = open_writer(&path, identity, vault)?;
@@ -103,6 +104,27 @@ fn open_writer(
     db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
         .map_err(sql_error)?;
     Ok(db)
+}
+
+fn verify_main(path: &Path, vault: &VaultName) -> Result<(), DomainError> {
+    use std::fmt::Write as _;
+
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a string cannot fail");
+        }
+    }
+    uri.push_str("?immutable=1");
+    // Identity is published in the main file and never changes. Check it without touching sidecars.
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(sql_error)?;
+    verify(&db, vault)
 }
 
 fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
@@ -222,6 +244,34 @@ fn sql_error(error: rusqlite::Error) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_verified_writer_checkpoints_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let wal = dir.path().join("vault-wal");
+        let name = VaultName::new("work".into()).unwrap();
+        create(&path, dir.path(), &name).unwrap();
+        let expected = identity(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        db.execute_batch("CREATE TABLE pending (id INTEGER)")
+            .unwrap();
+        drop(db);
+        let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+
+        let other = VaultName::new("other".into()).unwrap();
+        assert_eq!(
+            open_writer(&path, expected, &other).unwrap_err().cause,
+            "vault_identity_mismatch"
+        );
+        assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
+
+        drop(open_writer(&path, expected, &name).unwrap());
+        assert!(!wal.exists());
+        assert_ne!(fs::read(&path).unwrap(), before.0);
+    }
 
     #[test]
     fn replacement_between_opens_is_refused_without_changes() {

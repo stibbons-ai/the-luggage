@@ -533,7 +533,7 @@ mod tests {
             INSERT INTO jobs VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
-            INSERT INTO revisions(source_id, original, hash, size) SELECT id, x'', zeroblob(32), 0 FROM sources;
+            INSERT INTO revisions(source_id, original, hash) SELECT id, x'', zeroblob(32) FROM sources;
             INSERT INTO job_revisions SELECT 'large', id FROM revisions;
         ").unwrap();
 

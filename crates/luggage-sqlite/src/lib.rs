@@ -37,7 +37,7 @@ impl SqliteStore {
             .optional()
             .map_err(|error| failure(&error))?
             .ok_or(StoreFailure::NotFound)?;
-        let mut statement = db.prepare("SELECT s.key, r.hash, r.size FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(|error| failure(&error))?;
+        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original) FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(|error| failure(&error))?;
         let mut rows = statement
             .query([job_id.as_str()])
             .map_err(|error| failure(&error))?;
@@ -115,7 +115,7 @@ impl IngestionStore for SqliteStore {
             let mut source = tx
                 .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
                 .map_err(before_commit)?;
-            let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash, size) SELECT id, ?2, ?3, length(?2) FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
+            let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash) SELECT id, ?2, ?3 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
             let mut membership = tx.prepare("INSERT INTO job_revisions SELECT ?1, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
             for input in sources {
                 let key = input.key.as_str();

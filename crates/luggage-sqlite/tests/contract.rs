@@ -61,14 +61,10 @@ fn replay_and_revision_contract_survive_reopen() {
     assert_eq!(app.job(original.job_id.clone()).unwrap(), original);
     let db = Connection::open(&path).unwrap();
     let revisions = db
-        .prepare("SELECT original, hash, size FROM revisions ORDER BY source_id")
+        .prepare("SELECT original, hash FROM revisions ORDER BY source_id")
         .unwrap()
         .query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -79,13 +75,8 @@ fn replay_and_revision_contract_survive_reopen() {
             (
                 b"abc".to_vec(),
                 original.sources[0].hash.as_bytes().to_vec(),
-                3
             ),
-            (
-                vec![0, 255],
-                original.sources[1].hash.as_bytes().to_vec(),
-                2
-            )
+            (vec![0, 255], original.sources[1].hash.as_bytes().to_vec(),)
         ]
     );
 }
@@ -208,11 +199,24 @@ fn failure_at_real_commit_has_unknown_effect() {
 }
 
 #[test]
+fn receipt_byte_count_comes_from_the_stored_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let job = submit(&app, "req", &[("a", "Grüße".as_bytes())]).unwrap();
+    assert_eq!(job.sources[0].bytes, 7);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE revisions SET original=x'616263'")
+        .unwrap();
+    assert_eq!(app.job(job.job_id).unwrap().sources[0].bytes, 3);
+}
+
+#[test]
 fn malformed_stored_jobs_never_produce_a_receipt() {
     for sql in [
         "UPDATE jobs SET request_id=''",
         "UPDATE sources SET key=char(10)",
-        "UPDATE revisions SET size=-1",
         "UPDATE revisions SET hash=x'00'",
         "DELETE FROM job_revisions",
     ] {
@@ -280,6 +284,111 @@ fn opens_a_symlink_to_a_vault_but_refuses_a_dangling_symlink() {
     );
 }
 
+fn leave_pending_wal(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn refused_wal_identities_leave_main_and_sidecars_unchanged() {
+    for pending in [false, true] {
+        for (foreign, cause) in [(true, "foreign_vault"), (false, "vault_identity_mismatch")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault");
+            if foreign {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute_batch("PRAGMA journal_mode=WAL; PRAGMA application_id=42;")
+                    .unwrap();
+            } else {
+                drop(open(&path));
+            }
+            if pending {
+                leave_pending_wal(&path)
+                    .execute_batch("CREATE TABLE pending (id INTEGER)")
+                    .unwrap();
+            }
+            let snapshot = || {
+                std::array::from_fn::<_, 3, _>(|index| {
+                    let file = dir.path().join(["vault", "vault-wal", "vault-shm"][index]);
+                    match fs::read(file) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => panic!("{error}"),
+                    }
+                })
+            };
+            let before = snapshot();
+            assert_eq!(
+                before[1].as_ref().is_some_and(|wal| !wal.is_empty()),
+                pending
+            );
+            if !pending {
+                assert!(before[1].is_none() && before[2].is_none());
+            }
+            let error = SqliteStore::open(&path, VaultName::new("other".into()).unwrap())
+                .err()
+                .unwrap();
+            assert_eq!(error.cause, cause);
+            assert!(
+                snapshot() == before,
+                "refusal changed main, WAL or SHM: foreign={foreign} pending={pending}"
+            );
+        }
+    }
+}
+
+#[test]
+fn uri_path_and_pending_wal_are_preserved_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault %?#");
+    let wal = dir.path().join("vault %?#-wal");
+    drop(open(&path));
+    let base = fs::read(&path).unwrap();
+    let app = Ingestion::new(open(&path));
+    let checkpoint_guard = leave_pending_wal(&path);
+    checkpoint_guard
+        .execute_batch("BEGIN; SELECT * FROM jobs")
+        .unwrap();
+    let job = submit(&app, "only-in-wal", &[("a", b"original")]).unwrap();
+    drop(app);
+    drop(checkpoint_guard);
+    assert!(fs::read(&path).unwrap() == base);
+    assert!(!fs::read(&wal).unwrap().is_empty());
+    assert_eq!(
+        Ingestion::new(open(&path)).job(job.job_id.clone()).unwrap(),
+        job
+    );
+}
+
+#[test]
+fn refuses_newer_schema_in_wal_without_changing_main_or_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let wal = dir.path().join("vault-wal");
+    drop(open(&path));
+    let main = fs::read(&path).unwrap();
+    leave_pending_wal(&path)
+        .execute_batch("PRAGMA user_version=999")
+        .unwrap();
+    let pending = fs::read(&wal).unwrap();
+    assert!(!pending.is_empty());
+    assert_eq!(
+        SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+            .err()
+            .unwrap()
+            .cause,
+        "unsupported_vault_schema"
+    );
+    assert_eq!(fs::read(path).unwrap(), main);
+    assert!(fs::read(wal).unwrap() == pending);
+}
+
 #[test]
 fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
@@ -291,29 +400,11 @@ fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
         assert_eq!(error.cause, cause);
         assert_eq!(fs::read(path).unwrap(), before);
     };
-    let foreign = dir.path().join("foreign");
-    Connection::open(&foreign)
-        .unwrap()
-        .execute_batch("CREATE TABLE foreign_table (id INTEGER)")
-        .unwrap();
-    attempt(&foreign, "work", "foreign_vault");
-    let dirty_foreign = dir.path().join("foreign-with-pending-wal");
-    let db = Connection::open(&dirty_foreign).unwrap();
-    db.set_db_config(
-        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-        true,
-    )
-    .unwrap();
-    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE pending (id INTEGER); INSERT INTO pending VALUES (1)").unwrap();
-    drop(db);
-    assert!(dir.path().join("foreign-with-pending-wal-wal").is_file());
-    attempt(&dirty_foreign, "work", "foreign_vault");
     let invalid = dir.path().join("invalid");
     fs::write(&invalid, b"not SQLite").unwrap();
     attempt(&invalid, "work", "storage_corrupt");
     let path = dir.path().join("vault.sqlite");
     drop(open(&path));
-    attempt(&path, "other", "vault_identity_mismatch");
     let db = Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA user_version=999").unwrap();
     drop(db);

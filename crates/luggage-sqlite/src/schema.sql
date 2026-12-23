@@ -12,7 +12,6 @@ CREATE TABLE revisions (
     source_id INTEGER NOT NULL REFERENCES sources(id),
     original BLOB NOT NULL,
     hash BLOB NOT NULL CHECK (length(hash) = 32),
-    size INTEGER NOT NULL CHECK (size = length(original)),
     UNIQUE (source_id, hash)
 ) STRICT;
 CREATE TABLE jobs (
