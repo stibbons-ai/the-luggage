@@ -115,10 +115,6 @@ fn without(mut value: Value, parent: &str, field: &str) -> Value {
 
 #[test]
 fn transport_failures_keep_their_http_status() {
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
     for (port, code, operation, cause) in [
         (
             peer(503, 200, Value::Null, 1),
@@ -132,7 +128,7 @@ fn transport_failures_keep_their_http_status() {
             "http",
             "server_unavailable",
         ),
-        (closed, "transport_failed", "job", "server_unreachable"),
+        (0, "transport_failed", "job", "server_unreachable"),
     ] {
         let output = lookup(port, true);
         assert_eq!(output.status.code(), Some(1));
