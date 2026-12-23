@@ -1,0 +1,234 @@
+use std::{fs, path::Path, sync::Barrier, thread};
+
+use luggage_application::{Ingestion, IngestionStore};
+use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, SourceKey, VaultName};
+use luggage_sqlite::SqliteStore;
+use rusqlite::Connection;
+
+fn open(path: &Path) -> SqliteStore {
+    SqliteStore::open(path, VaultName::new("work".into()).unwrap())
+        .unwrap()
+        .0
+}
+
+fn submit<S: IngestionStore>(
+    app: &Ingestion<S>,
+    id: &str,
+    sources: &[(&str, &[u8])],
+) -> Result<AcceptedJob, luggage_domain::DomainError> {
+    app.submit(
+        RequestId::new(id.into()).unwrap(),
+        sources
+            .iter()
+            .map(|(key, content)| (SourceKey::new((*key).into()).unwrap(), content.to_vec()))
+            .collect(),
+    )
+}
+
+fn replay_contract<S: IngestionStore>(app: &Ingestion<S>) -> AcceptedJob {
+    let original = submit(app, "req", &[("a", b"abc"), ("b", &[0, 255])]).unwrap();
+    assert_eq!(
+        original.sources[0].hash.to_string(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        submit(app, "req", &[("b", &[0, 255]), ("a", b"abc")]).unwrap(),
+        original
+    );
+    for changed in [
+        vec![("a", &b"changed"[..]), ("b", &[0, 255][..])],
+        vec![("a", &b"abc"[..])],
+        vec![("a", &b"abc"[..]), ("b", &[0, 255][..]), ("c", &b"new"[..])],
+    ] {
+        let error = submit(app, "req", &changed).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.effect),
+            ("request_conflict", EffectStatus::NotApplied)
+        );
+        assert_eq!(app.job(original.job_id.clone()).unwrap(), original);
+    }
+    let second = submit(app, "req-two", &[("a", b"abc"), ("b", &[0, 255])]).unwrap();
+    assert_ne!(second.job_id, original.job_id);
+    original
+}
+
+#[test]
+fn replay_and_revision_contract_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let original = replay_contract(&Ingestion::new(open(&path)));
+    let app = Ingestion::new(open(&path));
+    assert_eq!(app.job(original.job_id.clone()).unwrap(), original);
+    let db = Connection::open(&path).unwrap();
+    let revisions = db
+        .prepare("SELECT original, hash, size FROM revisions ORDER BY source_id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        revisions,
+        [
+            (
+                b"abc".to_vec(),
+                original.sources[0].hash.as_bytes().to_vec(),
+                3
+            ),
+            (
+                vec![0, 255],
+                original.sources[1].hash.as_bytes().to_vec(),
+                2
+            )
+        ]
+    );
+}
+
+#[test]
+fn concurrent_first_open_and_replay_converge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let barrier = Barrier::new(2);
+    let ids = thread::scope(|scope| {
+        let work = || {
+            barrier.wait();
+            let app = Ingestion::new(open(&path));
+            submit(&app, "same", &[("a", b"a")]).unwrap().job_id
+        };
+        let a = scope.spawn(work);
+        let b = scope.spawn(work);
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(ids[0], ids[1]);
+    let mode = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn later_source_failure_rolls_back_every_original_and_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON sources WHEN new.key = 'z' BEGIN SELECT RAISE(FAIL, 'private'); END;").unwrap();
+    let error = submit(&app, "req", &[("a", b"abc"), ("z", b"fail")]).unwrap_err();
+    assert_eq!(
+        (error.cause, error.effect),
+        ("storage_constraint", EffectStatus::NotApplied)
+    );
+    for sql in [
+        "SELECT count(*) FROM sources",
+        "SELECT count(*) FROM revisions",
+        "SELECT count(*) FROM jobs",
+        "SELECT count(*) FROM job_revisions",
+    ] {
+        assert_eq!(
+            db.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap(),
+            0,
+            "{sql}"
+        );
+    }
+    db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    assert!(submit(&app, "req", &[("a", b"abc")]).is_ok());
+}
+
+#[test]
+fn busy_writer_does_not_prevent_reads_and_does_not_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let app = Ingestion::new(open(&path));
+    let first = submit(&app, "first", &[("a", b"abc")]).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(app.job(first.job_id.clone()).unwrap(), first);
+    let error = submit(&app, "blocked", &[("b", b"abc")]).unwrap_err();
+    assert_eq!(
+        (error.cause, error.effect),
+        ("storage_busy", EffectStatus::NotApplied)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        app.job(JobId::new("missing".into()).unwrap())
+            .unwrap_err()
+            .code
+            .as_str(),
+        "job_not_found"
+    );
+}
+
+#[test]
+fn failure_at_real_commit_has_unknown_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE deferred (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_commit AFTER INSERT ON jobs BEGIN INSERT INTO deferred VALUES (1); END;").unwrap();
+    let error = submit(&app, "not-acknowledged", &[("a", b"abc")]).unwrap_err();
+    assert_eq!(
+        (error.cause, error.retryability.as_str(), error.effect),
+        ("storage_constraint", "retryable", EffectStatus::Unknown)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = |path: &Path, name: &str, cause: &str| {
+        let before = fs::read(path).unwrap();
+        let error = SqliteStore::open(path, VaultName::new(name.into()).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.cause, cause);
+        assert_eq!(fs::read(path).unwrap(), before);
+    };
+    let foreign = dir.path().join("foreign");
+    Connection::open(&foreign)
+        .unwrap()
+        .execute_batch("CREATE TABLE foreign_table (id INTEGER)")
+        .unwrap();
+    attempt(&foreign, "work", "foreign_vault");
+    let invalid = dir.path().join("invalid");
+    fs::write(&invalid, b"not SQLite").unwrap();
+    attempt(&invalid, "work", "storage_corrupt");
+    let path = dir.path().join("vault.sqlite");
+    drop(open(&path));
+    attempt(&path, "other", "vault_identity_mismatch");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=999").unwrap();
+    drop(db);
+    attempt(&path, "work", "unsupported_vault_schema");
+    let missing = dir.path().join("missing/vault.sqlite");
+    assert_eq!(
+        SqliteStore::open(&missing, VaultName::new("work".into()).unwrap())
+            .err()
+            .unwrap()
+            .cause,
+        "vault_parent_missing"
+    );
+}

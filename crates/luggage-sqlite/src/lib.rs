@@ -1,0 +1,207 @@
+mod vault;
+
+use std::{path::Path, sync::Mutex};
+
+use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure};
+use luggage_domain::{
+    AcceptedJob, ContentHash, DomainError, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+pub struct SqliteStore {
+    vault: VaultName,
+    write: Mutex<Connection>,
+    read: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path, name: VaultName) -> Result<(Self, bool), DomainError> {
+        let (write, read, created) = vault::open(path, &name)?;
+        Ok((
+            Self {
+                vault: name,
+                write: Mutex::new(write),
+                read: Mutex::new(read),
+            },
+            created,
+        ))
+    }
+
+    fn receipt(&self, db: &Connection, job_id: JobId) -> Result<AcceptedJob, StoreFailure> {
+        let (request, accepted_at_unix_ms): (String, i64) = db
+            .query_row(
+                "SELECT request_id, accepted_at_unix_ms FROM jobs WHERE id=?1",
+                [job_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| failure(&error))?
+            .ok_or(StoreFailure::NotFound)?;
+        let mut statement = db.prepare("SELECT s.key, r.hash, r.size FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(|error| failure(&error))?;
+        let mut rows = statement
+            .query([job_id.as_str()])
+            .map_err(|error| failure(&error))?;
+        let mut sources = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| failure(&error))? {
+            let key = row.get(0).map_err(|error| failure(&error))?;
+            let hash = row.get::<_, [u8; 32]>(1).map_err(|error| failure(&error))?;
+            let bytes: i64 = row.get(2).map_err(|error| failure(&error))?;
+            sources.push(SourceReceipt {
+                key: SourceKey::new(key).ok_or(StoreFailure::Corrupt)?,
+                hash: ContentHash::new(hash),
+                bytes: bytes.try_into().map_err(|_| StoreFailure::Corrupt)?,
+            });
+        }
+        Ok(AcceptedJob {
+            job_id,
+            request_id: RequestId::new(request).ok_or(StoreFailure::Corrupt)?,
+            vault: self.vault.clone(),
+            accepted_at_unix_ms,
+            sources,
+        })
+    }
+}
+
+impl IngestionStore for SqliteStore {
+    fn submit(
+        &self,
+        request_id: &RequestId,
+        job_id: &JobId,
+        sources: &[PreparedSource],
+    ) -> Result<AcceptedJob, StoreError> {
+        let before_commit = |error| StoreError::submit(failure(&error));
+        let mut db = self
+            .write
+            .lock()
+            .map_err(|_| StoreError::submit(StoreFailure::Other))?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(before_commit)?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE request_id=?1",
+                [request_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(before_commit)?;
+        if let Some(prior) = prior {
+            let prior =
+                JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
+            let job = self.receipt(&tx, prior).map_err(StoreError::submit)?;
+            let mut submitted = sources.iter().collect::<Vec<_>>();
+            submitted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            if submitted.len() != job.sources.len()
+                || submitted
+                    .iter()
+                    .zip(&job.sources)
+                    .any(|(a, b)| a.key != b.key || a.hash != b.hash)
+            {
+                return Err(StoreError::submit(StoreFailure::Conflict));
+            }
+            return Ok(job);
+        }
+        tx.execute(
+            "INSERT INTO jobs VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+            params![job_id.as_str(), request_id.as_str()],
+        )
+        .map_err(before_commit)?;
+        {
+            let mut source = tx
+                .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
+                .map_err(before_commit)?;
+            let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash, size) SELECT id, ?2, ?3, length(?2) FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
+            let mut membership = tx.prepare("INSERT INTO job_revisions SELECT ?1, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
+            for input in sources {
+                let key = input.key.as_str();
+                let hash = input.hash.as_bytes();
+                source.execute([key]).map_err(before_commit)?;
+                revision
+                    .execute(params![key, input.content, hash])
+                    .map_err(before_commit)?;
+                if membership
+                    .execute(params![job_id.as_str(), key, hash])
+                    .map_err(before_commit)?
+                    != 1
+                {
+                    return Err(StoreError::submit(StoreFailure::Constraint));
+                }
+            }
+        }
+        let result = self
+            .receipt(&tx, job_id.clone())
+            .map_err(StoreError::submit)?;
+        tx.commit()
+            .map_err(|error| StoreError::commit(failure(&error)))?;
+        Ok(result)
+    }
+
+    fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {
+        let db = self
+            .read
+            .lock()
+            .map_err(|_| StoreError::read(StoreFailure::Other))?;
+        self.receipt(&db, job_id.clone()).map_err(StoreError::read)
+    }
+}
+
+fn failure(error: &rusqlite::Error) -> StoreFailure {
+    use rusqlite::ErrorCode::*;
+    match error.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => StoreFailure::Busy,
+        Some(DiskFull) => StoreFailure::Full,
+        Some(ReadOnly | PermissionDenied) => StoreFailure::ReadOnly,
+        Some(SystemIoFailure | CannotOpen) => StoreFailure::Io,
+        Some(DatabaseCorrupt | NotADatabase) => StoreFailure::Corrupt,
+        Some(ConstraintViolation | TypeMismatch) => StoreFailure::Constraint,
+        _ => StoreFailure::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luggage_application::Ingestion;
+
+    #[test]
+    fn read_only_and_full_writers_never_acknowledge() {
+        let dir = tempfile::tempdir().unwrap();
+        for (limit, cause, content) in [
+            (
+                "PRAGMA query_only=ON".to_owned(),
+                "storage_read_only",
+                vec![0],
+            ),
+            (String::new(), "storage_full", vec![0; 128 * 1024]),
+        ] {
+            let path = dir.path().join(cause);
+            let (store, _) =
+                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            {
+                let db = store.write.lock().unwrap();
+                if limit.is_empty() {
+                    let pages: i64 = db
+                        .pragma_query_value(None, "page_count", |row| row.get(0))
+                        .unwrap();
+                    db.pragma_update(None, "max_page_count", pages).unwrap();
+                } else {
+                    db.execute_batch(&limit).unwrap();
+                }
+            }
+            let error = Ingestion::new(store)
+                .submit(
+                    RequestId::new("test".into()).unwrap(),
+                    vec![(SourceKey::new("source".into()).unwrap(), content)],
+                )
+                .unwrap_err();
+            assert_eq!(error.cause, cause);
+            assert_eq!(error.effect, luggage_domain::EffectStatus::NotApplied);
+            let db = Connection::open(path).unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
