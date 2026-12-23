@@ -1,13 +1,94 @@
 mod support;
 
 use std::{
+    fs,
     io::{Read, Write},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
+    process::Command,
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use support::{Fixture, TOKEN};
+
+#[test]
+fn cli_job_matches_mcp_and_ignores_environment_proxy() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let result = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id": "cli-demo", "sources": [{"key":"example", "content":"cli original"}]
+        }),
+    );
+    let id = result["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap();
+    let client = fixture.path().join("client.toml");
+    fs::write(
+        &client,
+        format!(
+            "url='http://{}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n",
+            server.address
+        ),
+    )
+    .unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let run = |id: &str, json: bool, token: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_luggage"));
+        command.args(["job", id, "--config"]).arg(&client);
+        if json {
+            command.arg("--json");
+        }
+        command
+            .env("LUGGAGE_TEST_TOKEN", token)
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap()
+    };
+    for (id, exit) in [(id, 0), ("absent", 1), ("bad id", 1)] {
+        let tool = server.tool("luggage_job", json!({"job_id":id}));
+        let cli = run(id, true, TOKEN);
+        assert_eq!(cli.status.code(), Some(exit), "{cli:?}");
+        assert!(cli.stderr.is_empty(), "{cli:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+            tool["result"]["structuredContent"]
+        );
+    }
+    let text = run(id, false, TOKEN);
+    assert!(text.status.success());
+    let output = std::str::from_utf8(&text.stdout).unwrap();
+    assert!(output.contains(id) && output.contains("accepted") && output.contains("example"));
+    let text_error = run("absent", false, TOKEN);
+    assert_eq!(text_error.status.code(), Some(1));
+    assert!(text_error.stdout.is_empty());
+    assert!(
+        std::str::from_utf8(&text_error.stderr)
+            .unwrap()
+            .contains("job_not_found")
+    );
+    let auth_error = run(id, true, "wrong-client-token");
+    assert_eq!(auth_error.status.code(), Some(1));
+    let refused = server
+        .post("/mcp", Some("Bearer wrong-client-token"), json!({}))
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&auth_error.stdout).unwrap(),
+        refused
+    );
+    assert_eq!(
+        proxy_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
 
 #[test]
 fn bearer_is_required_on_every_path_before_body_read() {

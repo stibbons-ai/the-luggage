@@ -11,6 +11,47 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
 
+pub struct ClientConfig {
+    pub url: reqwest::Url,
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientFile {
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+    token_env: Option<String>,
+}
+
+impl ClientConfig {
+    pub fn load(path: Option<PathBuf>) -> Result<Self, DomainError> {
+        let file: ClientFile = read_config(path, "client.toml", "job")?;
+        let url = file
+            .url
+            .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}/mcp"));
+        let invalid = || config_error("job", "invalid_loopback_url");
+        let url = reqwest::Url::parse(&url).map_err(|_| invalid())?;
+        let loopback = url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+        if url.scheme() != "http"
+            || !loopback
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let token = load_token(file.token_file.as_deref(), file.token_env.as_deref(), "job")?;
+        Ok(Self { url, token })
+    }
+}
+
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub allowed_hosts: Option<Vec<String>>,
