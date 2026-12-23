@@ -1,0 +1,254 @@
+use crate::{Fault, PIPELINE_VERSION, error};
+use contract::*;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const SAVE: &str = "INSERT INTO memories(id, revision, text) VALUES (?, ?, ?)";
+pub const STAGE: &str = "UPDATE revisions SET stage = ? WHERE id = ?";
+
+#[derive(Clone)]
+pub struct SqliteVault {
+    pub path: PathBuf,
+    pub fault: Fault,
+    pub pipeline: bool,
+}
+
+fn storage(e: rusqlite::Error) -> Error {
+    eprintln!("SQLite: {e}");
+    let retryable = matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    );
+    error(Cause::Storage, retryable, Effect::Unknown)
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+impl SqliteVault {
+    pub fn init(&self) -> Result<()> {
+        self.connect()?
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS revisions(id INTEGER NOT NULL UNIQUE, original TEXT NOT NULL,
+                stage INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL,
+                due INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS due_revisions ON revisions(due) WHERE stage IN (0,1,2,4);
+            CREATE TABLE IF NOT EXISTS job_revisions(job INTEGER REFERENCES jobs(id),
+                revision INTEGER REFERENCES revisions(id), PRIMARY KEY(job, revision));
+            CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY,
+                revision INTEGER NOT NULL REFERENCES revisions(id), text TEXT NOT NULL);",
+            )
+            .map_err(storage)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let conn = Connection::open(&self.path).map_err(storage)?;
+        conn.busy_timeout(Duration::from_millis(250))
+            .map_err(storage)?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(storage)?;
+        Ok(conn)
+    }
+
+    fn write(
+        &self,
+        before: &str,
+        after: &str,
+        f: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        f(&tx)?;
+        self.fault.sync(before);
+        tx.commit().map_err(storage)?;
+        self.fault.sync(after);
+        Ok(())
+    }
+
+    pub fn due(&self, limit: usize) -> Result<Vec<(RevisionId, i64, i64, u32)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, stage, version, attempts FROM revisions
+            WHERE stage IN (0,1,2,4) AND due <= ? ORDER BY due, rowid LIMIT ?",
+            )
+            .map_err(storage)?;
+        stmt.query_map(params![now_ms(), limit], |r| {
+            Ok((RevisionId(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(storage)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage)
+    }
+
+    pub fn retry(&self, id: RevisionId, delay: Duration) -> Result<()> {
+        self.write("retry.before", "retry.after", |tx| {
+            tx.execute(
+                "UPDATE revisions SET due=?, attempts=attempts+1 WHERE id=?",
+                params![now_ms() + delay.as_millis() as i64, id.0],
+            )
+            .map_err(storage)?;
+            Ok(())
+        })
+    }
+
+    pub fn check_source(&self, id: RevisionId) -> Result<()> {
+        self.read(id)?;
+        self.stage(id, 4, "changed.before", "changed.after")
+    }
+
+    pub fn fail(&self, id: RevisionId) -> Result<()> {
+        self.stage(id, -1, "fail.before", "fail.after")
+    }
+
+    fn stage(&self, id: RevisionId, stage: i64, before: &str, after: &str) -> Result<()> {
+        self.write(before, after, |tx| {
+            tx.execute(STAGE, params![stage, id.0]).map_err(storage)?;
+            Ok(())
+        })
+    }
+}
+
+impl Vault for SqliteVault {
+    fn accept(&self, submission: Submission) -> Result<JobId> {
+        let job = submission.request;
+        let revisions = &submission.revisions;
+        let mut ids = std::collections::BTreeSet::new();
+        if revisions.is_empty()
+            || revisions
+                .iter()
+                .any(|r| r.original.lines().count() != 3 || r.original.lines().any(str::is_empty))
+            || revisions.iter().any(|r| !ids.insert(r.id))
+        {
+            return Err(error(Cause::Invalid, false, Effect::NotApplied));
+        }
+        let conflict = || error(Cause::Conflict, false, Effect::NotApplied);
+        self.write("accept.before", "accept.after", |tx| {
+            if tx.execute("INSERT OR IGNORE INTO jobs VALUES (?)", [job.0]).map_err(storage)? == 0 {
+                let mut stmt = tx.prepare("SELECT r.id,r.original FROM job_revisions j JOIN revisions r ON r.id=j.revision WHERE j.job=? ORDER BY r.id").map_err(storage)?;
+                let previous = stmt.query_map([job.0], |r| Ok(Revision { id: RevisionId(r.get(0)?), original: r.get(1)? }))
+                    .map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+                let mut proposed: Vec<_> = revisions.iter().collect();
+                proposed.sort_unstable_by_key(|r| r.id);
+                return if previous.iter().eq(proposed) { Ok(()) } else { Err(conflict()) };
+            }
+            let due = now_ms();
+            for revision in revisions {
+                let n = tx.execute("INSERT OR IGNORE INTO revisions(id,original,version,due) VALUES (?,?,?,?)",
+                    params![revision.id.0, revision.original, PIPELINE_VERSION, due]).map_err(storage)?;
+                if n == 0 && tx.query_row("SELECT original FROM revisions WHERE id=?", [revision.id.0], |r| r.get::<_, String>(0)).map_err(storage)? != revision.original {
+                    return Err(conflict());
+                }
+                tx.execute("INSERT INTO job_revisions VALUES (?,?)", params![job.0, revision.id.0]).map_err(storage)?;
+            }
+            Ok(())
+        })?;
+        Ok(job)
+    }
+
+    fn read(&self, id: RevisionId) -> Result<Revision> {
+        self.connect()?
+            .query_row("SELECT original FROM revisions WHERE id=?", [id.0], |r| {
+                Ok(Revision {
+                    id,
+                    original: r.get(0)?,
+                })
+            })
+            .optional()
+            .map_err(storage)?
+            .ok_or(error(Cause::Missing, false, Effect::NotApplied))
+    }
+
+    fn status(&self, job: JobId) -> Result<Status> {
+        let conn = self.connect()?;
+        let sql = if self.pipeline {
+            "SELECT r.id, r.stage, r.stage = -1, EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
+             FROM job_revisions j JOIN revisions r ON r.id=j.revision WHERE j.job=? ORDER BY r.id"
+        } else {
+            "SELECT r.id, r.stage, coalesce(w.status IN ('ERROR','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0),
+             EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
+             FROM job_revisions j JOIN revisions r ON r.id=j.revision
+             LEFT JOIN workflow_status w ON w.workflow_uuid = 'revision-' || r.id WHERE j.job=? ORDER BY r.id"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage)?;
+        let rows = stmt
+            .query_map([job.0], |r| {
+                Ok((
+                    RevisionId(r.get(0)?),
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .map_err(storage)?;
+        let mut status = Status {
+            expected: vec![],
+            lexical: vec![],
+            indexed: vec![],
+            failed: vec![],
+        };
+        for row in rows {
+            let (id, stage, failed, lexical) = row.map_err(storage)?;
+            status.expected.push(id);
+            if lexical {
+                status.lexical.push(id);
+            }
+            if stage == 3 {
+                status.indexed.push(id);
+            }
+            if failed {
+                status.failed.push(id);
+            }
+        }
+        if status.expected.is_empty() {
+            return Err(error(Cause::Missing, false, Effect::NotApplied));
+        }
+        Ok(status)
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<Memory>> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT id,text FROM memories WHERE instr(text,?) > 0 ORDER BY id LIMIT 100")
+            .map_err(storage)?;
+        stmt.query_map([query], |r| {
+            Ok(Memory {
+                id: r.get(0)?,
+                text: r.get(1)?,
+            })
+        })
+        .map_err(storage)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage)
+    }
+
+    fn save_memories(&self, id: RevisionId, memories: &[Memory]) -> Result<()> {
+        self.write("extract.before", "extract.after", |tx| {
+            for m in memories {
+                tx.execute(SAVE, params![m.id, id.0, m.text])
+                    .map_err(storage)?;
+            }
+            tx.execute(STAGE, params![1, id.0]).map_err(storage)?;
+            Ok(())
+        })
+    }
+
+    fn record_publication(&self, id: RevisionId) -> Result<()> {
+        self.stage(id, 2, "publish.before", "publish.after")
+    }
+
+    fn mark_indexed(&self, id: RevisionId) -> Result<()> {
+        self.stage(id, 3, "indexed.before", "indexed.after")
+    }
+}

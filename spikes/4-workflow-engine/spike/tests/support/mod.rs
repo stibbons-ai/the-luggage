@@ -1,0 +1,500 @@
+use axum::{Json, Router, extract::State, routing::post};
+use contract::{JobId, Memory, Point, Revision, RevisionId, Status, Submission};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, Response},
+};
+use rusqlite::Connection;
+use serde::de::DeserializeOwned;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, OnceLock, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+pub const WAIT: Duration = Duration::from_secs(8);
+pub const SENTINEL: [f32; 3] = [0.31285667, -0.87219334, 0.66675377];
+pub const ENGINES: [&str; 2] = ["pipeline", "durare"];
+
+pub fn eventually<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(value) = f() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "condition did not converge in {limit:?}"
+        );
+        thread::sleep(Duration::from_millis(12));
+    }
+}
+
+struct Process(Child);
+
+impl Process {
+    fn wait(&mut self, deadline: Duration) -> ExitStatus {
+        eventually(deadline, || self.0.try_wait().unwrap())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+pub struct Builds {
+    _dir: TempDir,
+    pub base: PathBuf,
+    pub rebuilt: PathBuf,
+    pub changed: PathBuf,
+}
+
+pub fn builds() -> &'static Builds {
+    static BUILDS: OnceLock<Builds> = OnceLock::new();
+    BUILDS.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        fs::copy(env!("CARGO_BIN_EXE_spike"), &base).unwrap();
+        let compile = |feature| {
+            let log = tempfile::tempfile().unwrap();
+            let mut child = Process(
+                Command::new(env!("CARGO"))
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .args([
+                        "build",
+                        "--locked",
+                        "--bin",
+                        "spike",
+                        "--features",
+                        feature,
+                        "--message-format=json",
+                    ])
+                    .stdout(log.try_clone().unwrap())
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(child.wait(Duration::from_secs(180)).success());
+            let mut log = BufReader::new(log);
+            use std::io::{Seek, SeekFrom};
+            log.seek(SeekFrom::Start(0)).unwrap();
+            let artifact = log
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+                .find_map(|value| value["executable"].as_str().map(str::to_owned))
+                .unwrap();
+            let destination = dir.path().join(feature);
+            fs::copy(artifact, &destination).unwrap();
+            destination
+        };
+        let rebuilt = compile("rebuilt");
+        let changed = compile("changed");
+        let hash = |path: &Path| {
+            let out = Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let hashes = [&base, &rebuilt, &changed].map(|p| hash(p));
+        assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), 3);
+        eprintln!("binary SHA-256 (base/rebuilt/changed): {hashes:?}");
+        Builds {
+            _dir: dir,
+            base,
+            rebuilt,
+            changed,
+        }
+    })
+}
+
+pub struct Server {
+    process: Process,
+    events: mpsc::Receiver<String>,
+    pub address: SocketAddr,
+    pub version: String,
+    client: Client,
+}
+
+impl Server {
+    pub fn start(
+        binary: &Path,
+        db: &Path,
+        engine: &str,
+        embed: SocketAddr,
+        vector: SocketAddr,
+        args: &[&str],
+    ) -> Self {
+        let mut process = Process(
+            Command::new(binary)
+                .args(["--engine", engine, "--db"])
+                .arg(db)
+                .args([
+                    "--embedder",
+                    &format!("http://{embed}/embed"),
+                    "--vectors",
+                    &format!("http://{vector}/upsert"),
+                ])
+                .args(args)
+                .env_remove("DBOS__APPVERSION")
+                .env_remove("DBOS__VMID")
+                .env_remove("HTTP_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = process.0.stdout.take().unwrap();
+        let (send, events) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready = receive(&events, |line| line.starts_with("ready "));
+        let address = ready.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let version = ready.split("version=").nth(1).unwrap().into();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        Self {
+            process,
+            events,
+            address,
+            version,
+            client,
+        }
+    }
+
+    pub fn at(&self, marker: &str) {
+        receive(&self.events, |line| {
+            line.strip_prefix("at ") == Some(marker)
+        });
+    }
+
+    pub fn kill(mut self) {
+        use std::os::unix::process::ExitStatusExt;
+        self.process.0.kill().unwrap();
+        assert_eq!(self.process.wait(WAIT).signal(), Some(libc::SIGKILL));
+    }
+
+    pub fn terminate(mut self) {
+        let start = Instant::now();
+        // Child is still owned and has not been reaped, so its PID cannot be reused.
+        assert_eq!(
+            unsafe { libc::kill(self.process.0.id() as i32, libc::SIGTERM) },
+            0
+        );
+        assert!(self.process.wait(Duration::from_secs(2)).success());
+        eprintln!("SIGTERM exit: {:?}", start.elapsed());
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    pub fn send(&self, input: &Submission) -> Response {
+        self.client
+            .post(self.url("/submit"))
+            .json(input)
+            .send()
+            .unwrap()
+    }
+
+    pub fn send_unacknowledged(&self, input: &Submission) -> TcpStream {
+        let mut stream = TcpStream::connect_timeout(&self.address, WAIT).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        let body = serde_json::to_string(input).unwrap();
+        write!(stream, "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stream
+    }
+
+    pub fn accepted(&self, input: &Submission) -> JobId {
+        decode(self.send(input))
+    }
+
+    pub fn status_response(&self, job: u32) -> Response {
+        self.client
+            .get(self.url(&format!("/status/{job}")))
+            .send()
+            .unwrap()
+    }
+
+    pub fn status(&self, job: u32) -> Status {
+        decode(self.status_response(job))
+    }
+
+    pub fn search(&self, deadline: Duration) -> reqwest::Result<Vec<Memory>> {
+        self.client
+            .get(self.url("/search?q=verbatim"))
+            .timeout(deadline)
+            .send()?
+            .error_for_status()?
+            .json()
+    }
+
+    pub fn assert_missing(&self, job: u32) {
+        assert_eq!(self.status_response(job).status(), StatusCode::NOT_FOUND);
+    }
+}
+
+fn receive(rx: &mpsc::Receiver<String>, predicate: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    loop {
+        let line = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| panic!("expected event: {e}; saw {seen:?}"));
+        if predicate(&line) {
+            return line;
+        }
+        seen.push(line);
+    }
+}
+
+fn decode<T: DeserializeOwned>(response: Response) -> T {
+    let status = response.status();
+    let text = response.text().unwrap();
+    assert!(status.is_success(), "{status}: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+pub fn submission(job: u32, ids: &[u32]) -> Submission {
+    Submission {
+        request: JobId(job.try_into().unwrap()),
+        revisions: ids
+            .iter()
+            .map(|&id| Revision {
+                id: RevisionId(id.try_into().unwrap()),
+                original: format!("{id} verbatim first\n{id} verbatim second\n{id} verbatim third"),
+            })
+            .collect(),
+    }
+}
+
+pub fn db(path: &Path) -> Connection {
+    let c = Connection::open(path).unwrap();
+    c.busy_timeout(Duration::from_secs(1)).unwrap();
+    c
+}
+
+pub fn complete(server: &Server, path: &Path, store: &Fake, job: u32, expected: &[u32]) {
+    let ids = expected
+        .iter()
+        .map(|&id| RevisionId(id.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let status = eventually(WAIT, || {
+        let status = server.status(job);
+        assert!(status.failed.is_empty(), "{status:?}");
+        status.complete().then_some(status)
+    });
+    assert_eq!(status.expected, ids);
+    assert_eq!(status.indexed, ids);
+    assert_eq!(status.lexical, ids);
+    let conn = db(path);
+    let mut stmt = conn
+        .prepare("SELECT id, original, stage FROM revisions ORDER BY id")
+        .unwrap();
+    let revisions = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let expected_contents = submission(job, expected)
+        .revisions
+        .into_iter()
+        .map(|r| (r.id.0.get(), r.original, 3))
+        .collect::<Vec<_>>();
+    assert_eq!(revisions, expected_contents);
+    let mut stmt = conn
+        .prepare("SELECT id,revision,text FROM memories ORDER BY id")
+        .unwrap();
+    let memories = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let wanted = expected
+        .iter()
+        .flat_map(|&id| {
+            [("first", 0), ("second", 1), ("third", 2)].map(move |(word, slot)| {
+                (
+                    u64::from(id) * 10 + slot,
+                    id,
+                    format!("{id} verbatim {word}"),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(memories, wanted);
+    let points = store.state.points.lock().unwrap();
+    assert_eq!(
+        points.keys().copied().collect::<Vec<_>>(),
+        wanted.iter().map(|m| m.0).collect::<Vec<_>>()
+    );
+    assert!(points.values().all(|p| p == &SENTINEL));
+}
+
+#[derive(Default)]
+pub struct PeerState {
+    pub points: Mutex<BTreeMap<u64, Vec<f32>>>,
+    pub writes: Mutex<BTreeMap<u64, usize>>,
+    pub embeds: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hold {
+    None,
+    EmbedFirst,
+    UpsertFirst,
+}
+
+pub struct Fake {
+    pub addr: SocketAddr,
+    pub state: Arc<PeerState>,
+    hold: watch::Sender<Hold>,
+    stop: tokio_util::sync::CancellationToken,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct Peer {
+    state: Arc<PeerState>,
+    hold: watch::Receiver<Hold>,
+}
+
+impl Fake {
+    pub fn new(hold: Hold) -> Self {
+        Self::start(TcpListener::bind("127.0.0.1:0").unwrap(), hold)
+    }
+
+    pub fn start(listener: TcpListener, hold: Hold) -> Self {
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (hold, rx) = watch::channel(hold);
+        let state = Arc::new(PeerState::default());
+        let peer = Peer {
+            state: state.clone(),
+            hold: rx,
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cancel = stop.clone();
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let router = Router::new().route("/embed", post(embed)).route("/upsert", post(upsert)).with_state(peer);
+                tokio::select! { _ = cancel.cancelled() => {}, result = axum::serve(listener, router) => result.unwrap() }
+            });
+        });
+        Self {
+            addr,
+            state,
+            hold,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn release(&self) {
+        self.hold.send_replace(Hold::None);
+    }
+
+    pub fn embedding(&self) {
+        eventually(WAIT, || {
+            self.state
+                .embeds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text == "1 verbatim first")
+                .then_some(())
+        });
+    }
+
+    pub fn applied(&self, id: u64) {
+        eventually(WAIT, || {
+            self.state
+                .points
+                .lock()
+                .unwrap()
+                .contains_key(&id)
+                .then_some(())
+        });
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+async fn embed(State(mut peer): State<Peer>, text: String) -> Json<Vec<f32>> {
+    peer.state.embeds.lock().unwrap().push(text.clone());
+    if text == "1 verbatim first" {
+        peer.hold
+            .wait_for(|h| *h != Hold::EmbedFirst)
+            .await
+            .unwrap();
+    }
+    Json(SENTINEL.to_vec())
+}
+
+async fn upsert(State(mut peer): State<Peer>, Json(points): Json<Vec<Point>>) -> StatusCode {
+    let mut first = false;
+    for p in points {
+        first |= p.id == 10;
+        *peer.state.writes.lock().unwrap().entry(p.id).or_default() += 1;
+        peer.state.points.lock().unwrap().insert(p.id, p.vector);
+    }
+    if first {
+        peer.hold
+            .wait_for(|h| *h != Hold::UpsertFirst)
+            .await
+            .unwrap();
+    }
+    StatusCode::NO_CONTENT
+}
