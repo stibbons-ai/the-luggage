@@ -9,7 +9,7 @@ use axum::http::uri::Authority;
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultName};
 use serde::{Deserialize, de::DeserializeOwned};
 
-const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
+const DEFAULT_LISTEN: &str = "127.0.0.1:7414";
 
 pub struct ClientConfig {
     pub url: reqwest::Url,
@@ -202,8 +202,12 @@ mod tests {
         };
         fs::write(&token_path, "secret-file-value\r\n").unwrap();
         let config = parse(&token_file).ok().unwrap();
-        assert_eq!(config.listen.to_string(), "127.0.0.1:8765");
+        assert_eq!(config.listen.to_string(), "127.0.0.1:7414");
         assert_eq!(config.token, "secret-file-value");
+        let client_path = dir.path().join("client.toml");
+        fs::write(&client_path, &token_file).unwrap();
+        let client = ClientConfig::load(Some(client_path)).ok().unwrap();
+        assert_eq!(client.url.as_str(), "http://127.0.0.1:7414/mcp");
         let inline = parse("token='never-echo-inline-secret'").err().unwrap();
         assert_eq!(inline.cause, "invalid_config");
         assert!(!inline.to_string().contains("never-echo-inline-secret"));

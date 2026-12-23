@@ -11,7 +11,7 @@ openssl rand -hex 32 > "$HOME/.config/luggage/token"
 Save `$HOME/.config/luggage/server.toml`, replacing `/Users/me` with your absolute home directory:
 
 ```toml
-listen = "127.0.0.1:8765" # default
+listen = "127.0.0.1:7414" # default
 token_file = "/Users/me/.config/luggage/token"
 
 [vaults.personal]
@@ -23,7 +23,7 @@ The vault directory must already exist. The server creates a new vault if the fi
 Save `$HOME/.config/luggage/client.toml`:
 
 ```toml
-url = "http://127.0.0.1:8765/mcp" # default
+url = "http://127.0.0.1:7414/mcp" # default
 token_file = "/Users/me/.config/luggage/token"
 ```
 
@@ -36,7 +36,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
   curl -sS -H @- -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luggage_ingest","arguments":{"request_id":"note-001","sources":[{"key":"example/note","content":"Hello\n"}]}}}' \
-    http://127.0.0.1:8765/mcp
+    http://127.0.0.1:7414/mcp
 ```
 
 A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`.
