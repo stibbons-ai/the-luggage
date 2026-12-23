@@ -234,6 +234,13 @@ fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
     db.execute_batch("PRAGMA user_version=999").unwrap();
     drop(db);
     attempt(&path, "work", "unsupported_vault_schema");
+    assert_eq!(
+        SqliteStore::open(dir.path(), VaultName::new("work".into()).unwrap())
+            .err()
+            .unwrap()
+            .cause,
+        "vault_not_regular_file"
+    );
     let missing = dir.path().join("missing/vault.sqlite");
     assert_eq!(
         SqliteStore::open(&missing, VaultName::new("work".into()).unwrap())

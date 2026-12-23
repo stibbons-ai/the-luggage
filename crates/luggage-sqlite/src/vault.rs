@@ -21,7 +21,14 @@ pub(crate) fn open(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let new = match fs::symlink_metadata(path) {
-        Ok(_) => false,
+        Ok(metadata)
+            if metadata.is_file()
+                || (metadata.is_symlink()
+                    && fs::metadata(path).is_ok_and(|target| target.is_file())) =>
+        {
+            false
+        }
+        Ok(_) => return Err(startup_error("vault_not_regular_file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => create(path, parent, vault)?,
         Err(error) => return Err(file_error(error)),
     };

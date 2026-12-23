@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use http_body_util::BodyExt;
@@ -62,6 +62,8 @@ pub fn init_logging() {
 }
 
 pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
+    let token = Sha256::digest(config.token.as_bytes()).into();
+    drop(config.token);
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
     if created {
         tracing::info!("vault_created");
@@ -71,12 +73,7 @@ pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(
-        config.listen,
-        config.allowed_hosts,
-        Sha256::digest(config.token.as_bytes()).into(),
-        store,
-    ));
+    let result = runtime.block_on(run(config.listen, config.allowed_hosts, token, store));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -254,8 +251,7 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
     let status = response.status();
     let mut safe = rejected(correlation, status);
     if let Some(allow) = response.headers().get(header::ALLOW) {
-        safe.headers_mut()
-            .insert(HeaderName::from_static("allow"), allow.clone());
+        safe.headers_mut().insert(header::ALLOW, allow.clone());
     }
     safe
 }

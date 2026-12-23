@@ -6,15 +6,16 @@ pub fn receipt(job: &AcceptedJob) -> Value {
     let sources = job.sources.iter().map(|source| json!({
         "key": source.key.as_str(), "sha256": source.hash.to_string(), "bytes": source.bytes,
     })).collect::<Vec<_>>();
-    json!({
+    let mut result = json!({
         "schema_version": 1,
         "job_id": job.job_id.as_str(),
         "request_id": job.request_id.as_str(),
         "vault": job.vault.as_str(),
         "state": "accepted",
         "accepted_at_unix_ms": job.accepted_at_unix_ms,
-        "sources": sources,
-    })
+    });
+    result["sources"] = Value::Array(sources);
+    result
 }
 
 pub fn error(error: &DomainError) -> Value {

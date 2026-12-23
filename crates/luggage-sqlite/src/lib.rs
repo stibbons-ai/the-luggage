@@ -164,6 +164,24 @@ mod tests {
     use luggage_application::Ingestion;
 
     #[test]
+    fn writer_is_configured_for_durable_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap()
+        .0;
+        let db = store.write.lock().unwrap();
+        for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
+            let actual: i32 = db
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+
+    #[test]
     fn read_only_and_full_writers_never_acknowledge() {
         let dir = tempfile::tempdir().unwrap();
         for (limit, cause, content) in [
