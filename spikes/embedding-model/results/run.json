@@ -1,0 +1,110 @@
+{
+  "batch_size": 16,
+  "bootstrap_draws": 10000,
+  "bootstrap_seed": 3634926315633951891,
+  "configuration": [
+    {
+      "card_url": "https://huggingface.co/google/embeddinggemma-2/resolve/f9972ac22e696a105c482202646979e33e4b5a1e/README.md",
+      "model": {
+        "card_context": 8192,
+        "document_prefix": "title: none | text: ",
+        "license": "Apache-2.0",
+        "query_prefix": "task: search result | query: ",
+        "repo": "google/embeddinggemma-2",
+        "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+        "tag": "embeddinggemma-2:latest"
+      }
+    },
+    {
+      "card_url": "https://huggingface.co/BAAI/bge-m3/resolve/5617a9f61b028005a4858fdac845db406aefb181/README.md",
+      "model": {
+        "card_context": 8192,
+        "document_prefix": "",
+        "license": "MIT",
+        "query_prefix": "",
+        "repo": "BAAI/bge-m3",
+        "revision": "5617a9f61b028005a4858fdac845db406aefb181",
+        "tag": "bge-m3:latest"
+      }
+    },
+    {
+      "card_url": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/README.md",
+      "model": {
+        "card_context": 32768,
+        "document_prefix": "",
+        "license": "Apache-2.0",
+        "query_prefix": "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery:",
+        "repo": "Qwen/Qwen3-Embedding-0.6B",
+        "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+        "tag": "qwen3-embedding:0.6b"
+      }
+    },
+    {
+      "card_url": "https://huggingface.co/Qwen/Qwen3-Embedding-4B/resolve/5cf2132abc99cad020ac570b19d031efec650f2b/README.md",
+      "model": {
+        "card_context": 32768,
+        "document_prefix": "",
+        "license": "Apache-2.0",
+        "query_prefix": "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery:",
+        "repo": "Qwen/Qwen3-Embedding-4B",
+        "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+        "tag": "qwen3-embedding:4b"
+      }
+    }
+  ],
+  "cpu": "Apple M4 Max",
+  "load_average": "{ 10.62 10.04 12.27 }",
+  "machine": "Mac16,9",
+  "memories": 150,
+  "memory_bytes": 137438953472,
+  "ollama": {
+    "version": "0.40.25"
+  },
+  "queries": 120,
+  "query_samples_per_repeat": 12,
+  "served_tags": [
+    {
+      "details": {
+        "context_length": 262144,
+        "format": "safetensors",
+        "quantization_level": "nvfp4",
+        "runner": "mlx"
+      },
+      "digest": "eaff2253e2bac3d274a149848ff2af480c47c42d28c81ee7b4ced9246e3d9ba0",
+      "name": "embeddinggemma-2:latest"
+    },
+    {
+      "details": {
+        "context_length": 8192,
+        "format": "gguf",
+        "quantization_level": "F16",
+        "runner": "ggml"
+      },
+      "digest": "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+      "name": "bge-m3:latest"
+    },
+    {
+      "details": {
+        "context_length": 32768,
+        "format": "gguf",
+        "quantization_level": "Q8_0",
+        "runner": "ggml"
+      },
+      "digest": "ac6da0dfba84a81fdbfbaf330198c33cd77c4cdfc53e8bc50eb581914a15621d",
+      "name": "qwen3-embedding:0.6b"
+    },
+    {
+      "details": {
+        "context_length": 40960,
+        "format": "gguf",
+        "quantization_level": "Q4_K_M",
+        "runner": "ggml"
+      },
+      "digest": "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907",
+      "name": "qwen3-embedding:4b"
+    }
+  ],
+  "started_utc": "2026-12-23T16:21:35Z",
+  "throughput_repeats": 3,
+  "truncate": false
+}
