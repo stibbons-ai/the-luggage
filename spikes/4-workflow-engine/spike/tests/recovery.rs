@@ -358,6 +358,10 @@ fn incompatible_replay_after_indexing_is_not_complete() {
     );
     old.accepted(&submission(1, &[1]));
     old.at("terminal.before");
+    assert_eq!(workflow_states(&path)["revision-1"], "PENDING");
+    let pending = old.status(1);
+    assert!(pending.indexed.is_empty(), "{pending:?}");
+    assert!(!pending.complete(), "{pending:?}");
     old.kill();
     let new = Server::start(
         &b.changed,
@@ -382,7 +386,9 @@ fn failure_commits_survive_kill_without_publication() {
     for (engine, unsupported) in [("pipeline", false), ("pipeline", true), ("durare", false)] {
         for marker in ["fail.before", "fail.after"] {
             let peers = Fake::new(Hold::None);
-            peers.malformed_embedding();
+            if !unsupported {
+                peers.malformed_embedding();
+            }
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("vault.db");
             if unsupported {
@@ -434,6 +440,9 @@ fn failure_commits_survive_kill_without_publication() {
                 });
             }
             new.terminate();
+            if unsupported {
+                assert!(peers.state.embeds.lock().unwrap().is_empty());
+            }
             assert!(peers.state.points.lock().unwrap().is_empty());
             assert_no_vectors(&path);
         }
@@ -794,31 +803,43 @@ fn sigterm_bounds_shutdown_with_outbound_and_partial_inbound_peers() {
 #[test]
 fn durare_submit_deadline_and_shutdown_leave_durable_parent() {
     let b = builds();
-    let fake = Fake::new(Hold::None);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault.db");
-    let old = Server::start(
-        &b.base,
-        &path,
-        "durare",
-        fake.addr,
-        fake.addr,
-        &["--fault", "accept.before"],
-    );
-    let input = submission(1, &[3, 2, 1]);
-    let response = old.send(&input);
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    let error = response.json::<contract::Error>().unwrap();
-    assert_eq!(error.cause, contract::Cause::Deadline);
-    assert!(error.retryable && matches!(error.effect, contract::Effect::Unknown));
-    old.at("accept.before");
-    let retry = old.send_unacknowledged(&input);
-    old.terminate();
-    drop(retry);
-    let restarted = Server::start(&b.rebuilt, &path, "durare", fake.addr, fake.addr, &[]);
-    eventually(WAIT, || (!job_ids(&path).is_empty()).then_some(()));
-    complete(&restarted, &path, &fake, 1, &[1, 2, 3]);
-    restarted.accepted(&input);
+    for marker in ["accept.before", "child.1.before"] {
+        let fake = Fake::new(Hold::None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let old = Server::start(
+            &b.base,
+            &path,
+            "durare",
+            fake.addr,
+            fake.addr,
+            &["--fault", marker],
+        );
+        let input = submission(1, &[3, 2, 1]);
+        let response = old.send(&input);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT, "{marker}");
+        let error = response.json::<contract::Error>().unwrap();
+        assert_eq!(error.cause, contract::Cause::Deadline, "{marker}");
+        assert!(
+            error.retryable && matches!(error.effect, contract::Effect::Unknown),
+            "{marker}: {error:?}"
+        );
+        old.at(marker);
+        if marker == "child.1.before" {
+            assert_eq!(job_ids(&path), [1]);
+            let rows = workflow_states(&path);
+            assert!(rows.contains_key("revision-1"), "{rows:?}");
+            assert!(!rows.contains_key("revision-2"), "{rows:?}");
+        }
+        let retry = old.send_unacknowledged(&input);
+        old.terminate();
+        drop(retry);
+        let restarted = Server::start(&b.rebuilt, &path, "durare", fake.addr, fake.addr, &[]);
+        eventually(WAIT, || (!job_ids(&path).is_empty()).then_some(()));
+        assert_eq!(job_ids(&path), [1]);
+        complete(&restarted, &path, &fake, 1, &[1, 2, 3]);
+        restarted.accepted(&input);
+    }
 }
 
 #[test]
