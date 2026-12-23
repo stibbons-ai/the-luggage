@@ -415,6 +415,21 @@ mod tests {
     }
 
     #[test]
+    fn paired_interval_weights_constant_category_differences_equally() {
+        use super::metrics::paired_interval;
+
+        assert_eq!(paired_interval(&[vec![0.5], vec![0.0; 3]]), [0.25, 0.25]);
+    }
+
+    #[test]
+    fn paired_interval_spans_zero_for_symmetric_differences() {
+        use super::metrics::paired_interval;
+
+        let [lower, upper] = paired_interval(&[vec![-0.5, 0.5]]);
+        assert!(lower < 0.0 && upper > 0.0, "[{lower}, {upper}]");
+    }
+
+    #[test]
     fn synthetic_corpus_has_judgments_in_each_direction_and_no_contact_data() {
         let (memories, queries) = load().unwrap();
         let by_id: BTreeMap<_, _> = memories.iter().map(|m| (m.id.as_str(), m)).collect();
