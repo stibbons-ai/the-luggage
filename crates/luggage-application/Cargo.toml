@@ -1,0 +1,10 @@
+[package]
+name = "luggage-application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+luggage-domain = { version = "0.1.0", path = "../luggage-domain" }

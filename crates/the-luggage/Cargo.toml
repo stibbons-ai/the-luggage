@@ -1,0 +1,14 @@
+[package]
+name = "the-luggage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "luggage"
+path = "src/main.rs"
+
+[dependencies]
+luggage-application = { version = "0.1.0", path = "../luggage-application" }
