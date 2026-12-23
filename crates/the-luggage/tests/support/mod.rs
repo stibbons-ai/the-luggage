@@ -1,15 +1,17 @@
+pub mod run;
+
 use std::{
     fs,
     io::{BufRead, BufReader},
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 
 pub const TOKEN: &str = "test-bearer-9312";
@@ -67,8 +69,9 @@ impl Fixture {
             }
         });
         let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
         let address = loop {
-            let line = match logs.recv_timeout(Duration::from_secs(8)) {
+            let line = match logs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => line,
                 Err(error) => {
                     let _ = child.kill();
@@ -100,15 +103,71 @@ impl Fixture {
     }
 }
 
+/// Looks up a job with the real CLI against the server on `port`.
+pub fn job(port: u16, id: &str, json: bool) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.toml");
+    fs::write(
+        &config,
+        format!("url='http://127.0.0.1:{port}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
+    )
+    .unwrap();
+    let mut command = Command::new(BINARY);
+    command
+        .args(["job", id, "--config"])
+        .arg(config)
+        .env("LUGGAGE_TEST_TOKEN", TOKEN);
+    if json {
+        command.arg("--json");
+    }
+    run::output(&mut command)
+}
+
+pub fn lookup(port: u16, json: bool) -> Output {
+    job(port, "missing", json)
+}
+
+/// Requires exactly one event per error, in order, with the same decision and its own correlation.
+pub fn assert_attributed(logs: &[String], errors: &[Value]) {
+    let events = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .map(|event| event["fields"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), errors.len(), "{logs:?}");
+    let mut correlations = std::collections::BTreeSet::new();
+    for (event, error) in events.iter().zip(errors) {
+        for field in ["code", "operation", "cause", "retryability", "effect"] {
+            assert!(error[field].is_string(), "{error}");
+            assert_eq!(event[field], error[field], "{event} {error}");
+        }
+        assert!(correlations.insert(event["correlation_id"].as_str().unwrap()));
+    }
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains(TOKEN) || line.contains("private-")),
+        "{logs:?}"
+    );
+}
+
 pub struct Server {
     pub child: Child,
     pub address: SocketAddr,
     client: Client,
     logs: mpsc::Receiver<String>,
-    seen: Vec<String>,
+    pub seen: Vec<String>,
 }
 
 impl Server {
+    pub fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("http://{}{path}", self.address))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(TOKEN)
+    }
+
     pub fn post(&self, path: &str, bearer: Option<&str>, body: Value) -> Response {
         let mut request = self
             .client
@@ -132,13 +191,9 @@ impl Server {
     }
 
     pub fn signal_term(&self) {
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &self.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        let pid = self.child.id().to_string();
+        let killed = run::output(Command::new("/bin/kill").args(["-TERM", &pid]));
+        assert!(killed.status.success());
     }
 
     pub fn terminate(&mut self) {
@@ -158,13 +213,13 @@ impl Server {
                 }
             }
         }
-        assert!(self.child.wait().unwrap().success(), "{:?}", self.seen);
+        let status = run::wait(&mut self.child, Duration::from_secs(6));
+        assert!(status.success(), "{:?}", self.seen);
     }
 
-    pub fn kill_and_logs(mut self) -> Vec<String> {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.seen.extend(self.logs.iter());
+    /// SIGTERM flushes the log buffer; SIGKILL would lose its tail.
+    pub fn stop_and_logs(mut self) -> Vec<String> {
+        self.terminate();
         std::mem::take(&mut self.seen)
     }
 }

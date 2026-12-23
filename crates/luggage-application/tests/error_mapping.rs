@@ -105,6 +105,16 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.retryability, retryability);
         assert_eq!(error.effect, effect);
         assert_eq!(error.request_id, Some(request));
+        let job = JobId::new("job-1".into()).unwrap();
+        let error = Ingestion::new(FailingStore(failure))
+            .job(job.clone())
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), code);
+        assert_eq!(error.operation, "job");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.retryability, retryability);
+        assert_eq!(error.effect, NotApplied);
+        assert_eq!(error.job_id, Some(job));
         let commit = StoreError::commit(failure);
         let error = luggage_domain::DomainError::from(commit);
         assert_eq!(error.effect, Unknown);

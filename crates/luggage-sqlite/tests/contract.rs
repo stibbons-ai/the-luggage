@@ -98,8 +98,10 @@ fn concurrent_first_open_and_replay_converge() {
     let ids = thread::scope(|scope| {
         let work = || {
             barrier.wait();
-            let app = Ingestion::new(open(&path));
+            // Unwrap after the barrier: a failed open must not strand the other thread.
+            let store = SqliteStore::open(&path, VaultName::new("work".into()).unwrap());
             barrier.wait();
+            let app = Ingestion::new(store.unwrap().0);
             submit(&app, "same", &[("a", b"a")]).unwrap().job_id
         };
         let a = scope.spawn(work);

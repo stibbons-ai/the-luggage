@@ -218,4 +218,76 @@ mod tests {
             assert_eq!(parse(&token_file).err().unwrap().cause, "invalid_token");
         }
     }
+
+    #[test]
+    fn invalid_server_settings_have_safe_causes() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        fs::write(&token, "secret").unwrap();
+        let token = format!("token_file='{}'", token.display());
+        let vault = "[vaults.work]\npath='/private-vault'";
+        let long = "n".repeat(129);
+        for (contents, cause) in [
+            (
+                format!("{token}\n[vaults.work]\npath='private-vault'"),
+                "vault_path_not_absolute",
+            ),
+            (format!("{token}\n[vaults]"), "expected_one_vault"),
+            (
+                format!("{token}\n{vault}\n[vaults.private-other]\npath='/other'"),
+                "expected_one_vault",
+            ),
+            (
+                format!("{token}\n[vaults.' ']\npath='/private-vault'"),
+                "invalid_vault_name",
+            ),
+            (
+                format!("{token}\n[vaults.\"private-\\n\"]\npath='/private-vault'"),
+                "invalid_vault_name",
+            ),
+            (
+                format!("{token}\n[vaults.{long}]\npath='/private-vault'"),
+                "invalid_vault_name",
+            ),
+            (
+                format!("{token}\nallowed_hosts=[]\n{vault}"),
+                "invalid_allowed_hosts",
+            ),
+            (
+                format!("{token}\nallowed_hosts=['private-user@host']\n{vault}"),
+                "invalid_allowed_hosts",
+            ),
+            (
+                format!("{token}\nallowed_hosts=['private-host/path']\n{vault}"),
+                "invalid_allowed_hosts",
+            ),
+            (
+                format!("token_file='private-token'\n{vault}"),
+                "token_path_not_absolute",
+            ),
+            (
+                format!("token_file='/private-missing/token'\n{vault}"),
+                "token_file_unreadable",
+            ),
+            (format!("token_env=''\n{vault}"), "invalid_token_env"),
+            (
+                format!("token_env='private-A=B'\n{vault}"),
+                "invalid_token_env",
+            ),
+            (
+                format!("token_env='private-unset'\n{vault}"),
+                "token_env_unavailable",
+            ),
+        ] {
+            let error = parse_config::<ServerFile>(&contents, "serve")
+                .and_then(ServerConfig::validate)
+                .err()
+                .unwrap();
+            assert_eq!(error.cause, cause, "{contents}");
+            assert_eq!(error.code, ErrorCode::ConfigurationFailed);
+            assert!(!error.to_string().contains("private-"));
+        }
+        let missing = ServerConfig::load(Some(dir.path().join("missing")));
+        assert_eq!(missing.err().unwrap().cause, "config_unreadable");
+    }
 }

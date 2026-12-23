@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::process::ExitStatusExt,
-    process::{Command, Output, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -11,10 +11,10 @@ use std::{
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::support::{Fixture, Server, TOKEN, tool_request};
+use super::support::{Fixture, Server, TOKEN, lookup, run, tool_request};
 
-fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
-    let mut stream = TcpStream::connect(server.address).unwrap();
+pub(super) fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&server.address, Duration::from_secs(2)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -25,7 +25,7 @@ fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
     BufReader::new(stream)
 }
 
-fn status(stream: &mut BufReader<TcpStream>) -> u16 {
+pub(super) fn status(stream: &mut BufReader<TcpStream>) -> u16 {
     let mut line = String::new();
     stream.read_line(&mut line).unwrap();
     let code = line
@@ -58,22 +58,6 @@ fn lost_response(server: &Server, request: &str, observe_commit: bool) {
     }
 }
 
-fn lookup(port: u16) -> Output {
-    let fixture = Fixture::new();
-    let path = fixture.path().join("client.toml");
-    fs::write(
-        &path,
-        format!("url='http://127.0.0.1:{port}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
-    )
-    .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_luggage"))
-        .args(["job", "missing", "--json", "--config"])
-        .arg(path)
-        .env("LUGGAGE_TEST_TOKEN", TOKEN)
-        .output()
-        .unwrap()
-}
-
 #[test]
 fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let fixture = Fixture::new();
@@ -93,7 +77,10 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     assert_eq!(original, "original: Grüße\n".as_bytes());
     drop(db);
     server.child.kill().unwrap();
-    assert_eq!(server.child.wait().unwrap().signal(), Some(9));
+    assert_eq!(
+        run::wait(&mut server.child, Duration::from_secs(2)).signal(),
+        Some(9)
+    );
     drop(server);
     let server = fixture.start();
     let job = server.tool("luggage_job", json!({"job_id":before}));
@@ -162,14 +149,20 @@ fn start_blocked_write(server: &Server, request: &str) -> BufReader<TcpStream> {
     );
     assert_eq!(status(&mut stream), 100);
     stream.get_mut().write_all(body.as_bytes()).unwrap();
-    // Only an already-running write can keep the second request out of the store.
-    thread::sleep(Duration::from_millis(30));
-    let probe = server.tool("luggage_ingest", input("probe-must-not-run"));
-    assert_eq!(
-        probe["result"]["structuredContent"]["error"]["cause"], "operation_pool_full",
-        "{probe}"
-    );
-    stream
+    // An empty submission never waits for the store, so it is refused as "full" only
+    // while the write above holds the slot.
+    thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let probe = server.tool(
+            "luggage_ingest",
+            json!({"request_id": "probe", "sources": []}),
+        );
+        if probe["result"]["structuredContent"]["error"]["cause"] == "operation_pool_full" {
+            return stream;
+        }
+        assert!(Instant::now() < deadline, "write was not dispatched");
+    }
 }
 
 #[test]
@@ -316,13 +309,14 @@ fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
         }
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_millis(300))
+            .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
         let url = format!("http://{addr}/mcp");
         for _ in 0..768 {
             let response = http
                 .post(&url)
+                .header("connection", "close")
                 .send()
                 .expect("stderr must not block request workers");
             assert_eq!(response.status(), 401);
@@ -340,31 +334,16 @@ fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
             reply["result"]["structuredContent"]["error"]["code"],
             "job_not_found"
         );
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        let pid = child.id().to_string();
+        let killed = run::output(Command::new("/bin/kill").args(["-TERM", &pid]));
+        assert!(killed.status.success());
     });
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let status = loop {
-        if result.is_err() || Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            break None;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    if result.is_err() {
+        child.kill().unwrap();
+    }
+    let status = run::wait(&mut child, Duration::from_secs(6));
     result.unwrap();
-    assert!(
-        status.is_some_and(|status| status.success()),
-        "SIGTERM blocked on stderr"
-    );
+    assert!(status.success(), "{status}");
 }
 
 #[test]
@@ -375,7 +354,7 @@ fn startup_failure_flushes_a_complete_log_event() {
         "private-config = 'private-value'",
     )
     .unwrap();
-    let output = fixture.command().output().unwrap();
+    let output = run::output(&mut fixture.command());
     assert_eq!(output.status.code(), Some(1));
     let event: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(event["fields"]["cause"], "invalid_config");
@@ -386,7 +365,7 @@ fn startup_failure_flushes_a_complete_log_event() {
 fn cli_times_out_when_the_peer_never_replies() {
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     let started = Instant::now();
-    let result = lookup(peer.local_addr().unwrap().port());
+    let result = lookup(peer.local_addr().unwrap().port(), true);
     assert!(started.elapsed() < Duration::from_secs(4), "{result:?}");
     peer.set_nonblocking(true).unwrap();
     assert!(peer.accept().is_ok());
@@ -404,8 +383,20 @@ fn cli_does_not_follow_redirects_even_to_loopback() {
     let source = peer.local_addr().unwrap().port();
     let location = format!("http://{}/mcp", target.local_addr().unwrap());
     let (observed, reply) = std::sync::mpsc::channel();
+    peer.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
-        let (stream, _) = peer.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stream = loop {
+            match peer.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "CLI did not connect");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -421,7 +412,7 @@ fn cli_does_not_follow_redirects_even_to_loopback() {
         write!(reader.get_mut(), "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         observed.send(()).unwrap();
     });
-    let result = lookup(source);
+    let result = lookup(source, true);
     reply.recv_timeout(Duration::from_secs(1)).unwrap();
     server.join().unwrap();
     assert_eq!(result.status.code(), Some(1));

@@ -105,42 +105,6 @@ fn open_writer(
     Ok(db)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replacement_between_opens_is_refused_without_changes() {
-        for foreign in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("vault");
-            let displaced = dir.path().join("displaced");
-            let replacement = dir.path().join("replacement");
-            let name = VaultName::new("work".into()).unwrap();
-            create(&path, dir.path(), &name).unwrap();
-            if foreign {
-                Connection::open(&replacement)
-                    .unwrap()
-                    .execute_batch("CREATE TABLE sample (id INTEGER)")
-                    .unwrap();
-            } else {
-                create(&replacement, dir.path(), &name).unwrap();
-            }
-            let original_bytes = fs::read(&path).unwrap();
-            let replacement_bytes = fs::read(&replacement).unwrap();
-            let expected = identity(&path).unwrap();
-            let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-            verify(&read, &name).unwrap();
-            fs::rename(&path, &displaced).unwrap();
-            fs::rename(&replacement, &path).unwrap();
-            let result = open_writer(&path, expected, &name);
-            assert_eq!(fs::read(displaced).unwrap(), original_bytes);
-            assert_eq!(fs::read(path).unwrap(), replacement_bytes);
-            assert_eq!(result.unwrap_err().cause, "vault_file_replaced");
-        }
-    }
-}
-
 fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, flags)?;
     configure_connection(&db)?;
@@ -253,4 +217,40 @@ fn sql_error(error: rusqlite::Error) -> DomainError {
     )));
     error.operation = "open_vault";
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_between_opens_is_refused_without_changes() {
+        for foreign in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault");
+            let displaced = dir.path().join("displaced");
+            let replacement = dir.path().join("replacement");
+            let name = VaultName::new("work".into()).unwrap();
+            create(&path, dir.path(), &name).unwrap();
+            if foreign {
+                Connection::open(&replacement)
+                    .unwrap()
+                    .execute_batch("CREATE TABLE sample (id INTEGER)")
+                    .unwrap();
+            } else {
+                create(&replacement, dir.path(), &name).unwrap();
+            }
+            let original_bytes = fs::read(&path).unwrap();
+            let replacement_bytes = fs::read(&replacement).unwrap();
+            let expected = identity(&path).unwrap();
+            let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            verify(&read, &name).unwrap();
+            fs::rename(&path, &displaced).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+            let result = open_writer(&path, expected, &name);
+            assert_eq!(fs::read(displaced).unwrap(), original_bytes);
+            assert_eq!(fs::read(path).unwrap(), replacement_bytes);
+            assert_eq!(result.unwrap_err().cause, "vault_file_replaced");
+        }
+    }
 }

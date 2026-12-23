@@ -1,3 +1,7 @@
+#[path = "server/peer.rs"]
+mod peer;
+#[path = "server/refusals.rs"]
+mod refusals;
 #[path = "server/resilience.rs"]
 mod resilience;
 mod support;
@@ -50,9 +54,8 @@ fn cli_job_matches_mcp_and_ignores_environment_proxy() {
             .env("http_proxy", &proxy)
             .env("ALL_PROXY", &proxy)
             .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .output()
-            .unwrap()
+            .env_remove("no_proxy");
+        support::run::output(&mut command)
     };
     for (id, exit) in [(id, 0), ("absent", 1), ("bad id", 1)] {
         let tool = server.tool("luggage_job", json!({"job_id":id}));
@@ -146,7 +149,9 @@ fn mcp_replay_conflict_and_validation_have_safe_attribution() {
         "{job}"
     );
     assert_eq!(submit("private-original"), job);
+    let mut errors = Vec::new();
     let conflict = submit("private-changed");
+    errors.push(conflict["result"]["structuredContent"]["error"].clone());
     assert_eq!(conflict["result"]["isError"], true);
     assert_eq!(
         conflict["result"]["structuredContent"]["error"]["code"],
@@ -165,35 +170,8 @@ fn mcp_replay_conflict_and_validation_have_safe_attribution() {
             "invalid_request"
         );
         assert!(!response.to_string().contains("private-"));
+        errors.push(response["result"]["structuredContent"]["error"].clone());
     }
-    let logs = server.kill_and_logs();
-    let failures = logs
-        .iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["fields"]["message"] == "operation_failed")
-        .collect::<Vec<_>>();
-    assert_eq!(failures.len(), 5, "{logs:?}");
-    let mut ids = std::collections::BTreeSet::new();
-    for failure in &failures {
-        assert!(ids.insert(failure["fields"]["correlation_id"].as_str().unwrap()));
-    }
-    assert_eq!(
-        failures
-            .iter()
-            .filter(|event| event["fields"]["cause"] == "source_set_changed")
-            .count(),
-        1
-    );
-    for secret in [
-        TOKEN,
-        "private-source-key",
-        "private-original",
-        "private-changed",
-        "private-value",
-    ] {
-        assert!(
-            !logs.iter().any(|line| line.contains(secret)),
-            "redaction failed: {logs:?}"
-        );
-    }
+    assert_eq!(errors[0]["cause"], "source_set_changed");
+    support::assert_attributed(&server.stop_and_logs(), &errors);
 }
