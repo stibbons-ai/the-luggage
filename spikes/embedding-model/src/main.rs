@@ -398,12 +398,16 @@ mod tests {
             assert_eq!(q.lang, query_lang, "{}: wrong query language", q.id);
             assert!(!q.relevant.is_empty(), "{}: no judgments", q.id);
             let mut answers = HashSet::new();
+            let mut has_answer_in_language = false;
             for id in &q.relevant {
                 assert!(answers.insert(id), "{}: duplicate judgment", q.id);
                 let m = by_id
                     .get(id.as_str())
                     .unwrap_or_else(|| panic!("{}: missing memory {id}", q.id));
-                assert_eq!(m.lang, answer_lang, "{}: wrong answer language", q.id);
+                has_answer_in_language |= m.lang == answer_lang;
+                if query_lang == answer_lang {
+                    assert_eq!(m.lang, answer_lang, "{}: wrong answer language", q.id);
+                }
                 if q.category == Category::ExactTerm {
                     assert!(
                         m.text.split('`').skip(1).step_by(2).any(|term| q
@@ -414,6 +418,20 @@ mod tests {
                         q.id
                     );
                 }
+            }
+            assert!(
+                has_answer_in_language,
+                "{}: no answer in {answer_lang:?}",
+                q.id
+            );
+            if query_lang != answer_lang {
+                assert!(
+                    memories.iter().any(|m| m.lang == query_lang
+                        && m.id[..2] == q.id[..2]
+                        && !answers.contains(&m.id)),
+                    "{}: no same-language near miss in this topic",
+                    q.id
+                );
             }
             *counts.entry((q.category, q.lang)).or_insert(0) += 1;
         }

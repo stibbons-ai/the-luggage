@@ -37,7 +37,7 @@
 {"id":"10x","category":"exact_term","lang":"de","text":"Darf PACK_DICTIONARY_BAD als Block ohne Datensätze gezählt werden?","relevant":["10b"]}
 {"id":"10p","category":"paraphrase","lang":"en","text":"What happens to partly written packed data on the next launch?","relevant":["10a"]}
 {"id":"10g","category":"de_to_en","lang":"de","text":"Woher stammen nach einem Neustart die Einträge eines unvollständig geschriebenen Archivs?","relevant":["10a"]}
-{"id":"10e","category":"en_to_de","lang":"en","text":"Does an unreadable decompression dictionary count as a successful read of zero entries?","relevant":["10b"]}
+{"id":"10e","category":"en_to_de","lang":"en","text":"Does an unreadable decompression dictionary count as a successful read of zero entries?","relevant":["10b","10d"]}
 {"id":"11x","category":"exact_term","lang":"en","text":"Does STAT_SAMPLE_SKIPPED add a zero to the timing distribution?","relevant":["11a"]}
 {"id":"11p","category":"paraphrase","lang":"de","text":"Wird die Reihenfolge der Laufzeiten aus den verkürzten Zahlen oder den ursprünglichen Werten bestimmt?","relevant":["11b"]}
 {"id":"11g","category":"de_to_en","lang":"de","text":"Wie behandelt die Statistik eine Beobachtung, wenn der Dienst noch nicht gesagt hat, in welcher Einheit er liefert?","relevant":["11a"]}
@@ -56,7 +56,7 @@
 {"id":"14e","category":"en_to_de","lang":"en","text":"Where does the printed comment go if there's no room beside the body?","relevant":["14b"]}
 {"id":"15x","category":"exact_term","lang":"en","text":"Should PREVIEW_ETAG change when only the newline convention changes?","relevant":["15a"]}
 {"id":"15p","category":"paraphrase","lang":"de","text":"Wird die alte Grafik leergeräumt, während die frische Vorschau gerendert wird?","relevant":["15b"]}
-{"id":"15g","category":"de_to_en","lang":"de","text":"Reagiert die Kennung auf einen Wechsel zwischen LF und CRLF selbst bei gleichem Bild?","relevant":["15a"]}
+{"id":"15g","category":"de_to_en","lang":"de","text":"Reagiert die Kennung auf einen Wechsel zwischen LF und CRLF selbst bei gleichem Bild?","relevant":["15a","15c"]}
 {"id":"15e","category":"en_to_de","lang":"en","text":"What does the preview show while generating a fresh picture?","relevant":["15b"]}
 {"id":"16x","category":"exact_term","lang":"de","text":"Führt ein führendes Trennzeichen zu SCOPE_PART_EMPTY?","relevant":["16b"]}
 {"id":"16p","category":"paraphrase","lang":"en","text":"Do doubled dividers affect permission matching, and does the user still see the original string?","relevant":["16a"]}
@@ -77,7 +77,7 @@
 {"id":"20x","category":"exact_term","lang":"de","text":"Gilt REPORT_SUPERSEDED auch nach Beginn der Berechnung?","relevant":["20b"]}
 {"id":"20p","category":"paraphrase","lang":"en","text":"If my copy of a shared analytics request is withdrawn, does the other caller still get theirs?","relevant":["20a"]}
 {"id":"20g","category":"de_to_en","lang":"de","text":"Wird die Auswertung für alle gestoppt, wenn nur einer von mehreren Anfragenden absagt?","relevant":["20a"]}
-{"id":"20e","category":"en_to_de","lang":"en","text":"Can a duplicate period request replace an analysis already in progress?","relevant":["20b"]}
+{"id":"20e","category":"en_to_de","lang":"en","text":"Can a duplicate period request replace an analysis already in progress?","relevant":["20b","20d"]}
 {"id":"21x","category":"exact_term","lang":"en","text":"Does LINE_END_REQUIRED consume the unfinished record?","relevant":["21a"]}
 {"id":"21p","category":"paraphrase","lang":"de","text":"In welcher Reihenfolge wird beim Rotieren einer Protokolldatei weitergelesen?","relevant":["21b"]}
 {"id":"21g","category":"de_to_en","lang":"de","text":"Hebt der fortlaufende Leser ein Satzstück ohne abschließenden Umbruch noch für später auf?","relevant":["21a"]}
@@ -85,7 +85,7 @@
 {"id":"22x","category":"exact_term","lang":"de","text":"Überspringt CONFIG_RESET_VALUE die Einstellung aus der tieferen Ebene?","relevant":["22b"]}
 {"id":"22p","category":"paraphrase","lang":"en","text":"Can I trace both competing config entries instead of just seeing which setting took effect?","relevant":["22a"]}
 {"id":"22g","category":"de_to_en","lang":"de","text":"Kann ich bei widersprüchlichen Einstellungen nachvollziehen, woher jede der beiden Angaben stammt?","relevant":["22a"]}
-{"id":"22e","category":"en_to_de","lang":"en","text":"Is an explicit return to defaults equivalent to removing the nearest override?","relevant":["22b"]}
+{"id":"22e","category":"en_to_de","lang":"en","text":"Is an explicit return to defaults equivalent to removing the nearest override?","relevant":["22b","22d"]}
 {"id":"23x","category":"exact_term","lang":"en","text":"Does SCAN_SYMLINK_LIMIT stop ingesting unrelated discovered files?","relevant":["23a"]}
 {"id":"23p","category":"paraphrase","lang":"de","text":"Kann ich im Abschlussbericht erkennen, ob eine Datei durch eine Regel unterdrückt oder nur schon erfasst war?","relevant":["23b"]}
 {"id":"23g","category":"de_to_en","lang":"de","text":"Bleibt beim Einlesen der Rest verwendbar, wenn ein Dateiverweis zu viele Stationen hat?","relevant":["23a"]}
@@ -93,7 +93,7 @@
 {"id":"24x","category":"exact_term","lang":"de","text":"Ist nach PLAN_GENERATION_CHANGED dieselbe Bestätigung noch gültig?","relevant":["24b"]}
 {"id":"24p","category":"paraphrase","lang":"en","text":"Does inspecting what would be forgotten authorize actually forgetting it later?","relevant":["24a"]}
 {"id":"24g","category":"de_to_en","lang":"de","text":"Reicht das bloße Anzeigen der geplanten Entfernung als Zustimmung für später aus?","relevant":["24a"]}
-{"id":"24e","category":"en_to_de","lang":"en","text":"Do I have to review a proposed removal again after one of its inputs is edited?","relevant":["24b"]}
+{"id":"24e","category":"en_to_de","lang":"en","text":"Do I have to review a proposed removal again after one of its inputs is edited?","relevant":["24b","24d"]}
 {"id":"25x","category":"exact_term","lang":"en","text":"Does RECALL_CUT_AT_ITEM give me a shortened result or no result for that item?","relevant":["25a"]}
 {"id":"25p","category":"paraphrase","lang":"de","text":"Verringern auch die Beschriftungen leerer Gruppen das Textkontingent zu Sitzungsbeginn?","relevant":["25b"]}
 {"id":"25g","category":"de_to_en","lang":"de","text":"Wenn der nächste Kontextfund zu groß ist, wird er stückweise ausgegeben oder ausgelassen?","relevant":["25a"]}
@@ -104,12 +104,12 @@
 {"id":"26e","category":"en_to_de","lang":"en","text":"What if a whole prose unit cannot fit and there's no reasonable place to break it?","relevant":["26b"]}
 {"id":"27x","category":"exact_term","lang":"en","text":"Does FACT_WINDOW_OPEN assert that a fact is current?","relevant":["27a"]}
 {"id":"27p","category":"paraphrase","lang":"de","text":"Nach welcher Uhr ordnet die Änderungsübersicht die Rücknahmen: Zeitpunkt der Eingabe oder Zeitpunkt in der beschriebenen Welt?","relevant":["27b"]}
-{"id":"27g","category":"de_to_en","lang":"de","text":"Ist eine Aussage ohne bekannten Endzeitpunkt automatisch heute noch gültig?","relevant":["27a"]}
+{"id":"27g","category":"de_to_en","lang":"de","text":"Ist eine Aussage ohne bekannten Endzeitpunkt automatisch heute noch gültig?","relevant":["27a","27c"]}
 {"id":"27e","category":"en_to_de","lang":"en","text":"When browsing the audit of rescinded claims, is the ordering by when a change was learned or when it applied?","relevant":["27b"]}
 {"id":"28x","category":"exact_term","lang":"de","text":"Kann die Übernahme trotz MIGRATE_BARRIER bei einem pausierten Auftrag starten?","relevant":["28b"]}
 {"id":"28p","category":"paraphrase","lang":"en","text":"Which copy will still be intact if the data format upgrade has to be undone?","relevant":["28a"]}
 {"id":"28g","category":"de_to_en","lang":"de","text":"Auf welchen Bestand zeigt das Programm bei Rückkehr zum alten Format, und wurde dieser überschrieben?","relevant":["28a"]}
-{"id":"28e","category":"en_to_de","lang":"en","text":"Does temporarily suspended work need to finish before the data-format switch?","relevant":["28b"]}
+{"id":"28e","category":"en_to_de","lang":"en","text":"Does temporarily suspended work need to finish before the data-format switch?","relevant":["28b","28d"]}
 {"id":"29x","category":"exact_term","lang":"en","text":"Can I leave an explicit group blank without hitting FILTER_GROUP_EMPTY?","relevant":["29a"]}
 {"id":"29p","category":"paraphrase","lang":"de","text":"Verbannt eine Verneinung in einer Klammer einen Treffer auch aus allen anderen Alternativen?","relevant":["29b"]}
 {"id":"29g","category":"de_to_en","lang":"de","text":"Darf ein geklammerter Suchausdruck ganz ohne Bedingungen stehen wie ein leeres Eingabefeld?","relevant":["29a"]}
