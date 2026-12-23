@@ -1,13 +1,13 @@
 use crate::{
-    Fault, LIMIT, PIPELINE_VERSION,
+    Fault, LIMIT, PIPELINE_VERSION, SUBMIT_LIMIT,
     bridge::{Bridge, PeerRuntime},
     error,
-    vault::{SAVE, STAGE, SqliteVault, canonical},
+    vault::{SAVE, STAGE, SqliteVault, canonical, retryable_sqlite},
 };
 use contract::*;
 use durare::{DurableContext, DurableEngine, SqliteProvider, WorkflowOptions, WorkflowQueue};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -47,7 +47,7 @@ fn extract(revision: Revision) -> Vec<Memory> {
 
 impl Ingestion {
     fn publish(&self, id: RevisionId) -> Result<()> {
-        let revision = self.vault.read(id)?;
+        let revision = self.vault.publication_source(id)?;
         for (i, text) in revision.original.lines().enumerate() {
             let fault = &self.vault.fault;
             fault.sync(["embed.0.before", "embed.1.before", "embed.2.before"][i]);
@@ -102,7 +102,7 @@ pub async fn start_durare(
     }
     let patched = version != "unpatched";
     for (queue, workers) in [
-        (JOB_QUEUE, 1),
+        (JOB_QUEUE, SUBMIT_LIMIT),
         (EXTRACT_QUEUE, LIMIT),
         (PUBLISH_QUEUE, LIMIT),
     ] {
@@ -182,6 +182,33 @@ fn accept_error(e: durare::Error) -> Error {
     )
 }
 
+fn transaction_error(e: durare::Error) -> durare::Error {
+    if matches!(&e, durare::Error::Db(sqlx::Error::Database(db))
+        if db.code().and_then(|code| code.parse().ok()).is_some_and(retryable_sqlite))
+    {
+        // Durare adopts this interruption before checkpointing a body error.
+        durare::Error::RecoveryRequired(Arc::new(e))
+    } else {
+        e
+    }
+}
+
+fn vault_transaction<'a>(
+    ctx: &'a DurableContext,
+    name: &str,
+    body: impl for<'t, 'c> Fn(
+        &'t mut durare::Tx<'c>,
+    ) -> Pin<Box<dyn Future<Output = durare::Result<()>> + Send + 't>>
+    + Send
+    + Sync
+    + 'static,
+) -> durare::PendingStep<'a, ()> {
+    ctx.transaction(name, move |tx| {
+        let run = body(tx);
+        Box::pin(async move { run.await.map_err(transaction_error) })
+    })
+}
+
 async fn durare_job(
     ctx: DurableContext,
     submission: Submission,
@@ -194,7 +221,7 @@ async fn durare_job(
     let job_key = i64::from(job.0.get());
     let input = originals.clone();
     let marker = fault.clone();
-    ctx.transaction("accept-originals", move |tx| {
+    vault_transaction(&ctx, "accept-originals", move |tx| {
         let input = input.clone();
         let marker = marker.clone();
         Box::pin(async move {
@@ -218,7 +245,7 @@ async fn durare_job(
     fault.asynchronous("accept.after").await;
 
     if cfg!(feature = "changed") && patched && ctx.patch("verify-job-v2").await? {
-        ctx.transaction("verify-job-v2", move |tx| {
+        vault_transaction(&ctx, "verify-job-v2", move |tx| {
             Box::pin(async move {
                 tx.query_one("SELECT id FROM jobs WHERE id=?", &durare::params![job_key])
                     .await?;
@@ -256,7 +283,7 @@ async fn durare_extract(
         fault.asynchronous("patch.after").await;
         if new_path {
             let marker = fault.clone();
-            ctx.transaction("check-source-v2", move |tx| {
+            vault_transaction(&ctx, "check-source-v2", move |tx| {
                 let marker = marker.clone();
                 Box::pin(async move {
                     tx.query_one("SELECT id FROM revisions WHERE id=?", &durare::params![rid])
@@ -270,8 +297,10 @@ async fn durare_extract(
         }
     }
     let marker = fault.clone();
-    ctx.transaction("extract", move |tx| {
+    let body_fault = fault.inaccessible_database(&app.vault.path, "extract.cantopen");
+    vault_transaction(&ctx, "extract", move |tx| {
         let marker = marker.clone();
+        let body_fault = body_fault.clone();
         Box::pin(async move {
             let row = tx
                 .query_one(
@@ -287,6 +316,14 @@ async fn durare_extract(
                     .await?;
             }
             tx.execute(STAGE, &durare::params![1_i64, rid]).await?;
+            if let Some(path) = body_fault {
+                tx.execute(
+                    "ATTACH DATABASE ? AS unopenable",
+                    &durare::params![path.to_string_lossy().as_ref()],
+                )
+                .await
+                .inspect_err(|_| println!("at extract.cantopen"))?;
+            }
             marker.asynchronous("extract.before").await;
             Ok(())
         })
@@ -363,7 +400,7 @@ async fn durare_publish(
     }
     fault.asynchronous("publish.after").await;
     if cfg!(feature = "changed") && (!patched || ctx.patch("verify-index-v2").await?) {
-        ctx.transaction("verify-index-v2", move |tx| {
+        vault_transaction(&ctx, "verify-index-v2", move |tx| {
             Box::pin(async move {
                 tx.query_one(
                     "SELECT id FROM revisions WHERE id=? AND stage=1",
@@ -399,7 +436,7 @@ async fn durare_stage(
     after: &'static str,
 ) -> durare::Result<()> {
     let marker = fault.clone();
-    ctx.transaction(name, move |tx| {
+    vault_transaction(ctx, name, move |tx| {
         let marker = marker.clone();
         Box::pin(async move {
             tx.execute(STAGE, &durare::params![stage, rid]).await?;

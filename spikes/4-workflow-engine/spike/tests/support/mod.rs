@@ -209,6 +209,12 @@ impl Server {
         assert_eq!(self.process.wait(WAIT).signal(), Some(libc::SIGKILL));
     }
 
+    pub fn wait_for_exit(mut self, deadline: Duration, diagnostic: &str) -> ExitStatus {
+        let status = self.process.wait(deadline);
+        receive(&self.diagnostics, |line| line.contains(diagnostic));
+        status
+    }
+
     pub fn terminate(mut self) {
         let start = Instant::now();
         // Child is still owned and has not been reaped, so its PID cannot be reused.

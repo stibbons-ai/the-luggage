@@ -24,6 +24,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "run
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync"] }
 tokio-util = "0.7"
 tonic = { version = "0.14", default-features = false }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["http2"] }

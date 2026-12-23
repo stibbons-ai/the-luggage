@@ -415,12 +415,17 @@ fn durare_upgrades_unfinished_parent_and_child() {
         if marker == "embed.0.after" {
             eventually(WAIT, || {
                 let rows = workflow_states(&path);
-                (rows.get("job-1").map(String::as_str) == Some("SUCCESS")
-                    && rows
-                        .get("publish-1-00000000000000000000")
-                        .map(String::as_str)
-                        == Some("PENDING"))
-                .then_some(())
+                let embeds = fake.state.embeds.lock().unwrap();
+                // Either publication worker can reach the hold first.
+                let paused = input.revisions.iter().any(|r| {
+                    let first_line = r.original.lines().next().unwrap();
+                    embeds.iter().any(|text| text == first_line)
+                        && rows
+                            .get(&format!("publish-{}-00000000000000000000", r.id.0))
+                            .map(String::as_str)
+                            == Some("PENDING")
+                });
+                (rows.get("job-1").map(String::as_str) == Some("SUCCESS") && paused).then_some(())
             });
         } else {
             assert_eq!(workflow_states(&path)["job-1"], "PENDING");
@@ -1349,6 +1354,181 @@ fn validation_and_conflict_leave_no_partial_job() {
             } else {
                 vec![1, 2, 3, 4]
             }
+        );
+    }
+}
+
+#[test]
+fn publication_resumes_after_sqlite_cannot_open() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let fault = path.with_extension("publish.cantopen");
+        fs::write(&fault, []).unwrap();
+        let peers = Fake::new(Hold::None);
+        let s = Server::start(
+            &builds().base,
+            &path,
+            engine,
+            peers.addr,
+            peers.addr,
+            &["--fault", "publish.cantopen"],
+        );
+        s.accepted(&submission(1, &[1, 2]));
+        s.at("publish.cantopen");
+        fs::remove_file(fault).unwrap();
+        complete(&s, &path, &peers, 1, &[1, 2]);
+    }
+}
+
+#[test]
+fn accepted_work_resumes_after_sqlite_write_lock() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let peers = Fake::new(Hold::EmbedFirst);
+        let s = Server::start(
+            &builds().base,
+            &path,
+            engine,
+            peers.addr,
+            peers.addr,
+            &["--deadline-ms", "30000"],
+        );
+        s.accepted(&submission(1, &[1]));
+        peers.embedding_for(1);
+        let conn = db(&path);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        peers.release();
+        if engine == "pipeline" {
+            s.diagnostic("SQLite: database is locked");
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        conn.execute_batch("ROLLBACK").unwrap();
+        complete(&s, &path, &peers, 1, &[1]);
+        if engine == "pipeline" {
+            s.at("retry.after");
+        }
+    }
+}
+
+#[test]
+fn durare_rolls_back_and_requeues_environmental_body_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let fault = path.with_extension("extract.cantopen");
+    fs::write(&fault, []).unwrap();
+    let peers = Fake::new(Hold::None);
+    let s = Server::start(
+        &builds().base,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &["--fault", "extract.cantopen"],
+    );
+    s.accepted(&submission(1, &[1]));
+    s.at("extract.cantopen");
+    let status = s.status(1);
+    assert!(
+        status.lexical.is_empty() && status.failed.is_empty(),
+        "{status:?}"
+    );
+    fs::remove_file(fault).unwrap();
+    complete(&s, &path, &peers, 1, &[1]);
+    let claims: i32 = db(&path)
+        .query_row(
+            "SELECT recovery_attempts FROM workflow_status WHERE workflow_uuid = 'revision-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(claims > 0, "Durare did not reclaim the queued extraction");
+}
+
+#[test]
+fn durare_exits_after_exhausting_recovery_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let peers = Fake::new(Hold::EmbedFirst);
+    let s = Server::start(
+        &builds().base,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &["--deadline-ms", "30000"],
+    );
+    s.accepted(&submission(1, &[1]));
+    peers.embedding_for(1);
+    let conn = db(&path);
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    peers.release();
+    let start = Instant::now();
+    let status = s.wait_for_exit(Duration::from_secs(90), "recovery claim retries exhausted");
+    assert_eq!(status.code(), Some(1), "{status}");
+    eprintln!(
+        "Durare exited under the write lock after {:?}",
+        start.elapsed()
+    );
+    conn.execute_batch("ROLLBACK").unwrap();
+
+    let s = Server::start(
+        &builds().rebuilt,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &[],
+    );
+    complete(&s, &path, &peers, 1, &[1]);
+}
+
+#[test]
+fn another_job_completes_while_batch_acceptance_is_held() {
+    for engine in ENGINES {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let peers = Fake::new(Hold::None);
+        let marker = if engine == "durare" {
+            "child.1.after"
+        } else {
+            "accept.batch.after"
+        };
+        let s = Server::start(
+            &builds().base,
+            &path,
+            engine,
+            peers.addr,
+            peers.addr,
+            &["--fault", marker],
+        );
+        let _batch = s.send_unacknowledged(&submission(1, &[1, 2, 3]));
+        s.at(marker);
+        let small = submission(2, &[4]);
+        let response = s.send(&small);
+        assert_eq!(response.status(), StatusCode::OK, "{engine}");
+        assert_eq!(response.json::<contract::JobId>().unwrap(), small.request);
+        let status = eventually(WAIT, || {
+            let status = s.status(2);
+            assert!(status.failed.is_empty(), "{engine}: {status:?}");
+            status.complete().then_some(status)
+        });
+        let expected = [small.revisions[0].id];
+        assert_eq!(status.expected, expected);
+        assert_eq!(status.lexical, expected);
+        assert_eq!(status.indexed, expected);
+        assert_eq!(
+            peers
+                .state
+                .points
+                .lock()
+                .unwrap()
+                .range(40..50)
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>(),
+            [40, 41, 42]
         );
     }
 }

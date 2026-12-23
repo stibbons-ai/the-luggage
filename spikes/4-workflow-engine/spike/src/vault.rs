@@ -2,7 +2,7 @@ use crate::{Fault, PIPELINE_VERSION, error};
 use contract::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,12 +16,25 @@ pub struct SqliteVault {
     pub pipeline: bool,
 }
 
+pub(crate) fn retryable_sqlite(code: i32) -> bool {
+    use rusqlite::ffi::*;
+    matches!(
+        code & 0xff,
+        SQLITE_BUSY
+            | SQLITE_LOCKED
+            | SQLITE_NOMEM
+            | SQLITE_IOERR
+            | SQLITE_FULL
+            | SQLITE_CANTOPEN
+            | SQLITE_PROTOCOL
+    )
+}
+
 fn storage(e: rusqlite::Error) -> Error {
     eprintln!("SQLite: {e}");
-    let retryable = matches!(
-        e.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    );
+    let retryable = e
+        .sqlite_error()
+        .is_some_and(|e| retryable_sqlite(e.extended_code));
     error(Cause::Storage, retryable, Effect::Unknown)
 }
 
@@ -51,7 +64,11 @@ impl SqliteVault {
     }
 
     fn connect(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.path).map_err(storage)?;
+        Self::connect_at(&self.path)
+    }
+
+    fn connect_at(path: &Path) -> Result<Connection> {
+        let conn = Connection::open(path).map_err(storage)?;
         conn.busy_timeout(Duration::from_millis(250))
             .map_err(storage)?;
         conn.pragma_update(None, "foreign_keys", true)
@@ -105,6 +122,29 @@ impl SqliteVault {
         })
     }
 
+    pub fn publication_source(&self, id: RevisionId) -> Result<Revision> {
+        if let Some(path) = self
+            .fault
+            .inaccessible_database(&self.path, "publish.cantopen")
+        {
+            let conn = Self::connect_at(&path).inspect_err(|_| println!("at publish.cantopen"))?;
+            return Self::read_original(&conn, id);
+        }
+        self.read(id)
+    }
+
+    fn read_original(conn: &Connection, id: RevisionId) -> Result<Revision> {
+        conn.query_row("SELECT original FROM revisions WHERE id=?", [id.0], |r| {
+            Ok(Revision {
+                id,
+                original: r.get(0)?,
+            })
+        })
+        .optional()
+        .map_err(storage)?
+        .ok_or(error(Cause::Missing, false, Effect::NotApplied))
+    }
+
     pub fn check_source(&self, id: RevisionId) -> Result<()> {
         self.read(id)?;
         self.stage(id, 4, "changed.before", "changed.after")
@@ -134,6 +174,34 @@ pub fn canonical(mut submission: Submission) -> Result<Submission> {
         return Err(error(Cause::Invalid, false, Effect::NotApplied));
     }
     Ok(submission)
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_environmental_errors_preserve_unknown_effect() {
+    for (code, retryable) in [
+        (5, true),
+        (6, true),
+        (7, true),
+        (10, true),
+        (13, true),
+        (14, true),
+        (15, true),
+        (522, true),   // SQLITE_IOERR_SHORT_READ
+        (2067, false), // SQLITE_CONSTRAINT_UNIQUE
+        (17, false),
+        (11, false),
+        (26, false),
+        (8, false),
+    ] {
+        let error = storage(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+        assert_eq!(error.cause, Cause::Storage);
+        assert_eq!(error.retryable, retryable, "SQLite code {code}");
+        assert!(matches!(error.effect, Effect::Unknown));
+    }
 }
 
 #[cfg(test)]
@@ -177,22 +245,16 @@ impl Submit for SqliteVault {
             }
             Ok(())
         })?;
+        if revisions.len() > 1 {
+            self.fault.sync("accept.batch.after");
+        }
         Ok(job)
     }
 }
 
 impl Vault for SqliteVault {
     fn read(&self, id: RevisionId) -> Result<Revision> {
-        self.connect()?
-            .query_row("SELECT original FROM revisions WHERE id=?", [id.0], |r| {
-                Ok(Revision {
-                    id,
-                    original: r.get(0)?,
-                })
-            })
-            .optional()
-            .map_err(storage)?
-            .ok_or(error(Cause::Missing, false, Effect::NotApplied))
+        Self::read_original(&self.connect()?, id)
     }
 
     fn status(&self, job: JobId) -> Result<Status> {

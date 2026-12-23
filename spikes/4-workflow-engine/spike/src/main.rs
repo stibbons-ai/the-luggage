@@ -1,6 +1,7 @@
 mod bridge;
 mod engines;
 mod fault;
+mod recovery_signal;
 mod vault;
 
 use axum::{
@@ -113,6 +114,10 @@ fn main() -> anyhow::Result<()> {
         Some("durare") => false,
         _ => anyhow::bail!("expected --engine pipeline|durare"),
     };
+    let recovery_required = CancellationToken::new();
+    if !pipeline {
+        recovery_signal::install(recovery_required.clone())?;
+    }
     let fault = Fault(get("--fault").unwrap_or("").into());
     let vault = SqliteVault {
         path: PathBuf::from(get("--db").unwrap_or("spike.sqlite")),
@@ -179,6 +184,7 @@ fn main() -> anyhow::Result<()> {
         let result = tokio::select! {
             result = &mut server => result.map_err(anyhow::Error::from),
             _ = term.recv() => Ok(()),
+            _ = recovery_required.cancelled() => Err(anyhow::anyhow!("Durare requires recovery on restart")),
             result = async {
                 if let Some(task) = &mut dispatcher { task.await? } else { std::future::pending().await }
             } => result,
