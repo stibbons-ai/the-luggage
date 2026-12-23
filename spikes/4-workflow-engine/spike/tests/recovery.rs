@@ -1,5 +1,6 @@
 mod support;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::StatusCode;
 use rusqlite::types::ValueRef;
 use std::{
@@ -94,6 +95,8 @@ fn kill_at_each_commit_and_effect_then_rebuild() {
                 "child.3.after",
                 "child.4.before",
                 "child.4.after",
+                "publication-start.before",
+                "publication-start.after",
                 "terminal.before",
                 "terminal.after",
             ]
@@ -133,9 +136,12 @@ fn kill_at_each_commit_and_effect_then_rebuild() {
                 fake.addr,
                 &["--fault", marker],
             );
+            let child_holds_writer =
+                engine == "durare" && matches!(marker, "extract.before" | "indexed.before");
             let _request = if ["accept", "parent", "child"]
                 .iter()
                 .any(|prefix| marker.starts_with(prefix))
+                || child_holds_writer
             {
                 Some(server.send_unacknowledged(&input))
             } else {
@@ -146,6 +152,10 @@ fn kill_at_each_commit_and_effect_then_rebuild() {
                 successful_workflows(&path, &[1], ids);
             } else {
                 server.at(marker);
+            }
+            if child_holds_writer {
+                // A held child transaction may block the job's terminal write, not custody.
+                assert_eq!(job_ids(&path), [1]);
             }
             server.kill();
             assert_no_vectors(&path);
@@ -214,6 +224,7 @@ fn apply_upsert_lose_acknowledgement_then_recover() {
         fake.release();
         let new = Server::start(&b.rebuilt, &path, engine, fake.addr, fake.addr, &[]);
         complete(&new, &path, &fake, 1, &[1]);
+        assert_no_vectors(&path);
         assert_eq!(
             *fake.state.writes.lock().unwrap(),
             [(10, 2), (11, 1), (12, 1)].into()
@@ -230,6 +241,11 @@ fn upgrade_retains_or_visibly_rejects_unfinished_history() {
         ("durare", "pinned", true),
         ("durare", "unpatched", true),
     ] {
+        let marker = if version == "unpatched" {
+            "extract.after"
+        } else {
+            "embed.0.after"
+        };
         let fake = Fake::new(Hold::None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
@@ -239,10 +255,10 @@ fn upgrade_retains_or_visibly_rejects_unfinished_history() {
             engine,
             fake.addr,
             fake.addr,
-            &["--version", version, "--fault", "embed.0.after"],
+            &["--version", version, "--fault", marker],
         );
         old.accepted(&submission(1, &[1]));
-        old.at("embed.0.after");
+        old.at(marker);
         let version_before = old.version.clone();
         old.kill();
         assert_no_vectors(&path);
@@ -261,7 +277,7 @@ fn upgrade_retains_or_visibly_rejects_unfinished_history() {
                 eventually(WAIT, || new.status(2).complete().then_some(()));
                 let old_status = new.status(1);
                 assert!(old_status.indexed.is_empty() && old_status.failed.is_empty());
-                let state: (String, String) = db(&path).query_row("SELECT status,application_version FROM workflow_status WHERE workflow_uuid='revision-1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                let state: (String, String) = db(&path).query_row("SELECT status,application_version FROM workflow_status WHERE workflow_uuid='publish-1-00000000000000000000'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
                 assert_eq!(state, ("PENDING".into(), version_before));
             }
             ("durare", "unpatched") => {
@@ -308,6 +324,77 @@ fn upgrade_retains_or_visibly_rejects_unfinished_history() {
 }
 
 #[test]
+fn durare_recovers_parent_and_revision_past_default_cap() {
+    for (marker, workflow, ids) in [
+        ("child.0.before", "job-1", &[1, 2][..]),
+        ("extract.before", "revision-1", &[1][..]),
+        ("publish.before", "publish-1-00000000000000000000", &[1][..]),
+    ] {
+        let peers = Fake::new(Hold::None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let b = builds();
+        let old = Server::start(
+            &b.base,
+            &path,
+            "durare",
+            peers.addr,
+            peers.addr,
+            &["--fault", marker],
+        );
+        let _request = old.send_unacknowledged(&submission(1, ids));
+        old.at(marker);
+        old.kill();
+        assert_eq!(db(&path).execute(
+            "UPDATE workflow_status SET recovery_attempts=101 WHERE workflow_uuid=? AND status='PENDING'",
+            [workflow],
+        ).unwrap(), 1);
+        let new = Server::start(&b.rebuilt, &path, "durare", peers.addr, peers.addr, &[]);
+        complete(&new, &path, &peers, 1, ids);
+    }
+}
+
+#[test]
+fn durare_terminal_job_fails_only_unscheduled_revisions() {
+    let peers = Fake::new(Hold::None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let b = builds();
+    let server = Server::start(&b.base, &path, "durare", peers.addr, peers.addr, &[]);
+    server.accepted(&submission(1, &[1]));
+    complete(&server, &path, &peers, 1, &[1]);
+    server.terminate();
+    let old = Server::start(
+        &b.base,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &["--fault", "child.0.before"],
+    );
+    let input = submission(2, &[1, 2]);
+    let _request = old.send_unacknowledged(&input);
+    old.at("child.0.before");
+    old.kill();
+    assert_eq!(db(&path).execute(
+        "UPDATE workflow_status SET status='ERROR' WHERE workflow_uuid='job-2' AND status='PENDING'",
+        [],
+    ).unwrap(), 1);
+    let new = Server::start(&b.rebuilt, &path, "durare", peers.addr, peers.addr, &[]);
+    let status = new.status(2);
+    let ids = input
+        .revisions
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<Vec<_>>();
+    assert_eq!(status.expected, ids);
+    assert_eq!(status.indexed, ids[..1]);
+    assert_eq!(status.lexical, ids[..1]);
+    assert_eq!(status.failed, ids[1..]);
+    assert!(!status.complete());
+}
+
+#[test]
 fn durare_upgrades_unfinished_parent_and_child() {
     let b = builds();
     for marker in ["child.0.after", "embed.0.after"] {
@@ -329,7 +416,10 @@ fn durare_upgrades_unfinished_parent_and_child() {
             eventually(WAIT, || {
                 let rows = workflow_states(&path);
                 (rows.get("job-1").map(String::as_str) == Some("SUCCESS")
-                    && rows.get("revision-1").map(String::as_str) == Some("PENDING"))
+                    && rows
+                        .get("publish-1-00000000000000000000")
+                        .map(String::as_str)
+                        == Some("PENDING"))
                 .then_some(())
             });
         } else {
@@ -358,7 +448,10 @@ fn incompatible_replay_after_indexing_is_not_complete() {
     );
     old.accepted(&submission(1, &[1]));
     old.at("terminal.before");
-    assert_eq!(workflow_states(&path)["revision-1"], "PENDING");
+    assert_eq!(
+        workflow_states(&path)["publish-1-00000000000000000000"],
+        "PENDING"
+    );
     let pending = old.status(1);
     assert!(pending.indexed.is_empty(), "{pending:?}");
     assert!(!pending.complete(), "{pending:?}");
@@ -415,11 +508,18 @@ fn failure_commits_survive_kill_without_publication() {
                 peers.addr,
                 &["--fault", marker],
             );
-            if !unsupported {
-                old.accepted(&submission(1, &[1]));
-            }
+            let _request = if engine == "durare" && marker == "fail.before" {
+                Some(old.send_unacknowledged(&submission(1, &[1])))
+            } else {
+                if !unsupported {
+                    old.accepted(&submission(1, &[1]));
+                }
+                None
+            };
             old.at(marker);
+            assert_eq!(job_ids(&path), [1]);
             old.kill();
+            assert_no_vectors(&path);
             let new = Server::start(
                 &b.changed_rebuilt,
                 &path,
@@ -435,8 +535,11 @@ fn failure_commits_survive_kill_without_publication() {
             assert_eq!(stage, -1);
             if engine == "durare" {
                 eventually(WAIT, || {
-                    (workflow_states(&path).get("revision-1").map(String::as_str) == Some("ERROR"))
-                        .then_some(())
+                    (workflow_states(&path)
+                        .get("publish-1-00000000000000000000")
+                        .map(String::as_str)
+                        == Some("ERROR"))
+                    .then_some(())
                 });
             }
             new.terminate();
@@ -462,7 +565,12 @@ fn assert_failed(server: &Server, job: u32) {
 fn crash_at_retry_and_upgrade_checkpoints() {
     let b = builds();
     for engine in ENGINES {
-        for marker in ["retry.before", "retry.after"] {
+        let retries = if engine == "durare" {
+            &["retry.before", "retry.after", "retry.delayed"][..]
+        } else {
+            &["retry.before", "retry.after"][..]
+        };
+        for &marker in retries {
             let fake = Fake::new(Hold::None);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("vault.db");
@@ -480,8 +588,16 @@ fn crash_at_retry_and_upgrade_checkpoints() {
             old.accepted(&submission(1, &[1]));
             old.at(marker);
             old.kill();
+            if marker == "retry.delayed" {
+                assert_eq!(
+                    workflow_states(&path)["publish-1-00000000000000000001"],
+                    "DELAYED"
+                );
+            }
+            assert_no_vectors(&path);
             let new = Server::start(&b.rebuilt, &path, engine, fake.addr, fake.addr, &[]);
             complete(&new, &path, &fake, 1, &[1]);
+            assert_no_vectors(&path);
         }
         let markers: &[&str] = if engine == "durare" {
             &[
@@ -493,7 +609,7 @@ fn crash_at_retry_and_upgrade_checkpoints() {
         } else {
             &["changed.before", "changed.after"]
         };
-        for marker in markers {
+        for &marker in markers {
             let fake = Fake::new(Hold::None);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("vault.db");
@@ -505,8 +621,15 @@ fn crash_at_retry_and_upgrade_checkpoints() {
                 fake.addr,
                 &["--fault", marker],
             );
-            old.accepted(&submission(1, &[1]));
+            let input = submission(1, &[1]);
+            let _request = if engine == "durare" && marker == "changed.before" {
+                Some(old.send_unacknowledged(&input))
+            } else {
+                old.accepted(&input);
+                None
+            };
             old.at(marker);
+            assert_eq!(job_ids(&path), [1]);
             old.kill();
             let new = Server::start(&b.changed_rebuilt, &path, engine, fake.addr, fake.addr, &[]);
             complete(&new, &path, &fake, 1, &[1]);
@@ -532,6 +655,24 @@ fn vector_encodings() -> Vec<Vec<u8>> {
         ]);
     }
     encodings
+}
+
+fn base64_vector_encodings() -> Vec<Vec<u8>> {
+    SENTINEL
+        .into_iter()
+        .flat_map(|value| {
+            [value.to_string(), f64::from(value).to_string()]
+                .into_iter()
+                .flat_map(|decimal| {
+                    (0..3).map(move |prefix| {
+                        let encoded = STANDARD.encode(format!("{:prefix$}{decimal}", ""));
+                        // Retain only complete byte triplets inside the number.
+                        encoded.as_bytes()[prefix.div_ceil(3) * 4..(prefix + decimal.len()) / 3 * 4]
+                            .to_vec()
+                    })
+                })
+        })
+        .collect()
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -560,15 +701,39 @@ fn scan(path: &Path) -> Vec<(String, Vec<u8>)> {
         let mut stmt = conn
             .prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))
             .unwrap();
-        let n = stmt.column_count();
+        let columns = stmt
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let mut rows = stmt.query([]).unwrap();
         while let Some(row) = rows.next().unwrap() {
-            for i in 0..n {
+            let encoded = row
+                .get::<_, Option<String>>("serialization")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("DBOS_JSON");
+            for (i, column) in columns.iter().enumerate() {
                 let bytes = match row.get_ref(i).unwrap() {
                     ValueRef::Text(s) | ValueRef::Blob(s) => s.to_vec(),
                     ValueRef::Real(v) => v.to_be_bytes().to_vec(),
                     _ => continue,
                 };
+                if encoded
+                    && matches!(
+                        column.as_str(),
+                        "inputs" | "output" | "error" | "value" | "message"
+                    )
+                    && bytes != b"__DBOS_NIL"
+                {
+                    match STANDARD.decode(&bytes) {
+                        Ok(decoded) => sections.push((format!("{table} decoded"), decoded)),
+                        // Durare also writes plain text and prefixed JSON errors.
+                        Err(_) if column == "error" => (),
+                        Err(e) => panic!("{table}.{column}: {e}"),
+                    }
+                }
                 sections.push((table.clone(), bytes));
             }
         }
@@ -577,7 +742,8 @@ fn scan(path: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn assert_no_vectors(path: &Path) {
-    let encodings = vector_encodings();
+    let mut encodings = vector_encodings();
+    encodings.extend(base64_vector_encodings());
     for (where_, bytes) in scan(path) {
         for needle in &encodings {
             assert!(
@@ -586,6 +752,55 @@ fn assert_no_vectors(path: &Path) {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn vector_scanner_detects_a_checkpoint_written_by_durare() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    let provider = durare::SqliteProvider::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let mut builder = durare::DurableEngine::builder(std::sync::Arc::new(provider));
+    builder.register("vector-control", |ctx, (): ()| async move {
+        ctx.step("vector-control", || async {
+            Ok(SENTINEL.into_iter().map(f64::from).collect::<Vec<_>>())
+        })
+        .await?;
+        Ok(())
+    });
+    let engine = builder.build().await.unwrap();
+    engine.launch().await.unwrap();
+    engine
+        .start::<_, ()>("vector-control", &(), durare::WorkflowOptions::default())
+        .await
+        .unwrap()
+        .result()
+        .await
+        .unwrap();
+    let detects = |sections: &[(String, Vec<u8>)], name: &str, needles: &[Vec<u8>]| {
+        sections.iter().any(|(label, bytes)| {
+            label == name && needles.iter().any(|needle| contains(bytes, needle))
+        })
+    };
+    let sections = scan(&path);
+    let base64 = base64_vector_encodings();
+    assert!(
+        detects(&sections, "operation_outputs decoded", &vector_encodings()),
+        "Durare step output is invisible"
+    );
+    assert!(
+        detects(&sections, "-wal", &base64),
+        "Durare WAL payload is invisible"
+    );
+    db(&path)
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert!(
+        detects(&scan(&path), "database", &base64),
+        "Durare database payload is invisible"
+    );
+    engine.shutdown(Duration::from_millis(250)).await.unwrap();
 }
 
 #[test]
@@ -622,6 +837,48 @@ fn vector_scanner_positive_control_covers_database_wal_and_rows() {
 }
 
 #[test]
+fn transient_revisions_do_not_block_healthy_publication_or_extraction() {
+    for engine in ENGINES {
+        let peers = Fake::new(Hold::None);
+        peers.fail_embeddings_for(&[1, 2]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let s = Server::start(&builds().base, &path, engine, peers.addr, peers.addr, &[]);
+        let input = submission(1, &[5, 2, 1, 3, 4]);
+        s.accepted(&input);
+        peers.embedding_for(1);
+        peers.embedding_for(2);
+        let ids = |values: &[u32]| {
+            values
+                .iter()
+                .map(|&id| contract::RevisionId(id.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let observed = eventually(WAIT, || {
+            let state = s.status(1);
+            assert!(state.failed.is_empty(), "{engine}: {state:?}");
+            (state.lexical == ids(&[1, 2, 3, 4, 5]) && state.indexed == ids(&[3, 4, 5]))
+                .then_some(state)
+        });
+        assert_eq!(observed.expected, ids(&[1, 2, 3, 4, 5]));
+        assert_eq!(
+            peers
+                .state
+                .points
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [30, 31, 32, 40, 41, 42, 50, 51, 52]
+        );
+        assert_no_vectors(&path);
+        peers.fail_embeddings_for(&[]);
+        complete(&s, &path, &peers, 1, &[1, 2, 3, 4, 5]);
+    }
+}
+
+#[test]
 fn refused_connections_outlast_retry_series_and_recover_without_restart() {
     for engine in ENGINES {
         let b = builds();
@@ -632,16 +889,28 @@ fn refused_connections_outlast_retry_series_and_recover_without_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
         let server = Server::start(&b.base, &path, engine, addr, vector.addr, &[]);
-        server.accepted(&submission(1, &[1]));
+        let ids = [1, 2, 3, 4, 5, 6, 7, 8];
+        server.accepted(&submission(1, &ids));
         for _ in 0..6 {
             server.at("retry.after");
         }
-        let status = server.status(1);
-        assert_eq!(status.lexical, status.expected);
+        let status = eventually(WAIT, || {
+            let status = server.status(1);
+            (status.lexical == status.expected).then_some(status)
+        });
+        assert_eq!(
+            status.lexical,
+            submission(1, &ids)
+                .revisions
+                .into_iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+        );
         assert!(status.indexed.is_empty() && status.failed.is_empty());
         assert!(vector.state.points.lock().unwrap().is_empty());
+        assert_no_vectors(&path);
         let _embed = Fake::start(TcpListener::bind(addr).unwrap(), Hold::None);
-        complete(&server, &path, &vector, 1, &[1]);
+        complete(&server, &path, &vector, 1, &ids);
     }
 }
 
@@ -730,10 +999,105 @@ fn both_stalled_revision_slots_leave_acceptance_search_and_status_responsive() {
                 .map(|r| r.id)
                 .collect::<Vec<_>>()
         );
-        assert!(queued.lexical.is_empty());
+        if engine == "durare" {
+            eventually(WAIT, || {
+                let status = s.status(2);
+                assert!(
+                    status.indexed.is_empty() && status.failed.is_empty(),
+                    "{status:?}"
+                );
+                (status.lexical == queued.expected).then_some(())
+            });
+        } else {
+            assert!(queued.lexical.is_empty());
+        }
         peers.release();
         s.accepted(&submission(3, &[1, 2, 3, 4, 5]));
         complete(&s, &path, &peers, 3, &[1, 2, 3, 4, 5]);
+    }
+}
+
+#[test]
+fn search_and_status_have_capacity_when_submit_is_saturated() {
+    for engine in ENGINES {
+        let peers = Fake::new(Hold::None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let b = builds();
+        let seed = Server::start(&b.base, &path, engine, peers.addr, peers.addr, &[]);
+        seed.accepted(&submission(1, &[1]));
+        complete(&seed, &path, &peers, 1, &[1]);
+        seed.terminate();
+
+        let marker = if engine == "pipeline" {
+            "accept.after"
+        } else {
+            "parent.before"
+        };
+        let server = Server::start(
+            &b.base,
+            &path,
+            engine,
+            peers.addr,
+            peers.addr,
+            &["--fault", marker],
+        );
+        let _requests = (2..=5)
+            .map(|id| server.send_unacknowledged(&submission(id, &[id])))
+            .collect::<Vec<_>>();
+        for _ in 0..4 {
+            server.at(marker);
+        }
+        let rejected = server.send(&submission(6, &[6]));
+        assert_eq!(
+            rejected.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{engine}"
+        );
+        let e = rejected.json::<contract::Error>().unwrap();
+        assert!(
+            e.retryable && matches!(e.effect, contract::Effect::NotApplied),
+            "{engine}: {e:?}"
+        );
+        assert!(server.status(1).complete());
+        assert_eq!(
+            server
+                .search(WAIT)
+                .unwrap()
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            [10, 11, 12]
+        );
+        server.kill();
+
+        let healthy = Server::start(&b.rebuilt, &path, engine, peers.addr, peers.addr, &[]);
+        let start = std::sync::Barrier::new(5);
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(WAIT)
+            .build()
+            .unwrap();
+        let url = format!("http://{}/submit", healthy.address);
+        std::thread::scope(|scope| {
+            let start = &start;
+            for id in 10..14 {
+                let (client, url) = (&client, &url);
+                scope.spawn(move || {
+                    start.wait();
+                    for request in 0..8 {
+                        let input = submission(id * 10 + request, &[id]);
+                        let response = client.post(url).json(&input).send().unwrap();
+                        assert_eq!(response.json::<contract::JobId>().unwrap(), input.request);
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..24 {
+                assert!(healthy.status(1).complete());
+                assert!(healthy.search(WAIT).unwrap().iter().any(|m| m.id == 10));
+            }
+        });
     }
 }
 

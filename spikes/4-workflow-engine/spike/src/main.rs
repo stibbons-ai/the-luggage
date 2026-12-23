@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 use vault::SqliteVault;
 
 const LIMIT: usize = 2;
+const READ_LIMIT: usize = 4;
+const SUBMIT_LIMIT: usize = 4;
 const PIPELINE_VERSION: i64 = if cfg!(feature = "changed") { 2 } else { 1 };
 const DRAIN: Duration = Duration::from_millis(250);
 
@@ -58,7 +60,8 @@ impl IntoResponse for HttpError {
 struct HttpState {
     vault: Arc<dyn Vault + Send + Sync>,
     submit: Arc<dyn Submit + Send + Sync>,
-    bridge: Bridge,
+    reads: Bridge,
+    submissions: Bridge,
 }
 
 type HttpResult<T> = std::result::Result<Json<T>, HttpError>;
@@ -69,13 +72,16 @@ async fn submit(
 ) -> HttpResult<JobId> {
     let port = state.submit.clone();
     Ok(Json(
-        state.bridge.run(move || port.accept(submission)).await?,
+        state
+            .submissions
+            .run(move || port.accept(submission))
+            .await?,
     ))
 }
 
 async fn status(State(state): State<Arc<HttpState>>, Path(id): Path<JobId>) -> HttpResult<Status> {
     let vault = state.vault.clone();
-    Ok(Json(state.bridge.run(move || vault.status(id)).await?))
+    Ok(Json(state.reads.run(move || vault.status(id)).await?))
 }
 
 #[derive(serde::Deserialize)]
@@ -88,7 +94,7 @@ async fn search(
     Query(Search { q }): Query<Search>,
 ) -> HttpResult<Vec<Memory>> {
     let vault = state.vault.clone();
-    Ok(Json(state.bridge.run(move || vault.search(&q)).await?))
+    Ok(Json(state.reads.run(move || vault.search(&q)).await?))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -152,7 +158,7 @@ fn main() -> anyhow::Result<()> {
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(if naive { 1 } else { 2 })
-        .max_blocking_threads(8)
+        .max_blocking_threads(LIMIT + 1 + READ_LIMIT + SUBMIT_LIMIT)
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
@@ -165,7 +171,7 @@ fn main() -> anyhow::Result<()> {
             Some(engine) => Arc::new(DurareSubmit { engine: engine.clone(), runtime: peer, fault }),
             None => vault.clone(),
         };
-        let state = Arc::new(HttpState { vault, submit: submit_port, bridge: Bridge::new(4) });
+        let state = Arc::new(HttpState { vault, submit: submit_port, reads: Bridge::new(READ_LIMIT), submissions: Bridge::new(SUBMIT_LIMIT) });
         let app = Router::new().route("/submit", post(submit)).route("/status/{job}", get_route(status)).route("/search", get_route(search)).with_state(state);
         println!("ready {} rebuilt={} changed={} changed-rebuilt={} version={}", listener.local_addr()?, cfg!(feature = "rebuilt"), cfg!(feature = "changed"), cfg!(feature = "changed-rebuilt"),
             engine.as_deref().map_or("pipeline", durare::DurableEngine::app_version));

@@ -56,6 +56,8 @@ impl SqliteVault {
             .map_err(storage)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(storage)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(storage)?;
         Ok(conn)
     }
 
@@ -134,6 +136,23 @@ pub fn canonical(mut submission: Submission) -> Result<Submission> {
     Ok(submission)
 }
 
+#[cfg(test)]
+#[test]
+fn pipeline_acceptance_connection_uses_full_synchronous() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = SqliteVault {
+        path: dir.path().join("vault.db"),
+        fault: Fault("".into()),
+        pipeline: true,
+    };
+    vault.init().unwrap();
+    let conn = vault.connect().unwrap();
+    let value: i64 = conn
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, 2);
+}
+
 impl Submit for SqliteVault {
     fn accept(&self, submission: Submission) -> Result<JobId> {
         let submission = canonical(submission)?;
@@ -182,11 +201,23 @@ impl Vault for SqliteVault {
             "SELECT r.id, r.stage = 3, r.stage = -1, EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
              FROM job_revisions j JOIN revisions r ON r.id=j.revision WHERE j.job=? ORDER BY r.id"
         } else {
-            "SELECT r.id, coalesce(r.stage = 3 AND w.status = 'SUCCESS',0),
-             r.stage = -1 OR coalesce(w.status IN ('ERROR','CANCELLED','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0),
+            "SELECT r.id, coalesce(r.stage = 3 AND x.status = 'SUCCESS' AND p.status = 'SUCCESS',0),
+             r.stage = -1
+                OR coalesce(x.status IN ('ERROR','CANCELLED','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0)
+                OR coalesce(p.status IN ('ERROR','CANCELLED','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0)
+                OR (x.workflow_uuid IS NULL
+                    AND coalesce(parent.status IN ('ERROR','CANCELLED','MAX_RECOVERY_ATTEMPTS_EXCEEDED'),0)),
              EXISTS(SELECT 1 FROM memories m WHERE m.revision=r.id)
              FROM job_revisions j JOIN revisions r ON r.id=j.revision
-             LEFT JOIN workflow_status w ON w.workflow_uuid = 'revision-' || r.id WHERE j.job=? ORDER BY r.id"
+             LEFT JOIN workflow_status parent ON parent.workflow_uuid = 'job-' || j.job
+             LEFT JOIN workflow_status x ON x.workflow_uuid = 'revision-' || r.id
+             LEFT JOIN workflow_status p ON p.workflow_uuid = (
+               SELECT workflow_uuid FROM workflow_status
+               WHERE workflow_uuid >= 'publish-' || r.id || '-'
+                 AND workflow_uuid <  'publish-' || r.id || '.'
+               ORDER BY workflow_uuid DESC LIMIT 1
+             )
+             WHERE j.job=? ORDER BY r.id"
         };
         let mut stmt = conn.prepare(sql).map_err(storage)?;
         let rows = stmt

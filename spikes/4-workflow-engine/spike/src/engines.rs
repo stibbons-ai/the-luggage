@@ -6,12 +6,15 @@ use crate::{
 };
 use contract::*;
 use durare::{DurableContext, DurableEngine, SqliteProvider, WorkflowOptions, WorkflowQueue};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const QUEUE: &str = "ingestion";
-const WORKFLOW: &str = "ingest-revision";
+const EXTRACT_QUEUE: &str = "extraction";
+const EXTRACT: &str = "ingest-revision";
+const PUBLISH_QUEUE: &str = "publication";
+const PUBLISH: &str = "publish-revision";
 const JOB: &str = "ingest-job";
 const JOB_QUEUE: &str = "acceptance";
 const CONFLICT: &str = "OriginalConflict";
@@ -68,41 +71,61 @@ impl Ingestion {
     }
 }
 
-fn backoff(attempt: u32) -> Duration {
+fn backoff(attempt: u64) -> Duration {
     Duration::from_millis(if attempt < 2 { 30 } else { 120 })
+}
+
+async fn durare_provider(path: &Path) -> sqlx::Result<SqliteProvider> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Full)
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await?;
+    Ok(SqliteProvider::from_pool(pool))
 }
 
 pub async fn start_durare(
     ingestion: Arc<Ingestion>,
     version: &str,
 ) -> anyhow::Result<DurableEngine> {
-    let url = format!("sqlite://{}", ingestion.vault.path.display());
-    let provider = Arc::new(SqliteProvider::connect(&url).await?);
-    let mut builder = DurableEngine::builder(provider);
+    let mut builder =
+        DurableEngine::builder(Arc::new(durare_provider(&ingestion.vault.path).await?));
     if version != "default" {
         builder.app_version("luggage-v1");
     }
     let patched = version != "unpatched";
+    for (queue, workers) in [
+        (JOB_QUEUE, 1),
+        (EXTRACT_QUEUE, LIMIT),
+        (PUBLISH_QUEUE, LIMIT),
+    ] {
+        builder.register_queue(
+            WorkflowQueue::new(queue)
+                .worker_concurrency(workers)
+                .base_polling_interval(Duration::from_millis(20))
+                .max_polling_interval(Duration::from_millis(100)),
+        );
+    }
     let jobs = ingestion.clone();
+    let extraction = ingestion.clone();
     builder
         .recover_on_launch(true)
-        .register_queue(
-            WorkflowQueue::new(QUEUE)
-                .worker_concurrency(LIMIT)
-                .base_polling_interval(Duration::from_millis(20))
-                .max_polling_interval(Duration::from_millis(100)),
-        )
-        .register_queue(
-            WorkflowQueue::new(JOB_QUEUE)
-                .worker_concurrency(1)
-                .base_polling_interval(Duration::from_millis(20))
-                .max_polling_interval(Duration::from_millis(100)),
-        )
+        .max_recovery_attempts(i32::MAX)
         .register(JOB, move |ctx, submission| {
             durare_job(ctx, submission, jobs.clone(), patched)
         })
-        .register(WORKFLOW, move |ctx, revision| {
-            durare_workflow(ctx, revision, ingestion.clone(), patched)
+        .register(EXTRACT, move |ctx, revision| {
+            durare_extract(ctx, revision, extraction.clone(), patched)
+        })
+        .register(PUBLISH, move |ctx, (revision, attempt)| {
+            durare_publish(ctx, revision, attempt, ingestion.clone(), patched)
         });
     let engine = builder.build().await?;
     engine.launch().await?;
@@ -209,9 +232,9 @@ async fn durare_job(
         let id = revision.id;
         fault.asynchronous(&format!("child.{i}.before")).await;
         ctx.start_workflow::<_, ()>(
-            WORKFLOW,
+            EXTRACT,
             id,
-            WorkflowOptions::with_id(format!("revision-{}", id.0)).queue(QUEUE),
+            WorkflowOptions::with_id(format!("revision-{}", id.0)).queue(EXTRACT_QUEUE),
         )
         .await?;
         fault.asynchronous(&format!("child.{i}.after")).await;
@@ -219,7 +242,7 @@ async fn durare_job(
     Ok(job)
 }
 
-async fn durare_workflow(
+async fn durare_extract(
     ctx: DurableContext,
     id: RevisionId,
     app: Arc<Ingestion>,
@@ -270,38 +293,88 @@ async fn durare_workflow(
     })
     .await?;
     fault.asynchronous("extract.after").await;
-    let mut attempt = 0;
-    loop {
-        let step = app.clone();
-        let published: std::result::Result<(), Error> = ctx
-            .step("publish", move || async move {
-                let publish = step.clone();
-                let outcome = step.bridge.run(move || publish.publish(id)).await;
-                if step.stop.is_cancelled() {
-                    // Leave this attempt uncheckpointed for recover_on_launch.
-                    return std::future::pending().await;
-                }
-                if outcome.is_ok() {
-                    step.vault.fault.asynchronous("publish.before").await;
-                }
-                Ok(outcome)
-            })
-            .await?;
-        match published {
-            Ok(()) => break,
-            Err(e) if e.retryable => {
-                fault.asynchronous("retry.before").await;
-                ctx.sleep(backoff(attempt)).await?;
-                fault.asynchronous("retry.after").await;
-                attempt = attempt.saturating_add(1);
+    fault.asynchronous("publication-start.before").await;
+    start_publication(&ctx, id, 0, None).await?;
+    fault.asynchronous("publication-start.after").await;
+    Ok(())
+}
+
+async fn start_publication(
+    ctx: &DurableContext,
+    id: RevisionId,
+    attempt: u64,
+    delay: Option<Duration>,
+) -> durare::Result<()> {
+    // Fixed width lets status find the latest attempt with an indexed range lookup.
+    let mut opts =
+        WorkflowOptions::with_id(format!("publish-{}-{attempt:020}", id.0)).queue(PUBLISH_QUEUE);
+    opts.delay = delay;
+    ctx.start_workflow::<_, ()>(PUBLISH, (id, attempt), opts)
+        .await?;
+    Ok(())
+}
+
+async fn durare_publish(
+    ctx: DurableContext,
+    id: RevisionId,
+    attempt: u64,
+    app: Arc<Ingestion>,
+    patched: bool,
+) -> durare::Result<()> {
+    let fault = &app.vault.fault;
+    let rid = i64::from(id.0.get());
+    let step = app.clone();
+    let published: std::result::Result<(), Error> = ctx
+        .step("publish", move || async move {
+            let publish = step.clone();
+            let outcome = step.bridge.run(move || publish.publish(id)).await;
+            if step.stop.is_cancelled() {
+                // Leave this attempt uncheckpointed for recover_on_launch.
+                return std::future::pending().await;
             }
-            Err(e) => {
-                durare_stage(&ctx, fault, rid, -1, "fail", "fail.before", "fail.after").await?;
-                return Err(durare::Error::app(e.to_string()));
+            if outcome.is_ok() {
+                step.vault.fault.asynchronous("publish.before").await;
             }
+            Ok(outcome)
+        })
+        .await?;
+    match published {
+        Ok(()) => (),
+        Err(e) if e.retryable => {
+            fault.asynchronous("retry.before").await;
+            let next = attempt
+                .checked_add(1)
+                .ok_or_else(|| durare::Error::app("publication attempt counter exhausted"))?;
+            // Keep the delayed row observable long enough to kill the process in the test.
+            let delay = if fault.0.as_ref() == "retry.delayed" {
+                Duration::from_secs(2)
+            } else {
+                backoff(attempt)
+            };
+            start_publication(&ctx, id, next, Some(delay)).await?;
+            fault.asynchronous("retry.after").await;
+            fault.asynchronous("retry.delayed").await;
+            return Ok(());
+        }
+        Err(e) => {
+            durare_stage(&ctx, fault, rid, -1, "fail", "fail.before", "fail.after").await?;
+            return Err(durare::Error::app(e.to_string()));
         }
     }
     fault.asynchronous("publish.after").await;
+    if cfg!(feature = "changed") && (!patched || ctx.patch("verify-index-v2").await?) {
+        ctx.transaction("verify-index-v2", move |tx| {
+            Box::pin(async move {
+                tx.query_one(
+                    "SELECT id FROM revisions WHERE id=? AND stage=1",
+                    &durare::params![rid],
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    }
     durare_stage(
         &ctx,
         fault,
@@ -383,6 +456,35 @@ pub async fn pipeline(app: Arc<Ingestion>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn durare_acceptance_connection_uses_full_synchronous() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = DurableEngine::builder(Arc::new(
+        durare_provider(&dir.path().join("vault.db")).await.unwrap(),
+    ));
+    builder.register("observe-synchronous", |ctx, (): ()| async move {
+        ctx.transaction("observe-synchronous", |tx| {
+            Box::pin(async move {
+                let row = tx.query_one("PRAGMA synchronous", &[]).await?;
+                Ok(row.get::<i64>("synchronous"))
+            })
+        })
+        .await
+    });
+    let engine = builder.build().await.unwrap();
+    engine.launch().await.unwrap();
+    let value = engine
+        .start::<_, i64>("observe-synchronous", &(), WorkflowOptions::default())
+        .await
+        .unwrap()
+        .result()
+        .await
+        .unwrap();
+    assert_eq!(value, 2);
+    engine.shutdown(Duration::from_millis(250)).await.unwrap();
+}
+
 fn pipeline_step(
     app: &Ingestion,
     id: RevisionId,
@@ -411,7 +513,7 @@ fn pipeline_step(
         Ok(()) => Ok(()),
         Err(_) if app.stop.is_cancelled() => Ok(()),
         // All upserts use stable point IDs, so unknown acknowledgements are replayable.
-        Err(e) if e.retryable => vault.retry(id, backoff(attempts)),
+        Err(e) if e.retryable => vault.retry(id, backoff(u64::from(attempts))),
         Err(e) => {
             eprintln!("pipeline revision {}: {e}", id.0);
             vault.fail(id)

@@ -337,19 +337,32 @@ pub fn workflow_states(path: &Path) -> BTreeMap<String, String> {
 }
 
 pub fn successful_workflows(path: &Path, jobs: &[u32], revisions: &[u32]) {
-    let expected: BTreeMap<_, _> = jobs
+    let expected = jobs
         .iter()
         .map(|id| format!("job-{id}"))
         .chain(revisions.iter().map(|id| format!("revision-{id}")))
-        .map(|id| (id, "SUCCESS".to_owned()))
-        .collect();
+        .collect::<BTreeSet<_>>();
     eventually(WAIT, || {
         let actual = workflow_states(path);
-        assert!(
-            actual.keys().all(|id| expected.contains_key(id)),
-            "{actual:?}"
-        );
-        (actual == expected).then_some(())
+        let mut ordinary = BTreeSet::new();
+        let mut attempts = BTreeMap::<u32, u64>::new();
+        for workflow in actual.keys() {
+            if let Some(rest) = workflow.strip_prefix("publish-") {
+                let (rev, attempt) = rest.split_once('-').unwrap();
+                let rev = rev.parse().unwrap();
+                assert!(revisions.contains(&rev), "{actual:?}");
+                let next = attempts.entry(rev).or_default();
+                assert_eq!(attempt, format!("{next:020}"), "{actual:?}");
+                *next += 1;
+            } else {
+                assert!(expected.contains(workflow), "{actual:?}");
+                ordinary.insert(workflow.clone());
+            }
+        }
+        (ordinary == expected
+            && attempts.len() == revisions.len()
+            && actual.values().all(|status| status == "SUCCESS"))
+        .then_some(())
     });
 }
 
@@ -474,6 +487,7 @@ struct Peer {
 
 struct Replies {
     malformed: bool,
+    failing_revisions: Vec<u32>,
     publication: StatusCode,
     grpc: tonic::Code,
 }
@@ -489,6 +503,7 @@ impl Fake {
         let (hold, rx) = watch::channel(hold);
         let (replies, reply) = watch::channel(Replies {
             malformed: false,
+            failing_revisions: vec![],
             publication: StatusCode::NO_CONTENT,
             grpc: tonic::Code::Unavailable,
         });
@@ -531,6 +546,11 @@ impl Fake {
 
     pub fn release(&self) {
         self.hold(Hold::None);
+    }
+
+    pub fn fail_embeddings_for(&self, revisions: &[u32]) {
+        self.replies
+            .send_modify(|reply| reply.failing_revisions = revisions.to_vec());
     }
 
     pub fn malformed_embedding(&self) {
@@ -603,6 +623,9 @@ async fn embed(State(mut peer): State<Peer>, text: String) -> axum::response::Re
         })
         .await
         .unwrap();
+    if peer.replies.borrow().failing_revisions.contains(&revision) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if peer.replies.borrow().malformed {
         return "not a vector".into_response();
     }
