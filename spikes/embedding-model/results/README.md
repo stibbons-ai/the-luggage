@@ -50,7 +50,7 @@ Exact dense cosine ranking over all 150 memories in [corpus v1](../../../corpus/
 | EmbeddingGemma 2 | `de_to_en` | 0.2167 | 0.4500 | 0.3475 |
 | EmbeddingGemma 2 | `en_to_de` | 0.2667 | 0.6833 | 0.4793 |
 
-The label correction followed a review that had seen the first run's scores. All models were rerun with the six corrected relevance lists, unchanged memory and query text, and explicit context limits. The table compares complete runs, not a rescore of the old rankings. First-run raw results are in commit `59a5e9c`.
+The label correction followed a review that had seen the first run's scores. All models were rerun with the six corrected relevance lists, unchanged memory and query text, and explicit context limits. The table compares complete runs, not a rescore of the old rankings. First-run raw results are in commit [`59a5e9c`](https://github.com/stibbons-ai/the-luggage/tree/59a5e9c160f9b33d08bc6d2e659fb33dd193794c/spikes/embedding-model/results) of [#34](https://github.com/stibbons-ai/the-luggage/pull/34).
 
 | Model | Macro Recall@1, first → final | Macro Recall@5, first → final | Macro MRR@10, first → final |
 | --- | ---: | ---: | ---: |
@@ -59,7 +59,7 @@ The label correction followed a review that had seen the first run's scores. All
 | Qwen 0.6B | 0.4958 → 0.4958 | 0.8333 → 0.8333 | 0.6431 → 0.6556 |
 | EmbeddingGemma 2 | 0.4875 → 0.5000 | 0.7500 → 0.7583 | 0.6051 → 0.6292 |
 
-An intermediate run (`96327b7`) also credited `24d` for `24e`, which a second review rejected; Qwen 4B scored 0.7984 macro MRR@10 in that run. Qwen 4B won without a tie in all three runs; outside the decision rule, the BGE-M3 versus Gemma interval excluded zero in the first run only, and the other nonleader intervals included zero throughout.
+An intermediate run ([`96327b7`](https://github.com/stibbons-ai/the-luggage/tree/96327b7f6140feb7bd3f1ff61a5bddb1595048e8/spikes/embedding-model/results)) also credited `24d` for `24e`, which a second review rejected; Qwen 4B scored 0.7984 macro MRR@10 in that run. Qwen 4B won without a tie in all three runs; outside the decision rule, the BGE-M3 versus Gemma interval excluded zero in the first run only, and the other nonleader intervals included zero throughout.
 
 Paired percentile bootstrap: 10,000 resamples of the per-query MRR@10 differences within each category, then macro-averaged. Intervals are per comparison, not simultaneous, and do not account for dependence across queries on the same topic. They describe this synthetic benchmark, not production quality.
 
