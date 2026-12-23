@@ -37,6 +37,7 @@ fn replay_contract<S: IngestionStore>(app: &Ingestion<S>) -> AcceptedJob {
     );
     for changed in [
         vec![("a", &b"changed"[..]), ("b", &[0, 255][..])],
+        vec![("aa", &b"abc"[..]), ("b", &[0, 255][..])],
         vec![("a", &b"abc"[..])],
         vec![("a", &b"abc"[..]), ("b", &[0, 255][..]), ("c", &b"new"[..])],
     ] {

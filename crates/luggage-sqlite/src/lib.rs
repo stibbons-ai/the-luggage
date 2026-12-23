@@ -173,6 +173,66 @@ mod tests {
     use luggage_application::Ingestion;
 
     #[test]
+    fn maps_distinct_sqlite_failures() {
+        use rusqlite::ffi::*;
+        for (code, expected) in [
+            (SQLITE_BUSY, StoreFailure::Busy),
+            (SQLITE_LOCKED, StoreFailure::Busy),
+            (SQLITE_PROTOCOL, StoreFailure::Busy),
+            (SQLITE_FULL, StoreFailure::Full),
+            (SQLITE_READONLY, StoreFailure::ReadOnly),
+            (SQLITE_PERM, StoreFailure::ReadOnly),
+            (SQLITE_IOERR, StoreFailure::Io),
+            (SQLITE_CANTOPEN, StoreFailure::Io),
+            (SQLITE_CORRUPT, StoreFailure::Corrupt),
+            (SQLITE_NOTADB, StoreFailure::Corrupt),
+            (SQLITE_CONSTRAINT, StoreFailure::Constraint),
+            (SQLITE_MISMATCH, StoreFailure::Constraint),
+            (SQLITE_ERROR, StoreFailure::Other),
+        ] {
+            let actual = failure(&rusqlite::Error::SqliteFailure(Error::new(code), None));
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected),
+                "SQLite code {code}: {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_accepted_job_with_writer_held() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let job = JobId::new("job".into()).unwrap();
+        let accepted = store
+            .submit(
+                &RequestId::new("request".into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new("note".into()).unwrap(),
+                    hash: ContentHash::new([0; 32]),
+                    content: vec![],
+                }],
+            )
+            .unwrap();
+        thread::scope(|scope| {
+            let lock = store.write.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let store = &store;
+            scope.spawn(move || send.send(store.job(&job)).unwrap());
+            let read = receive.recv_timeout(Duration::from_secs(3));
+            drop(lock);
+            assert_eq!(read.expect("job read blocked on writer").unwrap(), accepted);
+        });
+    }
+
+    #[test]
     fn writer_is_configured_for_durable_custody() {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(
