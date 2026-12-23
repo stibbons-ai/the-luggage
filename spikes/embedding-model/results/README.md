@@ -1,10 +1,10 @@
 # Embedding model spike results
 
-**Default: `qwen3-embedding:4b`.** It led macro MRR@10 at 0.7984. Every paired 95% interval against it excluded zero, so throughput did not break a tie. Its cross-language Recall@5 was 0.7333 (German queries) and 0.9500 (English queries), its measured context ceiling is 32,767 tokens, and its upstream Apache-2.0 license permits commercial use and redistribution alongside MIT code, subject to Apache-2.0 terms.
+**Default: `qwen3-embedding:4b`.** It led macro MRR@10 at 0.7921. Every paired 95% interval against it excluded zero, so throughput did not break a tie. Its cross-language Recall@5 was 0.7333 (German queries) and 0.9500 (English queries), its measured context ceiling is 32,767 tokens, and its upstream Apache-2.0 license permits commercial use and redistribution alongside MIT code, subject to Apache-2.0 terms.
 
 ## Run and configuration
 
-Run started 2026-12-23 17:16:12 UTC on a Mac Studio (`Mac16,9`, Apple M4 Max, 128 GiB) with Ollama 0.40.25. Initial 1/5/15-minute loads: 10.85 / 8.00 / 7.79. Reproduce from the repository root with `cargo run --release --locked --manifest-path spikes/embedding-model/Cargo.toml` after pulling the four tags and checking their digests. Ollama must be running locally and the pinned tokenizer files must be reachable. Every embed request used `truncate: false`; only the server-default context diagnostic omitted explicit `num_ctx` (the smaller of the card and tag limits). [Run metadata](run.json) records the exact tag manifests and pinned card URLs. The harness overwrites the result JSON only after all measurements finish and the tag digests are confirmed unchanged.
+Run started 2026-12-23 18:02:53 UTC on a Mac Studio (`Mac16,9`, Apple M4 Max, 128 GiB) with Ollama 0.40.25. Initial 1/5/15-minute loads: 8.47 / 7.46 / 8.02. Reproduce from the repository root with `cargo run --release --locked --manifest-path spikes/embedding-model/Cargo.toml` after pulling the four tags and checking their digests. Ollama must be running locally and the pinned tokenizer files must be reachable. Every embed request used `truncate: false`; only the server-default context diagnostic omitted explicit `num_ctx` (the smaller of the card and tag limits). [Run metadata](run.json) records the exact tag manifests and pinned card URLs. The harness overwrites the result JSON only after all measurements finish and the tag digests are confirmed unchanged.
 
 | Ollama tag | Served weights / runner | Digest | Upstream license |
 | --- | --- | --- | --- |
@@ -29,35 +29,37 @@ Exact dense cosine ranking over all 150 memories in [corpus v1](../../../corpus/
 
 | Model | Category | Recall@1 | Recall@5 | MRR@10 |
 | --- | --- | ---: | ---: | ---: |
-| Qwen 4B | Macro | 0.6667 | 0.9125 | 0.7984 |
+| Qwen 4B | Macro | 0.6625 | 0.9125 | 0.7921 |
 | Qwen 4B | `exact_term` | 0.9833 | 1.0000 | 1.0000 |
 | Qwen 4B | `paraphrase` | 0.8333 | 0.9667 | 0.8944 |
 | Qwen 4B | `de_to_en` | 0.3333 | 0.7333 | 0.5276 |
-| Qwen 4B | `en_to_de` | 0.5167 | 0.9500 | 0.7714 |
-| BGE-M3 | Macro | 0.5250 | 0.8375 | 0.6844 |
+| Qwen 4B | `en_to_de` | 0.5000 | 0.9500 | 0.7464 |
+| BGE-M3 | Macro | 0.5208 | 0.8375 | 0.6782 |
 | BGE-M3 | `exact_term` | 0.9833 | 1.0000 | 1.0000 |
 | BGE-M3 | `paraphrase` | 0.3333 | 0.8000 | 0.5674 |
 | BGE-M3 | `de_to_en` | 0.3000 | 0.7333 | 0.5062 |
-| BGE-M3 | `en_to_de` | 0.4833 | 0.8167 | 0.6642 |
-| Qwen 0.6B | Macro | 0.5000 | 0.8333 | 0.6618 |
+| BGE-M3 | `en_to_de` | 0.4667 | 0.8167 | 0.6392 |
+| Qwen 0.6B | Macro | 0.4958 | 0.8333 | 0.6556 |
 | Qwen 0.6B | `exact_term` | 0.9833 | 1.0000 | 1.0000 |
 | Qwen 0.6B | `paraphrase` | 0.5333 | 0.9333 | 0.7139 |
 | Qwen 0.6B | `de_to_en` | 0.1833 | 0.5500 | 0.3498 |
-| Qwen 0.6B | `en_to_de` | 0.3000 | 0.8500 | 0.5837 |
-| EmbeddingGemma 2 | Macro | 0.5042 | 0.7625 | 0.6376 |
+| Qwen 0.6B | `en_to_de` | 0.2833 | 0.8500 | 0.5587 |
+| EmbeddingGemma 2 | Macro | 0.5000 | 0.7583 | 0.6292 |
 | EmbeddingGemma 2 | `exact_term` | 0.9833 | 1.0000 | 1.0000 |
 | EmbeddingGemma 2 | `paraphrase` | 0.5333 | 0.9000 | 0.6898 |
-| EmbeddingGemma 2 | `de_to_en` | 0.2167 | 0.4167 | 0.3470 |
-| EmbeddingGemma 2 | `en_to_de` | 0.2833 | 0.7333 | 0.5137 |
+| EmbeddingGemma 2 | `de_to_en` | 0.2167 | 0.4500 | 0.3475 |
+| EmbeddingGemma 2 | `en_to_de` | 0.2667 | 0.6833 | 0.4793 |
 
-The label correction followed a review that had seen the first run's scores. All models were rerun with the seven corrected relevance lists, unchanged memory and query text, and explicit context limits. The table compares complete runs, not a rescore of the old rankings. First-run raw results are in commit `59a5e9c`.
+The label correction followed a review that had seen the first run's scores. All models were rerun with the six corrected relevance lists, unchanged memory and query text, and explicit context limits. The table compares complete runs, not a rescore of the old rankings. First-run raw results are in commit `59a5e9c`.
 
-| Model | Macro Recall@1, first → rerun | Macro Recall@5, first → rerun | Macro MRR@10, first → rerun |
+| Model | Macro Recall@1, first → final | Macro Recall@5, first → final | Macro MRR@10, first → final |
 | --- | ---: | ---: | ---: |
-| Qwen 4B | 0.6792 → 0.6667 | 0.9083 → 0.9125 | 0.7850 → 0.7984 |
-| BGE-M3 | 0.5208 → 0.5250 | 0.8333 → 0.8375 | 0.6627 → 0.6844 |
-| Qwen 0.6B | 0.4958 → 0.5000 | 0.8333 → 0.8333 | 0.6431 → 0.6618 |
-| EmbeddingGemma 2 | 0.4875 → 0.5042 | 0.7500 → 0.7625 | 0.6051 → 0.6376 |
+| Qwen 4B | 0.6792 → 0.6625 | 0.9083 → 0.9125 | 0.7850 → 0.7921 |
+| BGE-M3 | 0.5208 → 0.5208 | 0.8333 → 0.8375 | 0.6627 → 0.6782 |
+| Qwen 0.6B | 0.4958 → 0.4958 | 0.8333 → 0.8333 | 0.6431 → 0.6556 |
+| EmbeddingGemma 2 | 0.4875 → 0.5000 | 0.7500 → 0.7583 | 0.6051 → 0.6292 |
+
+An intermediate run (`96327b7`) also credited `24d` for `24e`, which a second review rejected; Qwen 4B scored 0.7984 macro MRR@10 in that run. Qwen 4B won without a tie in all three runs; outside the decision rule, the BGE-M3 versus Gemma interval excluded zero in the first run only, and the other nonleader intervals included zero throughout.
 
 Paired percentile bootstrap: 10,000 resamples of the per-query MRR@10 differences within each category, then macro-averaged. Intervals are per comparison, not simultaneous, and do not account for dependence across queries on the same topic. They describe this synthetic benchmark, not production quality.
 
@@ -65,32 +67,32 @@ Paired percentile bootstrap: 10,000 resamples of the per-query MRR@10 difference
 | --- | ---: | ---: |
 | Qwen 4B − BGE-M3 | +0.1139 | [+0.0583, +0.1712] |
 | Qwen 4B − Qwen 0.6B | +0.1365 | [+0.0875, +0.1861] |
-| Qwen 4B − EmbeddingGemma 2 | +0.1607 | [+0.1003, +0.2223] |
+| Qwen 4B − EmbeddingGemma 2 | +0.1630 | [+0.1031, +0.2237] |
 | BGE-M3 − Qwen 0.6B | +0.0226 | [−0.0299, +0.0746] |
-| BGE-M3 − EmbeddingGemma 2 | +0.0468 | [−0.0082, +0.1030] |
-| Qwen 0.6B − EmbeddingGemma 2 | +0.0242 | [−0.0270, +0.0728] |
+| BGE-M3 − EmbeddingGemma 2 | +0.0490 | [−0.0059, +0.1050] |
+| Qwen 0.6B − EmbeddingGemma 2 | +0.0264 | [−0.0252, +0.0746] |
 
-The winner is unchanged, with no ties against it in either run. Among nonleaders, only BGE-M3 versus Gemma changed from excluding zero to including it; the rule does not use that comparison. If there were a tie, the rule would use short-workload document tokens/s, subject to license, context and cross-language Recall@5. BGE-M3 trails the leader by 0.1333 on `en_to_de`; Qwen 0.6B trails by 0.1833 on `de_to_en`; Gemma trails by 0.3167 on `de_to_en` and 0.2167 on `en_to_de`. Each would fail the 0.10 guard.
+If there were a tie, the rule would use short-workload document tokens/s, subject to license, context and cross-language Recall@5. BGE-M3 trails the leader by 0.1333 on `en_to_de`; Qwen 0.6B trails by 0.1833 on `de_to_en`; Gemma trails by 0.2833 on `de_to_en` and 0.2667 on `en_to_de`. Each would fail the 0.10 guard.
 
 ## Warm throughput and context
 
-Each of three interleaved rounds warmed each model separately for each workload. The short workload embedded 150 chunks of 17–53 Ollama tokens in batches of 16 (last batch: six). The long workload joined consecutive groups of 15 memory texts with blank lines, using one document prefix per input, and embedded all ten inputs in a single batch. Token counts include prefixes and special tokens. Rates divide summed `prompt_eval_count` or completed texts by summed client wall time. [Raw timings](throughput.json) include every batch, warmup, sample and before/after 1/5/15-minute load (1-minute range: 15.63–25.94).
+Each of three interleaved rounds warmed each model separately for each workload. The short workload embedded 150 chunks of 17–53 Ollama tokens in batches of 16 (last batch: six). The long workload joined consecutive groups of 15 memory texts with blank lines, using one document prefix per input, and embedded all ten inputs in a single batch. Token counts include prefixes and special tokens. Rates divide summed `prompt_eval_count` or completed texts by summed client wall time. [Raw timings](throughput.json) include every batch, warmup, sample and before/after 1/5/15-minute load (1-minute range: 9.13–10.81).
 
 Single-query latency pools the same 12 inputs per repeat (36 timings/model) at batch size one. Every tenth query was sampled, yielding only `exact_term` and `de_to_en` queries. Timings include local HTTP and response decoding, not a service-level target.
 
 | Model | Dimensions | Short tokens/s: median [min–max] | Short texts/s: median [min–max] | Query ms: median [min–max] |
 | --- | ---: | ---: | ---: | ---: |
-| EmbeddingGemma 2 | 768 | 8,891.9 [8,863.9–9,426.3] | 251.00 [250.20–266.08] | 8.32 [7.43–17.50] |
-| BGE-M3 | 1,024 | 2,908.9 [2,745.1–2,920.0] | 86.23 [81.38–86.56] | 12.19 [11.61–16.78] |
-| Qwen 0.6B | 1,024 | 2,629.2 [2,367.0–2,647.8] | 85.09 [76.60–85.69] | 13.22 [12.07–24.25] |
-| Qwen 4B | 2,560 | 632.7 [593.1–635.3] | 20.48 [19.20–20.56] | 59.71 [42.88–69.76] |
+| EmbeddingGemma 2 | 768 | 8,923.0 [8,903.5–9,041.3] | 251.87 [251.32–255.21] | 8.25 [7.10–12.34] |
+| BGE-M3 | 1,024 | 2,837.1 [2,784.7–2,880.3] | 84.10 [82.55–85.38] | 12.22 [11.76–13.03] |
+| Qwen 0.6B | 1,024 | 2,632.2 [2,570.7–2,652.8] | 85.18 [83.19–85.85] | 13.17 [12.28–16.90] |
+| Qwen 4B | 2,560 | 629.5 [629.0–630.8] | 20.37 [20.36–20.42] | 59.76 [42.91–63.87] |
 
 | Model | Long tokens/input | Long tokens/s: median [min–max] | Long texts/s: median [min–max] |
 | --- | ---: | ---: | ---: |
-| EmbeddingGemma 2 | 400–487 | 25,860.0 [25,105.4–26,249.7] | 59.65 [57.91–60.55] |
-| BGE-M3 | 445–537 | 12,589.7 [11,123.4–13,108.9] | 26.34 [23.27–27.42] |
-| Qwen 0.6B | 411–493 | 9,902.1 [7,124.4–10,067.7] | 22.03 [15.85–22.40] |
-| Qwen 4B | 411–493 | 1,501.6 [1,497.9–1,503.7] | 3.34 [3.33–3.35] |
+| EmbeddingGemma 2 | 400–487 | 25,341.9 [24,726.1–25,678.2] | 58.46 [57.04–59.23] |
+| BGE-M3 | 445–537 | 12,875.2 [12,778.5–13,147.3] | 26.94 [26.73–27.50] |
+| Qwen 0.6B | 411–493 | 9,893.7 [9,109.9–10,066.8] | 22.01 [20.27–22.40] |
+| Qwen 4B | 411–493 | 1,499.3 [1,495.7–1,509.4] | 3.34 [3.33–3.36] |
 
 The context probe uses the document prefix and repeated `apple`, calibrated to one token per word after fixed overhead. The largest accepted value is the actual returned count at the boundary, not the configured value. In both modes for every model, adding one more word caused an explicit context error. [Raw probes](context.json) contain the accepted counts and refusal messages. These are acceptance boundaries on the tested runner, not long-input retrieval scores.
 

@@ -57,7 +57,7 @@
     }
   ],
   "cpu": "Apple M4 Max",
-  "load_average": "{ 10.85 8.00 7.79 }",
+  "load_average": "{ 8.47 7.46 8.02 }",
   "machine": "Mac16,9",
   "memories": 150,
   "memories_per_long_document": 15,
@@ -109,7 +109,7 @@
       "name": "qwen3-embedding:4b"
     }
   ],
-  "started_utc": "2026-12-23T17:16:12Z",
+  "started_utc": "2026-12-23T18:02:53Z",
   "throughput_repeats": 3,
   "truncate": false
 }
