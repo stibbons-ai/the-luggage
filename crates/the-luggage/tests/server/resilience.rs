@@ -1,9 +1,10 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::process::ExitStatusExt,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -357,22 +358,36 @@ fn declared_and_chunked_uploads_over_limit_are_refused() {
 #[test]
 fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
     let fixture = Fixture::new();
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = reservation.local_addr().unwrap();
-    let config = fixture.path().join("server.toml");
-    let contents = fs::read_to_string(&config)
-        .unwrap()
-        .replace("127.0.0.1:0", &addr.to_string());
-    fs::write(config, contents).unwrap();
-    drop(reservation);
-
     let mut child = fixture.command().stderr(Stdio::piped()).spawn().unwrap();
-    let result = std::panic::catch_unwind(|| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err() {
-            assert!(Instant::now() < deadline, "server did not bind");
-            thread::sleep(Duration::from_millis(5));
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let (ready, address) = mpsc::channel();
+    thread::spawn(move || {
+        let addr = BufRead::lines(&mut stderr)
+            .map_while(Result::ok)
+            .find_map(|line| {
+                let event: Value = serde_json::from_str(&line).ok()?;
+                if event["fields"]["message"] != "server_ready" {
+                    return None;
+                }
+                event["fields"]["listen"]
+                    .as_str()?
+                    .parse::<SocketAddr>()
+                    .ok()
+            });
+        if let Some(addr) = addr {
+            let _ = ready.send((addr, stderr));
         }
+    });
+    let (addr, _undrained_stderr) =
+        address
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap_or_else(|error| {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                panic!("server did not start: {error}; child exited with {status}");
+            });
+
+    let result = std::panic::catch_unwind(|| {
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(1))
@@ -404,11 +419,12 @@ fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
         let killed = run::output(Command::new("/bin/kill").args(["-TERM", &pid]));
         assert!(killed.status.success());
     });
-    if result.is_err() {
-        child.kill().unwrap();
+    if let Err(panic) = result {
+        let _ = child.kill();
+        child.wait().unwrap();
+        std::panic::resume_unwind(panic);
     }
     let status = run::wait(&mut child, Duration::from_secs(6));
-    result.unwrap();
     assert!(status.success(), "{status}");
 }
 
