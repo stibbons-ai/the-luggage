@@ -128,40 +128,7 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         }
         body.extend_from_slice(&chunk);
     }
-    let mut value: Value = serde_json::from_slice(&body).map_err(|_| refusal(status))?;
-    if status != StatusCode::OK {
-        if value["jsonrpc"] == "2.0" {
-            value = value
-                .pointer_mut("/error/data")
-                .map(Value::take)
-                .unwrap_or_default();
-        }
-        return reply::validate(value, false, id, &config.token).ok_or_else(|| refusal(status));
-    }
-    if value["jsonrpc"] != "2.0" || value["id"] != 1 {
-        return Err(invalid_response());
-    }
-    match (value.get("result"), value.get("error")) {
-        (Some(_), None) => {
-            let result = &mut value["result"];
-            let success = match result.get("isError") {
-                None => true,
-                Some(Value::Bool(is_error)) => !is_error,
-                _ => return Err(invalid_response()),
-            };
-            let data = result
-                .get_mut("structuredContent")
-                .map(Value::take)
-                .ok_or_else(invalid_response)?;
-            reply::validate(data, success, id, &config.token).ok_or_else(invalid_response)
-        }
-        (None, Some(_)) => value
-            .pointer_mut("/error/data")
-            .map(Value::take)
-            .and_then(|data| reply::validate(data, false, id, &config.token))
-            .ok_or_else(invalid_response),
-        _ => Err(invalid_response()),
-    }
+    reply::decode(&body, status == StatusCode::OK, id, &config.token).ok_or_else(|| refusal(status))
 }
 
 fn refusal(status: StatusCode) -> DomainError {

@@ -4,10 +4,42 @@ use luggage_domain::{
     AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey,
     SourceReceipt, VaultName,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::wire;
+
+// Keep payloads raw until their typed decoder can reject duplicate members.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow, default, deserialize_with = "present")]
+    jsonrpc: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    result: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    error: Option<&'a RawValue>,
+}
+
+// A JSON null is a present member, not the same as a missing member.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct ToolResult<'a> {
+    #[serde(rename = "isError", default)]
+    is_error: bool,
+    #[serde(rename = "structuredContent", borrow)]
+    data: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct RpcError<'a> {
+    #[serde(borrow)]
+    data: &'a RawValue,
+}
 
 // Unknown fields are ignored: an additive server change must not break an older CLI.
 #[derive(Deserialize)]
@@ -48,22 +80,48 @@ struct FailureBody {
 }
 
 /// Rebuilds a reply for `id` only from validated, non-secret peer fields.
-pub(super) fn validate(
-    value: Value,
-    success: bool,
-    id: &JobId,
-    token: &str,
-) -> Option<(bool, Value)> {
-    let value = if success {
-        receipt(value, id, token)?
+pub(super) fn decode(body: &[u8], http_ok: bool, id: &JobId, token: &str) -> Option<(bool, Value)> {
+    let envelope: Envelope = object(body)?;
+    let (success, payload) = if let Some(version) = envelope.jsonrpc {
+        if serde_json::from_str::<String>(version.get()).ok()? != "2.0" || envelope.id?.get() != "1"
+        {
+            return None;
+        }
+        match (envelope.result, envelope.error) {
+            (Some(result), None) => {
+                let result: ToolResult = object(result.get().as_bytes())?;
+                if !http_ok && !result.is_error {
+                    return None;
+                }
+                (!result.is_error, result.data.get().as_bytes())
+            }
+            (None, Some(error)) => {
+                let error: RpcError = object(error.get().as_bytes())?;
+                (false, error.data.get().as_bytes())
+            }
+            _ => return None,
+        }
+    } else if !http_ok {
+        (false, body)
     } else {
-        failure(value, id, token)?
+        return None;
+    };
+    let value = if success {
+        receipt(object(payload)?, id, token)?
+    } else {
+        failure(object(payload)?, id, token)?
     };
     Some((success, value))
 }
 
-fn receipt(value: Value, id: &JobId, token: &str) -> Option<Value> {
-    let receipt: Receipt = serde_json::from_value(value).ok()?;
+fn object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Option<T> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
+fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
     if receipt.schema_version != 1
         || receipt.state != "accepted"
         || receipt.job_id != id.as_str()
@@ -105,11 +163,14 @@ fn receipt(value: Value, id: &JobId, token: &str) -> Option<Value> {
     }))
 }
 
-fn failure(value: Value, id: &JobId, token: &str) -> Option<Value> {
-    let Failure {
+fn failure(
+    Failure {
         schema_version,
         error,
-    } = serde_json::from_value(value).ok()?;
+    }: Failure,
+    id: &JobId,
+    token: &str,
+) -> Option<Value> {
     let valid = schema_version == 1
         && ErrorCode::parse(&error.code).is_some()
         && Retryability::parse(&error.retryability).is_some()

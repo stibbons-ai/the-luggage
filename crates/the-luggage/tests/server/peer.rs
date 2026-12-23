@@ -312,6 +312,97 @@ fn peer_controlled_fields_cannot_echo_the_bearer() {
 }
 
 #[test]
+fn rpc_shape_is_enforced_before_accepting_http_or_tool_replies() {
+    let accepted = envelope(structured(false, &receipt()));
+    let failed = envelope(protocol(&failure()));
+    let tool_failure = envelope(structured(true, &failure()));
+    let mut both = failed.clone();
+    both["result"] = accepted["result"].clone();
+    let mut wrong_version = failure();
+    wrong_version["jsonrpc"] = json!("1.0");
+    let cases = [
+        (
+            "foreign id",
+            503,
+            with(failed.clone(), "/id", json!(999)).to_string(),
+        ),
+        (
+            "duplicate id",
+            200,
+            accepted
+                .to_string()
+                .replacen("\"id\":1", "\"id\":999,\"id\":1", 1),
+        ),
+        ("wrong protocol version", 503, wrong_version.to_string()),
+        (
+            "null protocol version",
+            503,
+            with(wrong_version, "/jsonrpc", Value::Null).to_string(),
+        ),
+        ("both result and error", 503, both.to_string()),
+        ("result and null error", 200, {
+            let mut payload = accepted.clone();
+            payload["error"] = Value::Null;
+            payload.to_string()
+        }),
+        (
+            "duplicate receipt member",
+            200,
+            accepted.to_string().replacen(
+                "\"schema_version\":1",
+                "\"schema_version\":9,\"schema_version\":1",
+                1,
+            ),
+        ),
+        (
+            "duplicate RPC failure member",
+            503,
+            failed.to_string().replacen(
+                "\"cause\":\"storage_io\"",
+                "\"cause\":\"wrong\",\"cause\":\"storage_io\"",
+                1,
+            ),
+        ),
+        (
+            "duplicate tool failure member",
+            200,
+            tool_failure.to_string().replacen(
+                "\"cause\":\"storage_io\"",
+                "\"cause\":\"wrong\",\"cause\":\"storage_io\"",
+                1,
+            ),
+        ),
+        (
+            "duplicate HTTP failure member",
+            503,
+            failure().to_string().replacen(
+                "\"cause\":\"storage_io\"",
+                "\"cause\":\"wrong\",\"cause\":\"storage_io\"",
+                1,
+            ),
+        ),
+        ("success with error status", 503, accepted.to_string()),
+    ];
+    let mut failures = Vec::new();
+    for (case, status, body) in cases {
+        let output = lookup(peer(status, body), true);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let cause = if status == 503 {
+            "server_unavailable"
+        } else {
+            "invalid_server_response"
+        };
+        if output.status.code() != Some(1) || reply["error"]["cause"] != cause {
+            failures.push((case, reply));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "wrong response decisions: {failures:?}"
+    );
+}
+
+#[test]
 fn additive_reply_fields_are_dropped() {
     let mut accepted = receipt();
     accepted["later"] = json!(MARKER);
