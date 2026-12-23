@@ -112,7 +112,7 @@ async fn run<S: IngestionStore + Send + Sync + 'static>(
         .map_err(|_| startup("listen_failed"))?;
     let stop = CancellationToken::new();
     let tools = Tools::new(store);
-    let app = router(token, &tools, stop.clone(), hosts, BODY_DEADLINE);
+    let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
@@ -124,6 +124,8 @@ async fn run<S: IngestionStore + Send + Sync + 'static>(
         _ = interrupt.recv() => (),
     }
     stop.cancel();
+    #[cfg(test)]
+    tracing::info!("test_shutdown_started");
     match timeout(SHUTDOWN_DEADLINE, async {
         tokio::join!(&mut serving, tools.drain()).0
     })
@@ -137,13 +139,13 @@ async fn run<S: IngestionStore + Send + Sync + 'static>(
     }
 }
 
-fn router<S: IngestionStore + Send + Sync + 'static>(
+fn http<S: IngestionStore + Send + Sync + 'static>(
     token: [u8; 32],
     tools: &Tools<S>,
     stop: CancellationToken,
     hosts: Option<Vec<String>>,
     body_deadline: Duration,
-) -> Router {
+) -> Arc<Http<S>> {
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -158,17 +160,19 @@ fn router<S: IngestionStore + Send + Sync + 'static>(
         Arc::new(NeverSessionManager::default()),
         config,
     );
-    let state = Http {
+    Arc::new(Http {
         token,
         mcp,
         stop,
         body_deadline,
-        small: Arc::new(Semaphore::new(8)),
+        // A full submission queue must leave room for every status call.
+        small: Arc::new(Semaphore::new(2 * tools::OPERATION_CAPACITY)),
         large: Arc::new(Semaphore::new(2)),
-    };
-    Router::new()
-        .fallback(dispatch::<S>)
-        .with_state(Arc::new(state))
+    })
+}
+
+fn router<S: IngestionStore + Send + Sync + 'static>(state: Arc<Http<S>>) -> Router {
+    Router::new().fallback(dispatch::<S>).with_state(state)
 }
 
 async fn dispatch<S: IngestionStore + Send + Sync + 'static>(
@@ -580,13 +584,13 @@ mod tests {
         .unwrap();
         let tools = Tools::new(store);
         let token = "upload-timeout";
-        let app = router(
+        let app = router(http(
             Sha256::digest(token).into(),
             &tools,
             CancellationToken::new(),
             None,
             Duration::from_millis(25),
-        );
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(axum::serve(listener, app).into_future());
@@ -615,12 +619,21 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn stalled_receipts_hold_only_their_pool_and_expire() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("vault");
-        let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-        Connection::open(path).unwrap().execute_batch("
+    struct ReceiptPeer {
+        url: String,
+        client: reqwest::Client,
+        state: Arc<Http<SqliteStore>>,
+        server: tokio::task::JoinHandle<std::io::Result<()>>,
+        _vault: tempfile::TempDir,
+    }
+
+    impl ReceiptPeer {
+        async fn start(write_deadline: Duration) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("vault");
+            let (store, _) =
+                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            Connection::open(path).unwrap().execute_batch("
             INSERT INTO jobs VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
@@ -628,61 +641,82 @@ mod tests {
             INSERT INTO job_revisions SELECT 'large', id FROM revisions;
         ").unwrap();
 
-        let tools = Tools::new(store);
-        let token = "stalled-receipt-test";
-        let app = router(
-            Sha256::digest(token).into(),
-            &tools,
-            CancellationToken::new(),
-            None,
-            BODY_DEADLINE,
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(
-            axum::serve(egress::TimedListener(listener, Duration::from_secs(4)), app).into_future(),
-        );
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let query = |id, padding| {
+            let tools = Tools::new(store);
+            let token = "stalled-receipt-test";
+            let state = http(
+                Sha256::digest(token).into(),
+                &tools,
+                CancellationToken::new(),
+                None,
+                BODY_DEADLINE,
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let server = tokio::spawn(
+                axum::serve(
+                    egress::TimedListener(listener, write_deadline),
+                    router(state.clone()),
+                )
+                .into_future(),
+            );
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            Self {
+                url,
+                client,
+                state,
+                server,
+                _vault: temp,
+            }
+        }
+
+        async fn query(&self, id: &str, padding: usize) -> reqwest::Response {
             let mut body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luggage_job","arguments":{"job_id":id}}}).to_string();
             body.extend(std::iter::repeat_n(' ', padding));
-            client
-                .post(&url)
-                .bearer_auth(token)
-                .header("accept", "application/json, text/event-stream")
-                .header("content-type", "application/json")
-                .header("connection", "close")
-                .body(body)
-                .send()
-        };
+            timeout(
+                Duration::from_secs(5),
+                self.client
+                    .post(&self.url)
+                    .bearer_auth("stalled-receipt-test")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("content-type", "application/json")
+                    .header("connection", "close")
+                    .body(body)
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    }
+
+    impl Drop for ReceiptPeer {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_receipts_hold_only_their_pool() {
+        let peer = ReceiptPeer::start(Duration::from_secs(120)).await;
         let mut stalled = Vec::new();
-        for index in 0..8 {
-            let response = query("large", 0).await.unwrap();
+        for _ in 0..16 {
+            let response = peer.query("large", 0).await;
             assert_eq!(response.status(), 200);
             stalled.push(response);
-            if index == 6 {
-                assert_eq!(query("absent", 0).await.unwrap().status(), 200);
-            }
         }
-        assert_eq!(query("absent", 0).await.unwrap().status(), 503);
-        assert_eq!(query("absent", SMALL_BODY + 1).await.unwrap().status(), 200);
+        assert_eq!(peer.query("absent", 0).await.status(), 503);
+        assert_eq!(peer.query("absent", SMALL_BODY + 1).await.status(), 200);
+    }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            if query("absent", 0).await.unwrap().status() == 200 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "write deadline did not free permits"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        drop(stalled);
-        server.abort();
+    #[tokio::test]
+    async fn write_deadline_frees_stalled_receipt_permit() {
+        let peer = ReceiptPeer::start(Duration::from_secs(2)).await;
+        let stalled = peer.query("large", 0).await;
+        assert_eq!(stalled.status(), 200);
+        let _all = timeout(Duration::from_secs(6), peer.state.small.acquire_many(16))
+            .await
+            .expect("write deadline did not release stalled receipt")
+            .unwrap();
+        assert!(stalled.bytes().await.is_err(), "receipt was not cut off");
     }
 }

@@ -15,19 +15,39 @@ use rmcp::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, sleep_until, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::wire;
 
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
+pub const OPERATION_CAPACITY: usize = 8;
 const INGEST: &str = "luggage_ingest";
 const JOB: &str = "luggage_job";
 
 pub struct Tools<S> {
     ingestion: Arc<Ingestion<S>>,
-    submissions: Arc<Semaphore>,
-    status: Arc<Semaphore>,
+    submissions: OperationPool,
+    status: OperationPool,
+}
+
+#[derive(Clone)]
+struct OperationPool {
+    admitted: Arc<Semaphore>,
+    slot: Arc<Semaphore>,
+}
+
+impl OperationPool {
+    fn new() -> Self {
+        Self {
+            admitted: Arc::new(Semaphore::new(OPERATION_CAPACITY)),
+            slot: Arc::new(Semaphore::new(1)),
+        }
+    }
 }
 
 impl<S> Clone for Tools<S> {
@@ -44,8 +64,8 @@ impl<S: IngestionStore> Tools<S> {
     pub fn new(store: S) -> Self {
         Self {
             ingestion: Arc::new(Ingestion::new(store)),
-            submissions: Arc::new(Semaphore::new(1)),
-            status: Arc::new(Semaphore::new(1)),
+            submissions: OperationPool::new(),
+            status: OperationPool::new(),
         }
     }
 
@@ -55,7 +75,8 @@ impl<S: IngestionStore> Tools<S> {
         tokio::sync::SemaphorePermit<'_>,
         tokio::sync::SemaphorePermit<'_>,
     ) {
-        let (writes, reads) = tokio::join!(self.submissions.acquire(), self.status.acquire());
+        let (writes, reads) =
+            tokio::join!(self.submissions.slot.acquire(), self.status.slot.acquire());
         (
             writes.expect("submission pool is open"),
             reads.expect("status pool is open"),
@@ -101,7 +122,11 @@ pub fn failed(correlation: Uuid, error: &DomainError) -> CallToolResult {
 }
 
 impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
-    async fn execute(&self, request: CallToolRequestParams) -> Result<AcceptedJob, DomainError> {
+    async fn execute(
+        &self,
+        request: CallToolRequestParams,
+        disconnected: &CancellationToken,
+    ) -> Result<AcceptedJob, DomainError> {
         let op = operation(&request.name);
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let app = self.ingestion.clone();
@@ -120,9 +145,13 @@ impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
                     })
                     .collect::<Result<Vec<_>, DomainError>>()?;
                 let id = request_id.clone();
-                blocking(&self.submissions, op, CALL_DEADLINE, move || {
-                    app.submit(request_id, sources)
-                })
+                blocking(
+                    &self.submissions,
+                    op,
+                    CALL_DEADLINE,
+                    disconnected,
+                    move || app.submit(request_id, sources),
+                )
                 .await
                 .map_err(|mut error| {
                     error.request_id = Some(id);
@@ -134,12 +163,14 @@ impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
                 let job_id =
                     JobId::new(args.job_id).ok_or_else(|| invalid(op, "invalid_job_id"))?;
                 let id = job_id.clone();
-                blocking(&self.status, op, CALL_DEADLINE, move || app.job(job_id))
-                    .await
-                    .map_err(|mut error| {
-                        error.job_id = Some(id);
-                        error
-                    })
+                blocking(&self.status, op, CALL_DEADLINE, disconnected, move || {
+                    app.job(job_id)
+                })
+                .await
+                .map_err(|mut error| {
+                    error.job_id = Some(id);
+                    error
+                })
             }
             _ => Err(invalid(op, "unknown_tool")),
         }
@@ -151,12 +182,14 @@ fn decode<T: DeserializeOwned>(value: Value, operation: &'static str) -> Result<
 }
 
 async fn blocking(
-    pool: &Arc<Semaphore>,
+    pool: &OperationPool,
     operation: &'static str,
-    deadline: Duration,
+    budget: Duration,
+    disconnected: &CancellationToken,
     call: impl FnOnce() -> Result<AcceptedJob, DomainError> + Send + 'static,
 ) -> Result<AcceptedJob, DomainError> {
-    let permit = pool.clone().try_acquire_owned().map_err(|_| {
+    let deadline = Instant::now() + budget;
+    let overloaded = || {
         DomainError::new(
             ErrorCode::Overloaded,
             operation,
@@ -164,18 +197,47 @@ async fn blocking(
             Retryability::Retryable,
             EffectStatus::NotApplied,
         )
-    })?;
+    };
+    let admitted = pool
+        .admitted
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| overloaded())?;
+    let acquire = pool.slot.clone().acquire_owned();
+    #[cfg(test)]
+    tokio::pin!(acquire);
+    #[cfg(test)]
+    let acquire = {
+        let mut reported = false;
+        std::future::poll_fn(move |cx| {
+            let slot = acquire.as_mut().poll(cx);
+            if slot.is_pending() && !reported {
+                reported = true;
+                tracing::info!(operation, "test_operation_waiting");
+            }
+            slot
+        })
+    };
+    let slot = tokio::select! {
+        biased;
+        _ = disconnected.cancelled() => return Err(overloaded()),
+        _ = sleep_until(deadline) => return Err(overloaded()),
+        slot = acquire => slot.expect("operation pool is open"),
+    };
+    if disconnected.is_cancelled() || Instant::now() >= deadline {
+        return Err(overloaded());
+    }
     let effect = if operation == "ingest" {
         EffectStatus::Unknown
     } else {
         EffectStatus::NotApplied
     };
-    // A disconnected or timed-out handler must not release a running write's slot.
+    // Both permits follow the store call, not the lifetime of the HTTP handler.
     let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let (_slot, _admitted) = (slot, admitted);
         call()
     });
-    match timeout(deadline, task).await {
+    match timeout_at(deadline, task).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(DomainError::new(
             ErrorCode::Internal,
@@ -254,7 +316,7 @@ impl<S: IngestionStore + Send + Sync + 'static> ServerHandler for Tools<S> {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let result = match self.execute(request).await {
+        let result = match self.execute(request, &context.ct).await {
             Ok(job) => CallToolResult::structured(wire::receipt(&job)),
             Err(error) => failed(correlation(&context), &error),
         };
@@ -267,7 +329,7 @@ mod tests {
     use super::*;
     use luggage_application::{PreparedSource, StoreError, StoreFailure};
     use std::sync::{Mutex, mpsc};
-    use tokio::sync::oneshot;
+    use tokio::{sync::oneshot, time::timeout};
 
     struct StalledStore {
         entered: Mutex<Option<oneshot::Sender<()>>>,
@@ -306,12 +368,18 @@ mod tests {
         let app = tools.ingestion.clone();
         let pool = tools.submissions.clone();
         let running = tokio::spawn(async move {
-            blocking(&pool, "ingest", Duration::from_millis(30), move || {
-                app.submit(
-                    RequestId::new("one".into()).unwrap(),
-                    vec![(SourceKey::new("source".into()).unwrap(), vec![1])],
-                )
-            })
+            blocking(
+                &pool,
+                "ingest",
+                Duration::from_millis(30),
+                &CancellationToken::new(),
+                move || {
+                    app.submit(
+                        RequestId::new("one".into()).unwrap(),
+                        vec![(SourceKey::new("source".into()).unwrap(), vec![1])],
+                    )
+                },
+            )
             .await
         });
         timeout(Duration::from_secs(1), started)
@@ -331,21 +399,32 @@ mod tests {
                 EffectStatus::Unknown
             )
         );
-        let next = blocking(&tools.submissions, "ingest", CALL_DEADLINE, || {
-            panic!("cannot admit another writer")
-        })
+        let next = blocking(
+            &tools.submissions,
+            "ingest",
+            Duration::from_millis(30),
+            &CancellationToken::new(),
+            || panic!("an expired waiter must not reach the store"),
+        )
         .await
         .unwrap_err();
-        assert_eq!(next.code, ErrorCode::Overloaded);
+        assert_eq!(
+            (next.code, next.effect),
+            (ErrorCode::Overloaded, EffectStatus::NotApplied)
+        );
         let app = tools.ingestion.clone();
-        let read = blocking(&tools.status, "job", CALL_DEADLINE, move || {
-            app.job(JobId::new("unknown".into()).unwrap())
-        })
+        let read = blocking(
+            &tools.status,
+            "job",
+            CALL_DEADLINE,
+            &CancellationToken::new(),
+            move || app.job(JobId::new("unknown".into()).unwrap()),
+        )
         .await
         .unwrap_err();
         assert_eq!(read.code, ErrorCode::JobNotFound);
         release.send(()).unwrap();
-        let _slot = timeout(Duration::from_secs(1), tools.submissions.acquire())
+        let _slot = timeout(Duration::from_secs(1), tools.submissions.slot.acquire())
             .await
             .unwrap()
             .unwrap();

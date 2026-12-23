@@ -41,7 +41,7 @@ impl IngestionStore for FaultStore {
                 Fault::Panic => panic!("{MARKER}"),
                 Fault::Stall => {
                     tracing::info!("test_store_entered");
-                    thread::sleep(Duration::from_secs(30));
+                    std::io::stdin().read_exact(&mut [0]).unwrap();
                 }
             }
         }
@@ -82,6 +82,7 @@ impl Host {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", case, "--nocapture"])
             .env(CHILD_VAULT, path)
+            .stdin(Stdio::piped())
             .stdout(stdout.reopen().unwrap())
             .stderr(Stdio::piped())
             .spawn()
@@ -126,9 +127,19 @@ impl Host {
     }
 
     fn submit(&self, id: &str) -> TcpStream {
+        self.tool(
+            "luggage_ingest",
+            json!({
+                "request_id":id,"sources":[{"key":"note","content":"original"}]
+            }),
+        )
+    }
+
+    fn tool(&self, name: &str, arguments: Value) -> TcpStream {
         let payload = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-            "name":"luggage_ingest","arguments":{"request_id":id,"sources":[{"key":"note","content":"original"}]}
-        }}).to_string();
+            "name": name, "arguments": arguments
+        }})
+        .to_string();
         let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(2)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -140,17 +151,28 @@ impl Host {
         stream
     }
 
-    fn terminate(&mut self, limit: Duration) -> Duration {
-        let start = Instant::now();
+    fn release(&mut self) {
+        self.child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    }
+
+    fn signal_term(&self) {
         let signal = child_process::output(
             Command::new("/bin/kill").args(["-TERM", &self.child.id().to_string()]),
         );
         assert!(signal.status.success(), "{signal:?}");
-        let status = child_process::wait(&mut self.child, limit.saturating_sub(start.elapsed()));
-        let elapsed = start.elapsed();
+    }
+
+    fn terminate(&mut self, limit: Duration) -> Duration {
+        let start = Instant::now();
+        self.signal_term();
+        self.finish(limit.saturating_sub(start.elapsed()));
+        start.elapsed()
+    }
+
+    fn finish(&mut self, limit: Duration) {
+        let status = child_process::wait(&mut self.child, limit);
         self.seen.extend(self.logs.iter());
         assert!(status.success(), "{:?}", self.seen);
-        elapsed
     }
 }
 
@@ -220,6 +242,136 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
 }
 
 #[test]
+fn stalled_write_bounds_admission_and_leaves_status_responsive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(
+        "server::host_tests::stalled_write_bounds_admission_and_leaves_status_responsive",
+        &path,
+        Fault::Stall,
+    ) else {
+        return;
+    };
+    let accepted = receipt(host.submit("first"));
+    let running = host.submit("fault");
+    host.event("test_store_entered");
+    let mut queued = Vec::new();
+    for index in 0..7 {
+        let stream = host.submit(&format!("queued-{index}"));
+        host.event("test_operation_waiting");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(13)))
+            .unwrap();
+        queued.push(stream);
+    }
+    let assert_overloaded = |error: &Value, id: &str| {
+        assert_eq!(
+            *error,
+            json!({
+                "code":"overloaded", "operation":"ingest", "cause":"operation_pool_full",
+                "retryability":"retryable", "effect":"not_applied", "request_id":id,
+            })
+        );
+    };
+    assert_overloaded(&receipt(host.submit("ninth"))["error"], "ninth");
+    assert_eq!(
+        receipt(host.tool("luggage_job", json!({"job_id": accepted["job_id"]}))),
+        accepted
+    );
+
+    for (index, stream) in queued.into_iter().enumerate() {
+        assert_overloaded(&receipt(stream)["error"], &format!("queued-{index}"));
+    }
+    running
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    assert_eq!(receipt(running)["error"]["effect"], "unknown");
+    host.release();
+    host.terminate(Duration::from_secs(5));
+    let jobs: u32 = Connection::open(path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(jobs, 2, "only the first and running submissions may write");
+}
+
+#[test]
+fn disconnect_cancels_waiter_but_preserves_dispatched_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(
+        "server::host_tests::disconnect_cancels_waiter_but_preserves_dispatched_write",
+        &path,
+        Fault::Stall,
+    ) else {
+        return;
+    };
+    let running = host.submit("fault");
+    host.event("test_store_entered");
+    let waiting = host.submit("disconnected");
+    host.event("test_operation_waiting");
+    drop(waiting);
+    let error = host.event("operation_failed");
+    assert_eq!(error["cause"], "operation_pool_full");
+    assert_eq!(error["effect"], "not_applied");
+
+    drop(running);
+    host.signal_term();
+    host.event("test_shutdown_started");
+    host.release();
+    host.finish(Duration::from_secs(5));
+
+    let db = Connection::open(path).unwrap();
+    let (id, original): (String, Vec<u8>) = db
+        .query_row(
+            "SELECT request_id, original FROM jobs CROSS JOIN revisions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(id, "fault");
+    assert_eq!(original, b"original");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn shutdown_drains_dispatched_ingestion_and_preserves_its_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(
+        "server::host_tests::shutdown_drains_dispatched_ingestion_and_preserves_its_decision",
+        &path,
+        Fault::Stall,
+    ) else {
+        return;
+    };
+    let running = host.submit("fault");
+    host.event("test_store_entered");
+    let waiting = host.submit("waiting");
+    host.event("test_operation_waiting");
+    host.signal_term();
+    host.event("test_shutdown_started");
+    host.release();
+    let running = receipt(running);
+    let waiting = receipt(waiting);
+    host.finish(Duration::from_secs(5));
+    let db = Connection::open(path).unwrap();
+    for (id, job) in [("fault", running), ("waiting", waiting)] {
+        let stored: String = db
+            .query_row("SELECT id FROM jobs WHERE request_id=?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(job["job_id"], stored);
+        assert_eq!(job["state"], "accepted");
+    }
+}
+
+#[test]
 fn shutdown_exits_at_hard_cutoff_without_a_decision_or_job() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
@@ -232,6 +384,8 @@ fn shutdown_exits_at_hard_cutoff_without_a_decision_or_job() {
     };
     let mut stream = host.submit("fault");
     host.event("test_store_entered");
+    let mut waiting = host.submit("waiting");
+    host.event("test_operation_waiting");
     let elapsed = host.terminate(Duration::from_secs(7));
     assert!(
         (Duration::from_secs(4)..=Duration::from_secs(7)).contains(&elapsed),
@@ -242,6 +396,11 @@ fn shutdown_exits_at_hard_cutoff_without_a_decision_or_job() {
         stream.read(&mut byte).unwrap(),
         0,
         "peer received a decision"
+    );
+    assert_eq!(
+        waiting.read(&mut byte).unwrap(),
+        0,
+        "waiter received a decision"
     );
     let db = Connection::open(path).unwrap();
     assert_eq!(

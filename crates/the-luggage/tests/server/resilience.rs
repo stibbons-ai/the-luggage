@@ -49,21 +49,19 @@ fn input(request: &str) -> Value {
     json!({"request_id":request,"sources":[{"key":"example","content":"original: Grüße\n"}]})
 }
 
-fn lost_response(server: &Server, request: &str, observe_commit: bool) {
+fn lose_committed_response(server: &Server, request: &str) {
     let body = tool_request("luggage_ingest", input(request)).to_string();
     let mut stream = raw(server, &format!("Content-Length: {}\r\n", body.len()));
     stream.get_mut().write_all(body.as_bytes()).unwrap();
-    if observe_commit {
-        // Headers follow commit. Never consume the receipt or its job ID.
-        assert_eq!(status(&mut stream), 200);
-    }
+    // Headers follow commit. Never consume the receipt or its job ID.
+    assert_eq!(status(&mut stream), 200);
 }
 
 #[test]
 fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
-    lost_response(&server, "proved-commit", true);
+    lose_committed_response(&server, "proved-commit");
     let db = Connection::open(&fixture.vault).unwrap();
     let before: String = db
         .query_row(
@@ -98,123 +96,95 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
             .unwrap(),
         original
     );
-    drop(db);
-
-    let db = Connection::open(&fixture.vault).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    drop(start_blocked_write(&server, "immediate-disconnect"));
-    db.execute_batch("ROLLBACK").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let committed = loop {
-        use rusqlite::OptionalExtension;
-        if let Some(id) = db
-            .query_row(
-                "SELECT id FROM jobs WHERE request_id='immediate-disconnect'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .unwrap()
-        {
-            break id;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "disconnect prevented the original commit"
-        );
-        thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(
-        server.tool("luggage_ingest", input("immediate-disconnect"))["result"]["structuredContent"]
-            ["job_id"],
-        committed
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM revisions", [], |row| row
-            .get::<_, u32>(0))
-            .unwrap(),
-        1
-    );
-}
-
-fn start_blocked_write(server: &Server, request: &str) -> BufReader<TcpStream> {
-    let body = tool_request("luggage_ingest", input(request)).to_string();
-    let mut stream = raw(
-        server,
-        &format!("Content-Length: {}\r\nExpect: 100-continue\r\n", body.len()),
-    );
-    assert_eq!(status(&mut stream), 100);
-    stream.get_mut().write_all(body.as_bytes()).unwrap();
-    // An empty submission never waits for the store, so it is refused as "full" only
-    // while the write above holds the slot.
-    thread::sleep(Duration::from_millis(20));
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        let probe = server.tool(
-            "luggage_ingest",
-            json!({"request_id": "probe", "sources": []}),
-        );
-        if probe["result"]["structuredContent"]["error"]["cause"] == "operation_pool_full" {
-            return stream;
-        }
-        assert!(Instant::now() < deadline, "write was not dispatched");
-    }
 }
 
 #[test]
-fn shutdown_drains_dispatched_ingestion_and_preserves_its_decision() {
-    for release in [true, false] {
-        let fixture = Fixture::new();
-        let mut server = fixture.start();
-        let db = Connection::open(&fixture.vault).unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let mut stream = start_blocked_write(&server, "during-shutdown");
-        server.signal_term();
-        if release {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while TcpStream::connect_timeout(&server.address, Duration::from_millis(20)).is_ok() {
-                assert!(Instant::now() < deadline, "listener did not stop");
-                thread::yield_now();
-            }
-            db.execute_batch("ROLLBACK").unwrap();
-        }
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        server.wait_for_shutdown();
-        if !release {
-            db.execute_batch("ROLLBACK").unwrap();
-        }
-        let jobs = db
-            .prepare("SELECT id FROM jobs")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        if release {
-            assert_eq!(jobs.len(), 1);
-            let (_, body) = response.split_once("\r\n\r\n").unwrap();
-            let reply: Value = serde_json::from_str(body).unwrap();
-            assert_eq!(
-                reply["result"]["structuredContent"]["job_id"], jobs[0],
-                "{response}"
-            );
-        } else {
-            assert!(jobs.is_empty());
-            if let Some((_, body)) = response.split_once("\r\n\r\n") {
-                let reply: Value = serde_json::from_str(body).unwrap();
-                assert_ne!(
-                    reply["error"]["cause"], "mcp_request_rejected",
-                    "{response}"
-                );
-            }
-        }
+fn vault_creation_is_logged_once_and_not_on_reopen() {
+    let fixture = Fixture::new();
+    let creation_events = |logs: Vec<String>| {
+        logs.iter()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["fields"]["message"] == "vault_created"
+            })
+            .count()
+    };
+    assert_eq!(creation_events(fixture.start().stop_and_logs()), 1);
+    assert_eq!(creation_events(fixture.start().stop_and_logs()), 0);
+}
+
+#[test]
+fn overlapping_submissions_status_reads_and_cli_succeed() {
+    fn parallel<T: Send>(call: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let start = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            let start = &start;
+            let call = &call;
+            (0..8)
+                .map(|index| {
+                    scope.spawn(move || {
+                        start.wait();
+                        call(index)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|call| call.join().unwrap())
+                .collect()
+        })
     }
+
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let port = server.address.port();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let url = format!("http://{}/mcp", server.address);
+    let tool = |name, args| {
+        client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("accept", "application/json, text/event-stream")
+            .json(&tool_request(name, args))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let submit = |id: &str| {
+        let reply = tool("luggage_ingest", input(id));
+        let receipt = &reply["result"]["structuredContent"];
+        assert_eq!(receipt["state"], "accepted", "{reply}");
+        receipt.clone()
+    };
+    let distinct = parallel(|i| submit(&format!("parallel-{i}")));
+    assert_eq!(
+        distinct
+            .iter()
+            .map(|job| job["job_id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        8
+    );
+    let same = parallel(|_| submit("shared"));
+    assert!(same.iter().all(|job| job == &same[0]));
+
+    parallel(|i| {
+        let expected = &distinct[i];
+        let reply = tool("luggage_job", json!({"job_id": expected["job_id"]}));
+        assert_eq!(&reply["result"]["structuredContent"], expected);
+    });
+    parallel(|i| {
+        let expected = &distinct[i];
+        let cli = super::support::job(port, expected["job_id"].as_str().unwrap(), true);
+        assert!(cli.status.success(), "{cli:?}");
+        assert_eq!(
+            &serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+            expected
+        );
+    });
 }
 
 #[test]
