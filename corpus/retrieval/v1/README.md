@@ -25,6 +25,7 @@ After the first run, before v1 was published, these corrections added answers wi
 | `15g` | `15c` | The question does not specify which key; the print-view key accounts for normalized line endings. |
 | `20e` | `20d` | Production only replaces queued work. |
 | `22e` | `22d` | Deleting an override exposes the value below it, not necessarily the built-in value. |
-| `24e` | `24d` | Editing affected data can stale the preview. |
 | `27g` | `27c` | An unknown end does not automatically mark an entry current. |
 | `28e` | `28d` | The production transition waits for its workers. |
+
+`24d` was briefly added to `24e` and removed again because it states only what can stale a preview, not that an edit requires another review.

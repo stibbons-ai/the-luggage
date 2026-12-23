@@ -93,7 +93,7 @@
 {"id":"24x","category":"exact_term","lang":"de","text":"Ist nach PLAN_GENERATION_CHANGED dieselbe Bestätigung noch gültig?","relevant":["24b"]}
 {"id":"24p","category":"paraphrase","lang":"en","text":"Does inspecting what would be forgotten authorize actually forgetting it later?","relevant":["24a"]}
 {"id":"24g","category":"de_to_en","lang":"de","text":"Reicht das bloße Anzeigen der geplanten Entfernung als Zustimmung für später aus?","relevant":["24a"]}
-{"id":"24e","category":"en_to_de","lang":"en","text":"Do I have to review a proposed removal again after one of its inputs is edited?","relevant":["24b","24d"]}
+{"id":"24e","category":"en_to_de","lang":"en","text":"Do I have to review a proposed removal again after one of its inputs is edited?","relevant":["24b"]}
 {"id":"25x","category":"exact_term","lang":"en","text":"Does RECALL_CUT_AT_ITEM give me a shortened result or no result for that item?","relevant":["25a"]}
 {"id":"25p","category":"paraphrase","lang":"de","text":"Verringern auch die Beschriftungen leerer Gruppen das Textkontingent zu Sitzungsbeginn?","relevant":["25b"]}
 {"id":"25g","category":"de_to_en","lang":"de","text":"Wenn der nächste Kontextfund zu groß ist, wird er stückweise ausgegeben oder ausgelassen?","relevant":["25a"]}
