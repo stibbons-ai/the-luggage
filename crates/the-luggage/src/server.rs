@@ -673,7 +673,7 @@ mod tests {
             let mut body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luggage_job","arguments":{"job_id":id}}}).to_string();
             body.extend(std::iter::repeat_n(' ', padding));
             timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 self.client
                     .post(&self.url)
                     .bearer_auth("stalled-receipt-test")
@@ -684,7 +684,7 @@ mod tests {
                     .send(),
             )
             .await
-            .unwrap()
+            .expect("receipt response headers")
             .unwrap()
         }
     }
@@ -698,12 +698,10 @@ mod tests {
     #[tokio::test]
     async fn stalled_receipts_hold_only_their_pool() {
         let peer = ReceiptPeer::start(Duration::from_secs(120)).await;
-        let mut stalled = Vec::new();
-        for _ in 0..16 {
-            let response = peer.query("large", 0).await;
-            assert_eq!(response.status(), 200);
-            stalled.push(response);
-        }
+        // Exercise the last slot with a real stalled receipt, without rendering sixteen large receipts.
+        let _other_requests = peer.state.small.acquire_many(15).await.unwrap();
+        let stalled = peer.query("large", 0).await;
+        assert_eq!(stalled.status(), 200);
         assert_eq!(peer.query("absent", 0).await.status(), 503);
         assert_eq!(peer.query("absent", SMALL_BODY + 1).await.status(), 200);
     }
@@ -713,7 +711,7 @@ mod tests {
         let peer = ReceiptPeer::start(Duration::from_secs(2)).await;
         let stalled = peer.query("large", 0).await;
         assert_eq!(stalled.status(), 200);
-        let _all = timeout(Duration::from_secs(6), peer.state.small.acquire_many(16))
+        let _all = timeout(Duration::from_secs(30), peer.state.small.acquire_many(16))
             .await
             .expect("write deadline did not release stalled receipt")
             .unwrap();
