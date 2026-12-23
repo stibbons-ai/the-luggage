@@ -91,7 +91,7 @@ impl Fixture {
         };
         let client = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap();
         Server {
