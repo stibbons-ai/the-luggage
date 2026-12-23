@@ -14,6 +14,26 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
+## Statuses
+
+Every issue carries a native GitHub status, separate from its triage label. The label says whether an issue is specified; the status says whether it is scheduled.
+
+| Status | Meaning here |
+| --- | --- |
+| `Backlog` | Not scheduled. Default for new issues. |
+| `Todo` | Scheduled for the current milestone. Agents pick work only from here. |
+| `In progress`, `In review` | Set by GitHub when a pull request is linked or marked ready. |
+| `Done`, `Not planned`, `Duplicate` | Closed. |
+
+- **Read**: `gh api repos/{owner}/{repo}/issues/<n> --jq .status.name`.
+- **Set**: `gh api -X PATCH repos/{owner}/{repo}/issues/<n> -f status=Todo`. `gh issue create` has no status flag: create, then set.
+- **Pick work**: an open issue with status `Todo`, label `ready-for-agent`, no open blocker and no assignee.
+- Assigning a person moves `Backlog` to `Todo`; linking a pull request moves the issue to `In progress` or `In review`. Do not set those two by hand.
+
+## Blocking
+
+Record every dependency as a native GitHub relationship, never only as text in the body: `gh issue create --blocked-by <n>,<n>` or `gh issue edit <n> --add-blocked-by <n>`. Read open blockers with `gh api repos/{owner}/{repo}/issues/<n> --jq .issue_dependencies_summary.blocked_by`.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_

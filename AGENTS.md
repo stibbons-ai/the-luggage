@@ -32,4 +32,4 @@ Five default triage roles, plus `spec` for parent specs. See `docs/agents/triage
 
 Single-context: `GLOSSARY.md` + `docs/adr/` at the root. See `docs/agents/domain.md`.
 
-ADRs on `main` are immutable. Change a decision only with a new ADR that supersedes or amends it. In an existing ADR, add only a status line and links to its superseding or amending ADRs.
+ADRs on `main` are immutable once implementation has started, which is from the first product code on `main`. Change a decision only with a new ADR that supersedes or amends it. In an existing ADR, add only a status line and links to its superseding or amending ADRs.
