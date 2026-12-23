@@ -151,6 +151,40 @@ fn bearer_is_required_on_every_path_before_body_read() {
 }
 
 #[test]
+fn job_lookup_failures_fingerprint_private_ids() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let ids = [TOKEN, "/private/source.md"];
+    let errors = ids.map(|id| {
+        let reply = server.tool("luggage_job", json!({"job_id": id}));
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "job_not_found");
+        assert_eq!(error["job_id"], id);
+        error.clone()
+    });
+    let logs = server.stop_and_logs();
+    assert!(
+        !logs
+            .iter()
+            .any(|line| ids.iter().any(|id| line.contains(id))),
+        "raw job ID in failure log"
+    );
+    support::assert_attributed(&logs, &errors);
+    let fingerprints = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|event| event["fields"]["job_id_sha256"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fingerprints,
+        [
+            "93d38068b4dd09b01387d18a357ce7cb979682c718bf84d96f6f35c2c05d3829",
+            "ad0c6b0f52c4e510b149ad733bf6e001b74ce513392614f1a982520e7ba023ca",
+        ]
+    );
+}
+
+#[test]
 fn tools_list_exposes_both_input_schemas() {
     let fixture = Fixture::new();
     let server = fixture.start();

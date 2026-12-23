@@ -46,3 +46,5 @@ An HTTP/1.x refusal that leaves an unread request body closes the connection. Op
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 
 For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means this attempt did not write; an earlier attempt with the same request ID may still commit. For `unknown`, reconcile first or replay the identical ingestion request. If you retry, use the same request ID. Never repeat an applied write under a new ID.
+
+Failure events carry `request_id_sha256` and `job_id_sha256` when those IDs are known; use `printf %s "$ID" | shasum -a 256` to find an ID's events.

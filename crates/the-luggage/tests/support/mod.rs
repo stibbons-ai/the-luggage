@@ -13,6 +13,7 @@ use std::{
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub const TOKEN: &str = "test-bearer-9312";
 const BINARY: &str = env!("CARGO_BIN_EXE_luggage");
@@ -151,7 +152,18 @@ pub fn assert_attributed(logs: &[String], errors: &[Value]) {
             assert_eq!(event[field], error[field], "{event} {error}");
         }
         for field in ["request_id", "job_id"] {
-            assert_eq!(event[field], error[field], "{event} {error}");
+            assert!(event.get(field).is_none());
+            let fingerprint = format!("{field}_sha256");
+            if let Some(id) = error[field].as_str() {
+                let expected: String = Sha256::digest(id.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                assert_eq!(event[&fingerprint], expected, "{event} {error}");
+            } else {
+                assert!(error.get(field).is_none());
+                assert!(event.get(&fingerprint).is_none(), "{event}");
+            }
         }
         assert!(correlations.insert(event["correlation_id"].as_str().unwrap()));
     }

@@ -1,5 +1,8 @@
-use luggage_domain::{AcceptedJob, DomainError, EffectStatus, ErrorCode, Retryability};
+use luggage_domain::{
+    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub fn receipt(job: &AcceptedJob) -> Value {
@@ -46,8 +49,11 @@ pub fn failure(code: ErrorCode, operation: &'static str, cause: &'static str) ->
 }
 
 pub fn log_failure(correlation: Uuid, error: &DomainError) {
+    let fingerprint = |id: &str| ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string();
+    let request_id_sha256 = error.request_id.as_ref().map(|id| fingerprint(id.as_str()));
+    let job_id_sha256 = error.job_id.as_ref().map(|id| fingerprint(id.as_str()));
     tracing::warn!(correlation_id = %correlation, code = error.code.as_str(), operation = error.operation,
         cause = error.cause, retryability = error.retryability.as_str(), effect = error.effect.as_str(),
-        request_id = error.request_id.as_ref().map(|id| id.as_str()),
-        job_id = error.job_id.as_ref().map(|id| id.as_str()), "operation_failed");
+        request_id_sha256 = request_id_sha256.as_deref(),
+        job_id_sha256 = job_id_sha256.as_deref(), "operation_failed");
 }
