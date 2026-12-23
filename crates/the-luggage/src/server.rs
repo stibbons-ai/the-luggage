@@ -1,4 +1,6 @@
 mod egress;
+#[cfg(test)]
+mod host_tests;
 pub(crate) mod logging;
 
 use std::{error::Error, future::IntoFuture, sync::Arc, time::Duration};
@@ -7,11 +9,13 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, Version, header, request::Parts},
     response::{IntoResponse, Response},
 };
+use http_body::Body as _;
 use http_body_util::BodyExt;
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, RequestId, Retryability};
+use luggage_application::IngestionStore;
+use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -41,11 +45,9 @@ const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
-type Mcp = StreamableHttpService<Tools<SqliteStore>, NeverSessionManager>;
-
-struct Http {
+struct Http<S> {
     token: [u8; 32],
-    mcp: Mcp,
+    mcp: StreamableHttpService<Tools<S>, NeverSessionManager>,
     small: Arc<Semaphore>,
     large: Arc<Semaphore>,
     stop: CancellationToken,
@@ -53,25 +55,34 @@ struct Http {
 }
 
 pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
-    install_panic_hook();
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
     if created {
         tracing::info!("vault_created");
     }
+    host(config.listen, config.allowed_hosts, token, store)
+}
+
+fn host<S: IngestionStore + Send + Sync + 'static>(
+    listen: std::net::SocketAddr,
+    hosts: Option<Vec<String>>,
+    token: [u8; 32],
+    store: S,
+) -> Result<(), DomainError> {
+    install_panic_hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(config.listen, config.allowed_hosts, token, store));
+    let result = runtime.block_on(run(listen, hosts, token, store));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
 
 // The payload can quote user content; only the source line is safe to log.
-pub(crate) fn install_panic_hook() {
+fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         tracing::error!(
             line = info.location().map(|location| location.line()),
@@ -84,11 +95,11 @@ fn startup(cause: &'static str) -> DomainError {
     wire::failure(ErrorCode::Internal, "serve", cause)
 }
 
-async fn run(
+async fn run<S: IngestionStore + Send + Sync + 'static>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
-    store: SqliteStore,
+    store: S,
 ) -> Result<(), DomainError> {
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
     let mut interrupt =
@@ -126,9 +137,9 @@ async fn run(
     }
 }
 
-fn router(
+fn router<S: IngestionStore + Send + Sync + 'static>(
     token: [u8; 32],
-    tools: &Tools<SqliteStore>,
+    tools: &Tools<S>,
     stop: CancellationToken,
     hosts: Option<Vec<String>>,
     body_deadline: Duration,
@@ -155,10 +166,35 @@ fn router(
         small: Arc::new(Semaphore::new(8)),
         large: Arc::new(Semaphore::new(2)),
     };
-    Router::new().fallback(dispatch).with_state(Arc::new(state))
+    Router::new()
+        .fallback(dispatch::<S>)
+        .with_state(Arc::new(state))
 }
 
-async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Response {
+async fn dispatch<S: IngestionStore + Send + Sync + 'static>(
+    State(state): State<Arc<Http<S>>>,
+    request: Request,
+) -> Response {
+    let close_unread = matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
+        && !request.body().is_end_stream();
+    match receive(&state, request).await {
+        Ok(response) => response,
+        Err(mut refusal) => {
+            if close_unread {
+                refusal
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            refusal
+        }
+    }
+}
+
+/// Errors here mean the request body was not read to completion.
+async fn receive<S: IngestionStore + Send + Sync + 'static>(
+    state: &Http<S>,
+    mut request: Request,
+) -> Result<Response, Response> {
     let correlation = Uuid::new_v4();
     // The fallback is the sole entry point, including unknown paths and methods.
     if !authorized(&request, &state.token) {
@@ -172,17 +208,17 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return response;
+        return Err(response);
     }
     request.headers_mut().remove(header::AUTHORIZATION);
     if request.uri().path() != "/mcp" {
-        return refuse(
+        return Err(refuse(
             correlation,
             StatusCode::NOT_FOUND,
             ErrorCode::InvalidRequest,
             "unknown_path",
             Retryability::Permanent,
-        );
+        ));
     }
     let length = request
         .headers()
@@ -190,7 +226,7 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if length.is_some_and(|length| length > MAX_BODY) {
-        return body_limit(correlation);
+        return Err(body_limit(correlation));
     }
     let (pool, limit) = if length.is_some_and(|length| length <= SMALL_BODY) {
         (&state.small, SMALL_BODY)
@@ -207,42 +243,45 @@ async fn dispatch(State(state): State<Arc<Http>>, mut request: Request) -> Respo
         )
     };
     let Ok(permit) = pool.clone().try_acquire_owned() else {
-        return overloaded("body_pool_full");
+        return Err(overloaded("body_pool_full"));
     };
-    let response = admitted(&state, request, correlation, limit).await;
+    let (parts, body) = request.into_parts();
+    let body = tokio::select! {
+        biased;
+        _ = state.stop.cancelled() => Err(overloaded("server_stopping")),
+        result = timeout(state.body_deadline, to_bytes(body, limit)) => match result {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(error)) if error.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) => Err(body_limit(correlation)),
+            Ok(Err(_)) => Err(refuse(correlation, StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, "body_unreadable", Retryability::Permanent)),
+            Err(_) => Err(refuse(correlation, StatusCode::REQUEST_TIMEOUT, ErrorCode::DeadlineExceeded, "body_deadline", Retryability::Retryable)),
+        },
+    };
+    let consumed = body.is_ok();
+    let response = match body {
+        Err(refusal) => refusal,
+        Ok(_) if state.stop.is_cancelled() => overloaded("server_stopping"),
+        Ok(bytes) => admitted(state, parts, correlation, bytes).await,
+    };
     let (parts, body) = response.into_parts();
     let data = body
         .collect()
         .await
         .expect("admitted response is buffered")
         .to_bytes();
-    Response::from_parts(parts, egress::receipt(data, permit))
+    let response = Response::from_parts(parts, egress::receipt(data, permit));
+    if consumed {
+        Ok(response)
+    } else {
+        Err(response)
+    }
 }
 
-async fn admitted(state: &Http, request: Request, correlation: Uuid, limit: usize) -> Response {
-    let stopping = || {
-        refuse(
-            correlation,
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::Overloaded,
-            "server_stopping",
-            Retryability::Retryable,
-        )
-    };
-    let (mut parts, body) = request.into_parts();
-    let body = tokio::select! {
-        biased;
-        _ = state.stop.cancelled() => return stopping(),
-        result = timeout(state.body_deadline, to_bytes(body, limit)) => match result {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) if error.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) => return body_limit(correlation),
-            Ok(Err(_)) => return refuse(correlation, StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, "body_unreadable", Retryability::Permanent),
-            Err(_) => return refuse(correlation, StatusCode::REQUEST_TIMEOUT, ErrorCode::DeadlineExceeded, "body_deadline", Retryability::Retryable),
-        },
-    };
-    if state.stop.is_cancelled() {
-        return stopping();
-    }
+async fn admitted<S: IngestionStore + Send + Sync + 'static>(
+    state: &Http<S>,
+    mut parts: Parts,
+    correlation: Uuid,
+    body: Bytes,
+) -> Response {
     parts.extensions.insert(correlation);
     let response = state
         .mcp
@@ -342,22 +381,35 @@ fn rejected(correlation: Uuid, status: StatusCode, body: &[u8]) -> Response {
 }
 
 fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> DomainError {
-    // The SDK may fail after dispatch, so an ingestion's effect is not known here.
     if let Ok(request) = serde_json::from_slice::<Value>(body)
         && request["method"] == "tools/call"
-        && tools::operation(request["params"]["name"].as_str().unwrap_or_default()) == "ingest"
     {
-        let mut error = DomainError::new(
-            ErrorCode::Internal,
-            "ingest",
-            cause,
-            Retryability::Retryable,
-            EffectStatus::Unknown,
-        );
-        error.request_id = request["params"]["arguments"]["request_id"]
-            .as_str()
-            .and_then(|id| RequestId::new(id.to_owned()));
-        return error;
+        let params = &request["params"];
+        let args = &params["arguments"];
+        match tools::operation(params["name"].as_str().unwrap_or_default()) {
+            "ingest" => {
+                // The SDK can fail after dispatch.
+                let mut error = DomainError::new(
+                    ErrorCode::Internal,
+                    "ingest",
+                    cause,
+                    Retryability::Retryable,
+                    EffectStatus::Unknown,
+                );
+                error.request_id = args["request_id"]
+                    .as_str()
+                    .and_then(|id| RequestId::new(id.to_owned()));
+                return error;
+            }
+            "job" => {
+                let mut error = wire::failure(ErrorCode::Internal, "job", cause);
+                error.job_id = args["job_id"]
+                    .as_str()
+                    .and_then(|id| JobId::new(id.to_owned()));
+                return error;
+            }
+            _ => (),
+        }
     }
     wire::failure(ErrorCode::Internal, operation, cause)
 }
@@ -411,10 +463,9 @@ mod tests {
     use rusqlite::Connection;
 
     #[tokio::test]
-    async fn sdk_failures_never_claim_an_ingestion_was_not_applied() {
+    async fn sdk_failures_preserve_operation_identifiers_and_effect() {
         let call = |name, arguments| json!({"method": "tools/call", "params": {"name": name, "arguments": arguments}});
-        let id = Some("request");
-        for (body, operation, effect, request_id) in [
+        for (body, operation, effect, request_id, job_id) in [
             (
                 call(
                     "luggage_ingest",
@@ -422,12 +473,14 @@ mod tests {
                 ),
                 "ingest",
                 "unknown",
-                id,
+                Some("request"),
+                None,
             ),
             (
                 call("luggage_ingest", json!({"request_id": "bad id"})),
                 "ingest",
                 "unknown",
+                None,
                 None,
             ),
             (
@@ -435,17 +488,48 @@ mod tests {
                 "ingest",
                 "unknown",
                 None,
+                None,
             ),
             (
                 call("luggage_ingest", json!("private")),
                 "ingest",
                 "unknown",
                 None,
+                None,
             ),
             (
                 call("luggage_job", json!({"job_id": "job"})),
+                "job",
+                "not_applied",
+                None,
+                Some("job"),
+            ),
+            (
+                call("luggage_job", json!({"job_id": "bad job"})),
+                "job",
+                "not_applied",
+                None,
+                None,
+            ),
+            (
+                call("luggage_job", json!({"job_id": 1})),
+                "job",
+                "not_applied",
+                None,
+                None,
+            ),
+            (
+                call("unknown", json!({"job_id": "job", "request_id": "request"})),
                 "http",
                 "not_applied",
+                None,
+                None,
+            ),
+            (
+                json!({"method": "tools/list"}),
+                "http",
+                "not_applied",
+                None,
                 None,
             ),
         ] {
@@ -476,6 +560,7 @@ mod tests {
                 assert_eq!(error["operation"], operation, "{body:?}");
                 assert_eq!(error["effect"], effect, "{body:?}");
                 assert_eq!(error["request_id"].as_str(), request_id, "{body:?}");
+                assert_eq!(error["job_id"].as_str(), job_id, "{body:?}");
                 if effect == "unknown" {
                     assert_eq!(error["retryability"], "retryable");
                 }
@@ -507,13 +592,19 @@ mod tests {
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let reply = timeout(Duration::from_secs(2), async {
             let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-            socket.write_all(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").as_bytes()).await.unwrap();
+            socket.write_all(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\n{{").as_bytes()).await.unwrap();
             let mut reply = String::new();
             socket.read_to_string(&mut reply).await.unwrap();
             reply
         }).await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
-        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("connection: close")),
+            "{reply}"
+        );
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
             json!({"schema_version": 1, "error": {

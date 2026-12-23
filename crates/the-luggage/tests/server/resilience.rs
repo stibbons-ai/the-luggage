@@ -266,6 +266,72 @@ fn stalled_large_uploads_leave_small_requests_and_sigterm_responsive() {
 }
 
 #[test]
+fn early_refusals_close_unread_bodies_but_allow_empty_request_reuse() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let connect = || {
+        let stream = TcpStream::connect_timeout(&server.address, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        BufReader::new(stream)
+    };
+    for (length, authorized, code) in [(100, false, 401), (33554433, true, 413)] {
+        let mut stream = connect();
+        let auth = if authorized {
+            format!("Authorization: Bearer {TOKEN}\r\n")
+        } else {
+            String::new()
+        };
+        write!(
+            stream.get_mut(),
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{auth}Content-Length: {length}\r\nExpect: 100-continue\r\n\r\n",
+            server.address,
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap(); // EOF with no body sent.
+        let (headers, _) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with(&format!("HTTP/1.1 {code} ")), "{reply}");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("connection: close")),
+            "{reply}"
+        );
+    }
+
+    let mut stream = connect();
+    for _ in 0..2 {
+        write!(
+            stream.get_mut(),
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+            server.address,
+        )
+        .unwrap();
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 401 "), "{line}");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.eq_ignore_ascii_case("connection: close\r\n"));
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+        stream.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+    }
+}
+
+#[test]
 fn declared_and_chunked_uploads_over_limit_are_refused() {
     let fixture = Fixture::new();
     let server = fixture.start();

@@ -41,6 +41,8 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
 
 A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`.
 
+An HTTP/1.x refusal that leaves an unread request body closes the connection. Open a new connection if the response carries `Connection: close`.
+
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 
 For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means no write took effect. For `unknown`, reconcile first or replay the identical ingestion request with its original ID. Never repeat an applied write under a new ID.
