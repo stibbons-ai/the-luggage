@@ -1,4 +1,6 @@
 mod reply;
+#[cfg(test)]
+mod tests;
 
 use std::{
     ffi::OsStr,
@@ -99,7 +101,7 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         .timeout(CALL_DEADLINE)
         .build()
         .map_err(|_| wire::failure(ErrorCode::Internal, "job", "http_client_unavailable"))?;
-    let mut response = client
+    let response = client
         .post(config.url)
         .bearer_auth(&config.token)
         .header(header::ACCEPT, "application/json, text/event-stream")
@@ -115,6 +117,12 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         .await
         .map_err(transport_failure)?;
     let status = response.status();
+    let body = read_body(response, MAX_JSON_RESPONSE).await?;
+    reply::decode(&body, status == StatusCode::OK, id, &config.token).ok_or_else(|| refusal(status))
+}
+
+async fn read_body(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, DomainError> {
+    let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
@@ -123,12 +131,12 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
             refusal(status)
         }
     })? {
-        if chunk.len() > MAX_JSON_RESPONSE - body.len() {
+        if chunk.len() > cap - body.len() {
             return Err(refusal(status));
         }
         body.extend_from_slice(&chunk);
     }
-    reply::decode(&body, status == StatusCode::OK, id, &config.token).ok_or_else(|| refusal(status))
+    Ok(body)
 }
 
 fn refusal(status: StatusCode) -> DomainError {
