@@ -41,15 +41,19 @@ impl SqliteStore {
         let mut rows = statement
             .query([job_id.as_str()])
             .map_err(|error| failure(&error))?;
-        let mut sources = Vec::new();
+        let mut sources: Vec<SourceReceipt> = Vec::new();
         while let Some(row) = rows.next().map_err(|error| failure(&error))? {
             let key = row.get(0).map_err(|error| failure(&error))?;
+            let key = SourceKey::new(key).ok_or(StoreFailure::Corrupt)?;
+            if sources.last().is_some_and(|source| source.key == key) {
+                return Err(StoreFailure::Corrupt);
+            }
             let hash = row
                 .get::<_, [u8; 32]>(1)
                 .map_err(|_| StoreFailure::Corrupt)?;
             let bytes: i64 = row.get(2).map_err(|error| failure(&error))?;
             sources.push(SourceReceipt {
-                key: SourceKey::new(key).ok_or(StoreFailure::Corrupt)?,
+                key,
                 hash: ContentHash::new(hash),
                 bytes: bytes.try_into().map_err(|_| StoreFailure::Corrupt)?,
             });

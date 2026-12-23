@@ -130,21 +130,31 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
 fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     let fixture = Fixture::new();
     let server = fixture.start();
-    let accepted = server.tool(
-        "luggage_ingest",
-        json!({"request_id": "read", "sources": [{"key": "private-key", "content": "private-text"}]}),
-    );
-    let id = accepted["result"]["structuredContent"]["job_id"]
-        .as_str()
-        .unwrap();
+    let ingest = |request, content| {
+        let accepted = server.tool(
+            "luggage_ingest",
+            json!({"request_id": request, "sources": [{"key": "private-key", "content": content}]}),
+        );
+        accepted["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = ingest("read-first", "private-text");
+    let second = ingest("read-second", "private-revised");
     let db = Connection::open(&fixture.vault).unwrap();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO job_revisions SELECT ?1, revision_id FROM job_revisions WHERE job_id=?2",
+            [&second, &first],
+        )
+        .unwrap(),
+        1
+    );
     let mut errors = Vec::new();
-    for (damage, cause) in [
-        ("DELETE FROM job_revisions", "storage_corrupt"),
-        ("ALTER TABLE sources RENAME TO moved", "storage_other"),
-    ] {
-        db.execute_batch(damage).unwrap();
+    let mut assert_failure = |id: &str, cause: &str| {
         let tool = server.tool("luggage_job", json!({"job_id": id}));
+        assert_eq!(tool["result"]["isError"], true, "{tool}");
         let tool = &tool["result"]["structuredContent"];
         assert_eq!(
             tool["error"],
@@ -157,7 +167,13 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
         assert_eq!(cli.status.code(), Some(1));
         assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), *tool);
         errors.extend([tool["error"].clone(), tool["error"].clone()]);
-    }
+    };
+    assert_failure(&second, "storage_corrupt");
+    db.execute_batch("DELETE FROM job_revisions").unwrap();
+    assert_failure(&first, "storage_corrupt");
+    db.execute_batch("ALTER TABLE sources RENAME TO moved")
+        .unwrap();
+    assert_failure(&first, "storage_other");
     assert_attributed(&server.stop_and_logs(), &errors);
 }
 
