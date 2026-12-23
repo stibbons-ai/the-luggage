@@ -3,6 +3,7 @@ all-features = true
 
 [licenses]
 allow = ["MIT", "Apache-2.0"]
+include-dev = true
 
 [sources]
 unknown-registry = "deny"

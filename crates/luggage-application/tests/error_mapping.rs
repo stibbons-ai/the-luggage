@@ -1,7 +1,7 @@
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
 
 trait WritePort {
-    fn write(&mut self) -> Result<(), WriteError>;
+    fn write(&self) -> Result<(), WriteError>;
 }
 
 #[derive(Clone, Copy)]
@@ -9,6 +9,7 @@ enum WriteError {
     ConnectionRefused,
     AcknowledgementLost,
     InvalidRequest,
+    CleanupFailed,
 }
 
 impl From<WriteError> for DomainError {
@@ -29,6 +30,11 @@ impl From<WriteError> for DomainError {
                 Retryability::Permanent,
                 EffectStatus::NotApplied,
             ),
+            WriteError::CleanupFailed => (
+                "cleanup_failed",
+                Retryability::Permanent,
+                EffectStatus::Applied,
+            ),
         };
         Self {
             code: ErrorCode::WriteFailed,
@@ -40,50 +46,43 @@ impl From<WriteError> for DomainError {
     }
 }
 
-struct FailingWriter {
-    error: WriteError,
-    committed: bool,
-}
+struct FailingWriter(WriteError);
 
 impl WritePort for FailingWriter {
-    fn write(&mut self) -> Result<(), WriteError> {
-        if matches!(self.error, WriteError::AcknowledgementLost) {
-            self.committed = true;
-        }
-        Err(self.error)
+    fn write(&self) -> Result<(), WriteError> {
+        Err(self.0)
     }
 }
 
 #[test]
 fn shared_code_keeps_distinct_causes_and_write_decisions() {
-    for (failure, cause, retryability, effect, committed) in [
+    for (failure, cause, retryability, effect) in [
         (
             WriteError::ConnectionRefused,
             "connection_refused",
             Retryability::Retryable,
             EffectStatus::NotApplied,
-            false,
         ),
         (
             WriteError::AcknowledgementLost,
             "acknowledgement_lost",
             Retryability::Retryable,
             EffectStatus::Unknown,
-            true,
         ),
         (
             WriteError::InvalidRequest,
             "invalid_request",
             Retryability::Permanent,
             EffectStatus::NotApplied,
-            false,
+        ),
+        (
+            WriteError::CleanupFailed,
+            "cleanup_failed",
+            Retryability::Permanent,
+            EffectStatus::Applied,
         ),
     ] {
-        let mut writer = FailingWriter {
-            error: failure,
-            committed: false,
-        };
-        let error = WritePort::write(&mut writer)
+        let error = WritePort::write(&FailingWriter(failure))
             .map_err(DomainError::from)
             .unwrap_err();
         assert_eq!(error.code.as_str(), "write_failed");
@@ -91,6 +90,6 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.cause, cause);
         assert_eq!(error.retryability, retryability, "{cause}");
         assert_eq!(error.effect, effect, "{cause}");
-        assert_eq!(writer.committed, committed, "{cause}");
+        assert_eq!(error.to_string(), format!("write: write_failed ({cause})"));
     }
 }
