@@ -101,7 +101,7 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         .map_err(|_| wire::failure(ErrorCode::Internal, "job", "http_client_unavailable"))?;
     let mut response = client
         .post(config.url)
-        .bearer_auth(config.token)
+        .bearer_auth(&config.token)
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")
         .body(
@@ -136,9 +136,7 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
                 .map(Value::take)
                 .unwrap_or_default();
         }
-        return reply::failure(value, id)
-            .map(|value| (false, value))
-            .ok_or_else(|| refusal(status));
+        return reply::validate(value, false, id, &config.token).ok_or_else(|| refusal(status));
     }
     if value["jsonrpc"] != "2.0" || value["id"] != 1 {
         return Err(invalid_response());
@@ -155,21 +153,13 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
                 .get_mut("structuredContent")
                 .map(Value::take)
                 .ok_or_else(invalid_response)?;
-            let validated = if success {
-                reply::receipt(data, id)
-            } else {
-                reply::failure(data, id)
-            };
-            Ok((success, validated.ok_or_else(invalid_response)?))
+            reply::validate(data, success, id, &config.token).ok_or_else(invalid_response)
         }
-        (None, Some(_)) => Ok((
-            false,
-            value
-                .pointer_mut("/error/data")
-                .map(Value::take)
-                .and_then(|data| reply::failure(data, id))
-                .ok_or_else(invalid_response)?,
-        )),
+        (None, Some(_)) => value
+            .pointer_mut("/error/data")
+            .map(Value::take)
+            .and_then(|data| reply::validate(data, false, id, &config.token))
+            .ok_or_else(invalid_response),
         _ => Err(invalid_response()),
     }
 }

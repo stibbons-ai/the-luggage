@@ -47,20 +47,44 @@ struct FailureBody {
     job_id: Option<String>,
 }
 
-/// Rebuilds the receipt for `id` from its validated fields.
-pub(super) fn receipt(value: Value, id: &JobId) -> Option<Value> {
+/// Rebuilds a reply for `id` only from validated, non-secret peer fields.
+pub(super) fn validate(
+    value: Value,
+    success: bool,
+    id: &JobId,
+    token: &str,
+) -> Option<(bool, Value)> {
+    let value = if success {
+        receipt(value, id, token)?
+    } else {
+        failure(value, id, token)?
+    };
+    Some((success, value))
+}
+
+fn receipt(value: Value, id: &JobId, token: &str) -> Option<Value> {
     let receipt: Receipt = serde_json::from_value(value).ok()?;
     if receipt.schema_version != 1
         || receipt.state != "accepted"
         || receipt.job_id != id.as_str()
         || receipt.sources.is_empty()
+        || receipt.request_id.contains(token)
+        || receipt.vault.contains(token)
+        || receipt.accepted_at_unix_ms.to_string() == token
     {
         return None;
     }
+    let token_bytes = token.parse::<u64>().ok().filter(|n| n.to_string() == token);
     let sources = receipt
         .sources
         .into_iter()
         .map(|source| {
+            if source.key.contains(token)
+                || source.sha256.contains(token)
+                || token_bytes == Some(source.bytes)
+            {
+                return None;
+            }
             Some(SourceReceipt {
                 key: SourceKey::new(source.key)?,
                 hash: hash(&source.sha256)?,
@@ -81,8 +105,7 @@ pub(super) fn receipt(value: Value, id: &JobId) -> Option<Value> {
     }))
 }
 
-/// Rebuilds an error object from its validated fields.
-pub(super) fn failure(value: Value, id: &JobId) -> Option<Value> {
+fn failure(value: Value, id: &JobId, token: &str) -> Option<Value> {
     let Failure {
         schema_version,
         error,
@@ -93,11 +116,12 @@ pub(super) fn failure(value: Value, id: &JobId) -> Option<Value> {
         && EffectStatus::parse(&error.effect).is_some()
         && identifier(&error.operation)
         && identifier(&error.cause)
+        && !error.operation.contains(token)
+        && !error.cause.contains(token)
         && error.job_id.as_deref().is_none_or(|job| job == id.as_str())
-        && error
-            .request_id
-            .as_ref()
-            .is_none_or(|request| RequestId::new(request.clone()).is_some());
+        && error.request_id.as_ref().is_none_or(|request| {
+            !request.contains(token) && RequestId::new(request.clone()).is_some()
+        });
     valid.then(|| json!({"schema_version": 1, "error": error}))
 }
 

@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::support::lookup;
+use super::support::{job_with_token, lookup};
 
 const MARKER: &str = "Private-Marker";
 
@@ -232,6 +232,83 @@ fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
             }
         }
     }
+}
+
+#[test]
+fn peer_controlled_fields_cannot_echo_the_bearer() {
+    let hex = "f9".repeat(32);
+    let mut cases = Vec::new();
+    for (field, token, value) in [
+        (
+            "/request_id",
+            "sample_bearer",
+            json!("prefix_sample_bearer_suffix"),
+        ),
+        ("/vault", "sample_bearer", json!("sample_bearer")),
+        ("/sources/0/key", "sample_bearer", json!("sample_bearer")),
+        ("/sources/0/sha256", hex.as_str(), json!(hex)),
+        ("/accepted_at_unix_ms", "9312", json!(9312)),
+        ("/sources/0/bytes", "9312", json!(9312)),
+    ] {
+        let data = with(receipt(), field, value);
+        cases.push((field, token, 200, envelope(structured(false, &data))));
+    }
+    for (field, token, value) in [
+        ("request_id", "sample_bearer", "prefix_sample_bearer"),
+        ("operation", "sample_bearer", "sample_bearer"),
+        ("cause", hex.as_str(), hex.as_str()),
+    ] {
+        let mut data = failure();
+        data["error"][field] = json!(value);
+        cases.extend([
+            (field, token, 403, data.clone()),
+            (field, token, 200, envelope(protocol(&data))),
+            (field, token, 200, envelope(structured(true, &data))),
+            (field, token, 503, envelope(protocol(&data))),
+        ]);
+    }
+
+    let mut failures = Vec::new();
+    for (field, token, status, body) in cases {
+        for json in [true, false] {
+            let port = peer(status, body.to_string());
+            let output = job_with_token(
+                &format!("http://127.0.0.1:{port}/mcp"),
+                "missing",
+                json,
+                token,
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let cause = if status == 503 {
+                "server_unavailable"
+            } else {
+                "invalid_server_response"
+            };
+            if output.status.code() != Some(1)
+                || stdout.contains(token)
+                || stderr.contains(token)
+                || !(if json { stdout } else { stderr }).contains(cause)
+            {
+                failures.push((field, status, json));
+            }
+        }
+    }
+    for token in ["accepted", "missing"] {
+        let port = peer(200, envelope(structured(false, &receipt())).to_string());
+        let output = job_with_token(
+            &format!("http://127.0.0.1:{port}/mcp"),
+            "missing",
+            true,
+            token,
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            receipt()
+        );
+    }
+    assert!(failures.is_empty(), "reflections not refused: {failures:?}");
 }
 
 #[test]

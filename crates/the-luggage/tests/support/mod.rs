@@ -109,6 +109,10 @@ pub fn job(port: u16, id: &str, json: bool) -> Output {
 }
 
 pub fn job_at(url: &str, id: &str, json: bool) -> Output {
+    job_with_token(url, id, json, TOKEN)
+}
+
+pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.toml");
     fs::write(
@@ -120,7 +124,7 @@ pub fn job_at(url: &str, id: &str, json: bool) -> Output {
     command
         .args(["job", id, "--config"])
         .arg(config)
-        .env("LUGGAGE_TEST_TOKEN", TOKEN);
+        .env("LUGGAGE_TEST_TOKEN", token);
     if json {
         command.arg("--json");
     }
