@@ -101,6 +101,37 @@ fn refusals_have_one_matching_event_and_leak_nothing() {
 }
 
 #[test]
+fn protocol_errors_have_one_matching_event_and_never_echo_input() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let mut errors = Vec::new();
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"private-method","params":{"key":"private-arg"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"private-malformed""#,
+        r#"[{"jsonrpc":"2.0","id":1,"method":"private-batch"}]"#,
+    ] {
+        let response = server
+            .request(Method::POST, "/mcp")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .unwrap();
+        let text = response.text().unwrap();
+        assert!(!text.contains("private-"), "{text}");
+        let mut reply: Value = serde_json::from_str(&text).unwrap();
+        let error = if reply["jsonrpc"] == "2.0" {
+            reply["error"]["data"]["error"].take()
+        } else {
+            reply["error"].take()
+        };
+        assert_eq!(error["code"], "invalid_request", "{text}");
+        assert_eq!(error["cause"], "mcp_request_rejected", "{text}");
+        errors.push(error);
+    }
+    assert_attributed(&server.stop_and_logs(), &errors);
+}
+
+#[test]
 fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
@@ -297,6 +328,10 @@ fn invalid_identifiers_are_refused_without_a_write_or_an_echo() {
         let error = reply["result"]["structuredContent"]["error"].clone();
         assert_eq!(error["code"], "invalid_request");
         assert_eq!(error["cause"], cause);
+        assert_eq!(
+            error["request_id"].as_str(),
+            (cause == "invalid_source_key").then_some("valid")
+        );
         assert!(!reply.to_string().contains("private-"), "{reply}");
         errors.push(error);
     }

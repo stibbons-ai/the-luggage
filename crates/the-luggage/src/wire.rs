@@ -47,5 +47,7 @@ pub fn failure(code: ErrorCode, operation: &'static str, cause: &'static str) ->
 
 pub fn log_failure(correlation: Uuid, error: &DomainError) {
     tracing::warn!(correlation_id = %correlation, code = error.code.as_str(), operation = error.operation,
-        cause = error.cause, retryability = error.retryability.as_str(), effect = error.effect.as_str(), "operation_failed");
+        cause = error.cause, retryability = error.retryability.as_str(), effect = error.effect.as_str(),
+        request_id = error.request_id.as_ref().map(|id| id.as_str()),
+        job_id = error.job_id.as_ref().map(|id| id.as_str()), "operation_failed");
 }

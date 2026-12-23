@@ -236,7 +236,15 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
     assert_eq!(failures.len(), 1, "{stderr}");
     let correlation = Uuid::parse_str(failures[0]["correlation_id"].as_str().unwrap()).unwrap();
     assert!(!correlation.is_nil(), "{stderr}");
-    for key in ["code", "operation", "cause", "retryability", "effect"] {
+    for key in [
+        "code",
+        "operation",
+        "cause",
+        "retryability",
+        "effect",
+        "request_id",
+        "job_id",
+    ] {
         assert_eq!(failures[0][key], error[key], "{stderr}");
     }
 }

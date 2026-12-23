@@ -146,6 +146,9 @@ pub fn assert_attributed(logs: &[String], errors: &[Value]) {
             assert!(error[field].is_string(), "{error}");
             assert_eq!(event[field], error[field], "{event} {error}");
         }
+        for field in ["request_id", "job_id"] {
+            assert_eq!(event[field], error[field], "{event} {error}");
+        }
         assert!(correlations.insert(event["correlation_id"].as_str().unwrap()));
     }
     assert!(

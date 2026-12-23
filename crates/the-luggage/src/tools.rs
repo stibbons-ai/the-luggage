@@ -139,8 +139,11 @@ impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
                     .sources
                     .into_iter()
                     .map(|source| {
-                        let key = SourceKey::new(source.key)
-                            .ok_or_else(|| invalid(op, "invalid_source_key"))?;
+                        let key = SourceKey::new(source.key).ok_or_else(|| {
+                            let mut error = invalid(op, "invalid_source_key");
+                            error.request_id = Some(request_id.clone());
+                            error
+                        })?;
                         Ok((key, source.content.into_bytes()))
                     })
                     .collect::<Result<Vec<_>, DomainError>>()?;

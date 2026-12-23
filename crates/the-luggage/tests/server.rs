@@ -101,39 +101,53 @@ fn bearer_is_required_on_every_path_before_body_read() {
     let server = fixture.start();
     assert!(server.address.ip().is_loopback());
     assert!(fixture.vault.is_file());
+    let mut errors = Vec::new();
     for path in ["/mcp", "/unknown"] {
         for auth in [
             None,
-            Some("Bearer wrong"),
-            Some("Broken bearer"),
-            Some("Bearer two words"),
+            Some("Bearer private-wrong"),
+            Some("Basic private-credentials"),
+            Some("Bearer private-two words"),
         ] {
             let response = server.post(path, auth, json!({}));
             assert_eq!(response.status(), 401);
             assert_eq!(response.headers()["www-authenticate"], "Bearer");
-            assert_eq!(
-                response.json::<Value>().unwrap()["error"]["code"],
-                "unauthorized"
-            );
+            let error = response.json::<Value>().unwrap()["error"].take();
+            assert_eq!(error["code"], "unauthorized");
+            errors.push(error);
         }
+        let duplicate = server
+            .request(reqwest::Method::POST, path)
+            .header("authorization", "Bearer private-duplicate")
+            .json(&json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(duplicate.status(), 401);
+        assert_eq!(duplicate.headers()["www-authenticate"], "Bearer");
+        let error = duplicate.json::<Value>().unwrap()["error"].take();
+        assert_eq!(error["code"], "unauthorized");
+        errors.push(error);
+
         let mut unfinished = TcpStream::connect(server.address).unwrap();
         unfinished
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         write!(unfinished, "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{{", server.address).unwrap();
-        let mut response = [0; 128];
-        let size = unfinished.read(&mut response).unwrap();
-        assert!(
-            std::str::from_utf8(&response[..size])
-                .unwrap()
-                .starts_with("HTTP/1.1 401")
-        );
+        let mut response = String::new();
+        unfinished.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let error = serde_json::from_str::<Value>(body).unwrap()["error"].take();
+        assert_eq!(error["code"], "unauthorized");
+        errors.push(error);
     }
     let result = server.tool("luggage_job", json!({"job_id": "missing"}));
     assert_eq!(
         result["result"]["structuredContent"]["error"]["code"], "job_not_found",
         "{result}"
     );
+    errors.push(result["result"]["structuredContent"]["error"].clone());
+    support::assert_attributed(&server.stop_and_logs(), &errors);
 }
 
 #[test]
