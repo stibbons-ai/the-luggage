@@ -101,6 +101,40 @@ pub struct Details {
     pub context_length: usize,
 }
 
+fn selected_tags(response: Value) -> Result<Vec<Tag>> {
+    let Value::Array(models) = response
+        .as_object()
+        .and_then(|object| object.get("models"))
+        .ok_or("missing Ollama tag list")?
+    else {
+        return Err("invalid Ollama tag list".into());
+    };
+    models
+        .iter()
+        .filter(|tag| MODELS.iter().any(|model| tag["name"] == model.tag))
+        .map(|tag| Ok(Tag::deserialize(tag)?))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MODELS, json, selected_tags};
+
+    #[test]
+    fn unrelated_installed_models_need_not_report_embedding_context() {
+        let response = json!({"models": [
+            {"name": "text-only:latest", "details": {}},
+            {"name": MODELS[0].tag, "digest": "fixture",
+                "details": {"format": "safetensors", "quantization_level": "nvfp4",
+                    "runner": "mlx", "context_length": 8192}}
+        ]});
+        let tags = selected_tags(response).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, MODELS[0].tag);
+        assert_eq!(tags[0].details.context_length, 8192);
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Embed {
     pub embeddings: Vec<Vec<f32>>,
@@ -129,12 +163,8 @@ impl Ollama {
     }
 
     pub fn tags(&self) -> Result<Vec<Tag>> {
-        #[derive(Deserialize)]
-        struct Tags {
-            models: Vec<Tag>,
-        }
         let mut response = self.0.get(format!("{ORIGIN}/api/tags")).call()?;
-        Ok(response.body_mut().read_json::<Tags>()?.models)
+        selected_tags(response.body_mut().read_json()?)
     }
 
     pub fn embed(&self, model: Model, texts: &[String], num_ctx: Option<usize>) -> Result<Embed> {
