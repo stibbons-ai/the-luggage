@@ -1,15 +1,49 @@
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    process::Command,
     thread,
     time::Duration,
 };
 
 use serde_json::{Value, json};
 
-use super::support::{job_with_token, lookup};
+use super::support::{Fixture, job_with_token, lookup, run};
 
 const MARKER: &str = "Private-Marker";
+
+#[test]
+fn serve_and_job_load_default_configs_from_home() {
+    let fixture = Fixture::new();
+    let home = fixture.path();
+    let configs = home.join(".config/luggage");
+    fs::create_dir_all(&configs).unwrap();
+    fs::copy(home.join("server.toml"), configs.join("server.toml")).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_luggage"));
+    let server = Fixture::start_with(command.arg("serve").env("HOME", home));
+    assert_ne!(server.address.port(), 7414);
+    assert!(fixture.vault.is_file());
+    fs::write(
+        configs.join("client.toml"),
+        format!(
+            "url='http://{}/mcp'\ntoken_file='{}'\n",
+            server.address,
+            home.join("token").display()
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_luggage"));
+    let output = run::output(command.args(["job", "absent", "--json"]).env("HOME", home));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "job_not_found", "{reply}");
+    assert_eq!(reply["error"]["job_id"], "absent", "{reply}");
+    super::support::assert_attributed(&server.stop_and_logs(), &[reply["error"].clone()]);
+}
 
 /// Serve exactly one tools/call, with the supplied raw response body.
 fn peer(status: u16, body: String) -> u16 {
