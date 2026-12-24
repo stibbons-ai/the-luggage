@@ -261,6 +261,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_discards_at_most_sixty_four_mib_after_fin() {
+        // Leave room beyond the discard limit for loopback socket buffers.
+        const UPLOAD_MIB: usize = 96;
         let (mut stream, peer) = pair().await;
         let mut peer = peer.into_std().unwrap();
         peer.set_nonblocking(false).unwrap();
@@ -269,7 +271,7 @@ mod tests {
         // Blocking I/O keeps the paused clock from auto-advancing during the upload.
         let sender = tokio::task::spawn_blocking(move || {
             let chunk = vec![b'x'; 1024 * 1024];
-            for index in 0..72 {
+            for index in 0..UPLOAD_MIB {
                 if let Err(error) = peer.write_all(&chunk) {
                     assert!(
                         matches!(
@@ -282,7 +284,7 @@ mod tests {
                 }
             }
             peer.shutdown(Shutdown::Write).unwrap();
-            72
+            UPLOAD_MIB
         });
         let start = Instant::now();
         stream.shutdown().await.unwrap();
@@ -294,7 +296,10 @@ mod tests {
         assert_eq!(stream.discarded, 64 * 1024 * 1024);
         drop(stream);
         let mib = sender.await.unwrap();
-        assert!((63..72).contains(&mib), "unexpected close after {mib} MiB");
+        assert!(
+            (63..UPLOAD_MIB).contains(&mib),
+            "unexpected close after {mib} MiB"
+        );
     }
 
     #[tokio::test(start_paused = true)]
