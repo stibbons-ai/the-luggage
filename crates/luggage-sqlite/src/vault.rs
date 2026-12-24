@@ -18,7 +18,18 @@ pub(crate) fn open(
     path: &Path,
     vault: &VaultName,
 ) -> Result<(Connection, Connection, bool), DomainError> {
-    open_with_wal_sync(path, vault, File::sync_all)
+    open_with_wal_sync(path, vault, flush_wal)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static WAL_FLUSH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn flush_wal(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    WAL_FLUSH_CALLS.set(WAL_FLUSH_CALLS.get() + 1);
+    file.sync_all()
 }
 
 fn open_with_wal_sync(
@@ -293,6 +304,14 @@ mod tests {
         .unwrap();
         drop(db);
         (dir, name)
+    }
+
+    #[test]
+    fn open_calls_wal_flush_once_on_recovery() {
+        let (dir, name) = with_recovered_wal();
+        WAL_FLUSH_CALLS.set(0);
+        open(&dir.path().join("vault"), &name).unwrap();
+        assert_eq!(WAL_FLUSH_CALLS.get(), 1);
     }
 
     #[test]
