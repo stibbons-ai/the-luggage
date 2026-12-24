@@ -19,6 +19,8 @@ use tokio::{
 };
 
 const FRAME: usize = 16 * 1024;
+const DISCARD_DEADLINE: Duration = Duration::from_secs(2);
+const DISCARD_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(super) fn receipt(data: Bytes, permit: OwnedSemaphorePermit) -> Body {
     Body::new(Receipt(Bytes::from_owner(Chunk {
@@ -76,6 +78,8 @@ impl Listener for TimedListener {
                 socket,
                 deadline: self.1,
                 stalled: None,
+                linger: None,
+                discarded: 0,
             },
             addr,
         )
@@ -90,6 +94,8 @@ pub(super) struct TimedStream {
     socket: TcpStream,
     deadline: Duration,
     stalled: Option<Pin<Box<Sleep>>>,
+    linger: Option<Pin<Box<Sleep>>>,
+    discarded: usize,
 }
 
 impl TimedStream {
@@ -154,15 +160,142 @@ impl AsyncWrite for TimedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_shutdown(cx)
+        // Send FIN before discarding input so closing does not reset a peer still uploading.
+        if self.linger.is_none() {
+            std::task::ready!(Pin::new(&mut self.socket).poll_shutdown(cx))?;
+            self.linger = Some(Box::pin(sleep(DISCARD_DEADLINE)));
+        }
+        if self
+            .linger
+            .as_mut()
+            .expect("started")
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+        {
+            return Poll::Ready(Ok(()));
+        }
+
+        let mut scratch = [std::mem::MaybeUninit::uninit(); FRAME];
+        for _ in 0..64 {
+            let remaining = DISCARD_LIMIT - self.discarded;
+            if remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = ReadBuf::uninit(&mut scratch[..remaining.min(FRAME)]);
+            match std::task::ready!(Pin::new(&mut self.socket).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => self.discarded += buf.filled().len(),
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{future::poll_fn, task::Waker};
-    use tokio::time::Instant;
+    use std::{
+        future::poll_fn,
+        io::{Read, Write},
+        net::Shutdown,
+        task::Waker,
+    };
+    use tokio::{io::AsyncWriteExt, time::Instant};
+
+    async fn pair() -> (TimedStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (
+            TimedListener(listener, Duration::from_secs(30))
+                .accept()
+                .await
+                .0,
+            peer,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickling_after_fin_does_not_extend_close_deadline() {
+        let (mut stream, peer) = pair().await;
+        let mut peer = peer.into_std().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let pending = poll_fn(|cx| Poll::Ready(Pin::new(&mut stream).poll_shutdown(cx))).await;
+        assert!(
+            pending.is_pending(),
+            "shutdown must leave time for unread input"
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "FIN must go first");
+        for expected in 1..=3 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            peer.write_all(b"x").unwrap();
+            let started = std::time::Instant::now();
+            poll_fn(|cx| {
+                assert!(
+                    Pin::new(&mut stream).poll_shutdown(cx).is_pending(),
+                    "closed before the limit"
+                );
+                if stream.discarded == expected {
+                    return Poll::Ready(());
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "trickle did not drain"
+                );
+                // Keep virtual time paused while the reactor delivers the byte.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        tokio::time::advance(Duration::from_millis(501)).await;
+        assert!(matches!(
+            poll_fn(|cx| Poll::Ready(Pin::new(&mut stream).poll_shutdown(cx))).await,
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_discards_at_most_sixty_four_mib_after_fin() {
+        let (mut stream, peer) = pair().await;
+        let mut peer = peer.into_std().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Blocking I/O keeps the paused clock from auto-advancing during the upload.
+        let sender = tokio::task::spawn_blocking(move || {
+            let chunk = vec![b'x'; 1024 * 1024];
+            for index in 0..72 {
+                if let Err(error) = peer.write_all(&chunk) {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ),
+                        "{error}"
+                    );
+                    return index;
+                }
+            }
+            peer.shutdown(Shutdown::Write).unwrap();
+            72
+        });
+        let start = Instant::now();
+        stream.shutdown().await.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "byte limit must win before the timer"
+        );
+        assert_eq!(stream.discarded, 64 * 1024 * 1024);
+        drop(stream);
+        let mib = sender.await.unwrap();
+        assert!((63..72).contains(&mib), "unexpected close after {mib} MiB");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn progress_resets_the_stall_timer() {

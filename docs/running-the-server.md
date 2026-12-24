@@ -43,7 +43,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
 
 A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`.
 
-An HTTP/1.x refusal that leaves an unread request body closes the connection. Open a new connection if the response carries `Connection: close`.
+An HTTP/1.x refusal that leaves an unread request body closes the connection. Open a new connection if the response carries `Connection: close`. If you keep uploading more than 64 MiB or for more than 2 seconds after the refusal, you may see a connection error instead of the status. Check the bearer token and request size before retrying; replaying the same input with the same request ID is safe.
 
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 

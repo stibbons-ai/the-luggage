@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use super::support::{Fixture, Server, TOKEN, lookup, run, tool_request};
 
 pub(super) fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
+    upload(server, framing, true)
+}
+
+fn upload(server: &Server, framing: &str, authorized: bool) -> BufReader<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&server.address, Duration::from_secs(2)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -22,7 +26,12 @@ pub(super) fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n", server.address).unwrap();
+    let authorization = if authorized {
+        format!("Authorization: Bearer {TOKEN}\r\n")
+    } else {
+        String::new()
+    };
+    write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\n{authorization}Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n", server.address).unwrap();
     BufReader::new(stream)
 }
 
@@ -300,6 +309,102 @@ fn early_refusals_close_unread_bodies_but_allow_empty_request_reuse() {
         }
         stream.read_exact(&mut vec![0; length.unwrap()]).unwrap();
     }
+}
+
+#[test]
+fn write_before_read_gets_complete_upload_refusals() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let data = vec![b'x'; 1024 * 1024];
+    let send = |mib, authorized, code, cause| {
+        let framing = format!("Content-Length: {}\r\n", mib * data.len());
+        let mut stream = upload(&server, &framing, authorized);
+        for _ in 0..mib {
+            stream.get_mut().write_all(&data).unwrap();
+        }
+        stream
+            .get_mut()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        assert_eq!(status(&mut stream), code);
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["error"]["cause"], cause);
+    };
+    send(5, false, 401, "invalid_bearer");
+    send(40, true, 413, "body_limit");
+    let held = "Content-Length: 131072\r\nExpect: 100-continue\r\n";
+    let (mut first, mut second) = (raw(&server, held), raw(&server, held));
+    assert_eq!(status(&mut first), 100);
+    assert_eq!(status(&mut second), 100);
+    send(1, true, 503, "body_pool_full");
+}
+
+#[test]
+fn lingering_refusal_does_not_hold_slots_or_delay_shutdown_to_the_cutoff() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let large = "Content-Length: 131072\r\nExpect: 100-continue\r\n";
+    let (mut first, mut second) = (raw(&server, large), raw(&server, large));
+    assert_eq!(status(&mut first), 100);
+    assert_eq!(status(&mut second), 100);
+    let mut refused = raw(&server, large);
+    assert_eq!(status(&mut refused), 503);
+    let mut reply = String::new();
+    refused.read_to_string(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["error"]["cause"],
+        "body_pool_full"
+    );
+    // After FIN, leave the refused client's write side open with an unfinished body.
+    refused.get_mut().write_all(b"still uploading").unwrap();
+
+    let payload = vec![b' '; 131072];
+    for mut held in [first, second] {
+        held.get_mut().write_all(&payload).unwrap();
+        assert_eq!(status(&mut held), 400);
+        held.read_to_end(&mut Vec::new()).unwrap();
+    }
+    let (mut first, mut second) = (raw(&server, large), raw(&server, large));
+    assert_eq!(status(&mut first), 100);
+    assert_eq!(status(&mut second), 100);
+    drop((first, second));
+    let accepted = server.tool("luggage_ingest", input("overlap"));
+    let job = &accepted["result"]["structuredContent"];
+    assert_eq!(job["state"], "accepted");
+    assert_eq!(
+        server.tool("luggage_job", json!({"job_id": job["job_id"]}))["result"]["structuredContent"],
+        *job
+    );
+    let mut idle = BufReader::new(TcpStream::connect(server.address).unwrap());
+    idle.get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        idle.get_mut(),
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+        server.address
+    )
+    .unwrap();
+    assert_eq!(status(&mut idle), 401);
+
+    let started = Instant::now();
+    server.terminate();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        server.seen
+    );
+    assert!(
+        !server
+            .seen
+            .iter()
+            .any(|line| line.contains("shutdown_deadline")),
+        "{:?}",
+        server.seen
+    );
+    drop((idle, refused));
 }
 
 #[test]
