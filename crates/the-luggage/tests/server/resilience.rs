@@ -433,6 +433,41 @@ fn lingering_refusal_does_not_hold_slots_or_delay_shutdown_to_the_cutoff() {
 }
 
 #[test]
+fn chunked_uploads_are_accepted_through_the_large_body_pool() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let chunked = "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n";
+
+    let mut arguments = input("chunked");
+    arguments["sources"][0]["content"] = "x".repeat(128 * 1024).into();
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"luggage_ingest","arguments":arguments}})
+    .to_string();
+    let mut upload = raw(&server, chunked);
+    assert_eq!(status(&mut upload), 100);
+    write!(upload.get_mut(), "{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap();
+    assert_eq!(status(&mut upload), 200);
+    let mut reply = String::new();
+    upload.read_to_string(&mut reply).unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["state"], "accepted");
+
+    let (mut first, mut second) = (raw(&server, chunked), raw(&server, chunked));
+    assert_eq!(status(&mut first), 100);
+    assert_eq!(status(&mut second), 100);
+    for framing in [
+        chunked,
+        "Content-Length: 131072\r\nExpect: 100-continue\r\n",
+    ] {
+        let (code, full) = refusal(raw(&server, framing));
+        assert_eq!(
+            (code, &full["error"]["cause"]),
+            (503, &json!("body_pool_full"))
+        );
+    }
+}
+
+#[test]
 fn declared_and_chunked_uploads_over_limit_are_refused() {
     let fixture = Fixture::new();
     let server = fixture.start();
