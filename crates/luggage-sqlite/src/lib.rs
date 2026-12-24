@@ -245,18 +245,20 @@ mod tests {
     #[test]
     fn writer_is_configured_for_durable_custody() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(
-            &dir.path().join("vault"),
-            VaultName::new("work".into()).unwrap(),
-        )
-        .unwrap()
-        .0;
-        let db = store.write.lock().unwrap();
-        for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
-            let actual: i32 = db
-                .pragma_query_value(None, pragma, |row| row.get(0))
-                .unwrap();
-            assert_eq!(actual, expected, "{pragma}");
+        for created in [true, false] {
+            let (store, new) = SqliteStore::open(
+                &dir.path().join("vault"),
+                VaultName::new("work".into()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(new, created);
+            let db = store.write.lock().unwrap();
+            for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
+                let actual: i32 = db
+                    .pragma_query_value(None, pragma, |row| row.get(0))
+                    .unwrap();
+                assert_eq!(actual, expected, "{pragma}, new vault: {created}");
+            }
         }
     }
 
