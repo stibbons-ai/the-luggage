@@ -9,7 +9,7 @@ use super::{
     support::{Fixture, TOKEN, assert_attributed, job},
 };
 
-fn refusal(mut stream: BufReader<std::net::TcpStream>) -> (u16, Value) {
+pub(super) fn refusal(mut stream: BufReader<std::net::TcpStream>) -> (u16, Value) {
     let status = status(&mut stream);
     let mut body = String::new();
     stream.read_to_string(&mut body).unwrap();

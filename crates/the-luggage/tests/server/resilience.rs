@@ -12,7 +12,10 @@ use std::{
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::support::{Fixture, Server, TOKEN, lookup, run, tool_request};
+use super::{
+    refusals::refusal,
+    support::{Fixture, Server, TOKEN, lookup, run, tool_request},
+};
 
 pub(super) fn raw(server: &Server, framing: &str) -> BufReader<TcpStream> {
     upload(server, framing, true)
@@ -449,7 +452,15 @@ fn declared_and_chunked_uploads_over_limit_are_refused() {
         stream.get_mut().write_all(b"\r\n").unwrap();
     }
     stream.get_mut().write_all(b"1\r\nx\r\n").unwrap();
-    assert_eq!(status(&mut stream), 413);
+    stream
+        .get_mut()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let (status, reply) = refusal(stream);
+    assert_eq!(status, 413);
+    assert_eq!(reply["error"]["cause"], "body_limit");
+    assert_eq!(reply["error"]["retryability"], "permanent");
+    assert_eq!(reply["error"]["effect"], "not_applied");
 }
 
 #[test]
