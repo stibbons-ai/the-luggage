@@ -230,6 +230,7 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
         .collect::<Vec<_>>();
     assert_eq!(panics.len(), 1, "{stderr}");
     assert!(panics[0]["line"].is_number(), "{stderr}");
+    assert_eq!(panics[0]["file"], "host_tests.rs", "{stderr}");
     let failures = events
         .iter()
         .filter(|fields| fields["message"] == "operation_failed")

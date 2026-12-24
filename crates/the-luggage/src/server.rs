@@ -82,10 +82,13 @@ fn host<S: IngestionStore + Send + Sync + 'static>(
     result
 }
 
-// The payload can quote user content; only the source line is safe to log.
+// Omit the panic payload and any directory in the source location.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         tracing::error!(
+            file = info.location().and_then(|location| {
+                std::path::Path::new(location.file()).file_name()?.to_str()
+            }),
             line = info.location().map(|location| location.line()),
             "panicked"
         );
