@@ -20,7 +20,7 @@ path = "/Users/me/.config/luggage/vault.sqlite"
 
 The vault directory must already exist. A mistyped path to an absent file can create a new, empty vault (`vault_created`); the server refuses foreign files and incompatible vaults. Do not move or delete vault files while the server is running: it can keep accepting submissions into the removed file. If the vault file is missing but its `-wal`, `-shm` or `-journal` file is still there, the server refuses to start with `orphaned_vault_sidecars` and leaves those files alone: restore the vault file next to them, because they can hold accepted originals.
 
-Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. Loopback hosts remain allowed for the local CLI. Requests with an `Origin` header are refused.
+Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. `localhost`, `127.0.0.1` and `::1` remain allowed for the local CLI; any other loopback address, such as `127.0.0.2`, needs its own entry. Requests with an `Origin` header are refused.
 
 Save `$HOME/.config/luggage/client.toml`:
 
@@ -41,12 +41,12 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
     http://127.0.0.1:7414/mcp
 ```
 
-A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`.
+A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job; different input returns `request_conflict`. A request body larger than 32 MiB is refused with `payload_too_large`.
 
 An HTTP/1.x refusal that leaves an unread request body closes the connection. Open a new connection if the response carries `Connection: close`. If you keep uploading more than 64 MiB or for more than 2 seconds after the refusal, you may see a connection error instead of the status. Check the bearer token and request size before retrying; replaying the same input with the same request ID is safe.
 
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 
-For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means this attempt did not write; an earlier attempt with the same request ID may still commit. For `unknown`, reconcile first or replay the identical ingestion request. If you retry, use the same request ID. Never repeat an applied write under a new ID.
+For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means this attempt did not write; an earlier attempt with the same request ID may still commit. If `luggage_ingest` reports `unknown` or you get no reply, replay the identical request with the same request ID: when it succeeds, you get the existing job or a new acceptance, never two jobs. `luggage_job` and `luggage job` never write, so you can repeat them even after `unknown`. Never repeat an applied write under a new ID.
 
 Failure events carry `request_id_sha256` and `job_id_sha256` when those IDs are known; use `printf %s "$ID" | shasum -a 256` to find an ID's events.
