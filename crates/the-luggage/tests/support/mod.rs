@@ -54,12 +54,7 @@ impl Fixture {
     }
 
     pub fn start(&self) -> Server {
-        let mut child = self
-            .command()
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = run::spawn(self.command().stdout(Stdio::null()).stderr(Stdio::piped()));
         let stderr = child.stderr.take().unwrap();
         let (send, logs) = mpsc::channel();
         thread::spawn(move || {

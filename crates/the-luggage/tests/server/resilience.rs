@@ -326,9 +326,35 @@ fn declared_and_chunked_uploads_over_limit_are_refused() {
 }
 
 #[test]
+fn occupied_listen_port_has_one_attributed_startup_failure() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("127.0.0.1:0", &listener.local_addr().unwrap().to_string());
+    fs::write(config, text).unwrap();
+
+    let result = run::output(&mut fixture.command());
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let logs = String::from_utf8(result.stderr)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    super::support::assert_attributed(
+        &logs,
+        &[json!({
+            "code": "internal", "operation": "serve", "cause": "listen_failed",
+            "retryability": "permanent", "effect": "not_applied",
+        })],
+    );
+}
+
+#[test]
 fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
     let fixture = Fixture::new();
-    let mut child = fixture.command().stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = run::spawn(fixture.command().stderr(Stdio::piped()));
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let (ready, address) = mpsc::channel();
     thread::spawn(move || {

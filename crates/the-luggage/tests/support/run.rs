@@ -1,5 +1,6 @@
 use std::{
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -20,13 +21,20 @@ pub fn wait(child: &mut Child, limit: Duration) -> ExitStatus {
     }
 }
 
+// Keep concurrently spawned test children from inheriting each other's pipes.
+pub fn spawn(command: &mut Command) -> Child {
+    static SPAWN: Mutex<()> = Mutex::new(());
+    let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
 pub fn output(command: &mut Command) -> Output {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     wait(&mut child, Duration::from_secs(15));
     child.wait_with_output().unwrap()
 }

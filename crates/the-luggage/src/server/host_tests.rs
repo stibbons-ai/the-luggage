@@ -79,14 +79,14 @@ impl Host {
             return None;
         }
         let stdout = tempfile::NamedTempFile::new().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", case, "--nocapture"])
-            .env(CHILD_VAULT, path)
-            .stdin(Stdio::piped())
-            .stdout(stdout.reopen().unwrap())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = child_process::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", case, "--nocapture"])
+                .env(CHILD_VAULT, path)
+                .stdin(Stdio::piped())
+                .stdout(stdout.reopen().unwrap())
+                .stderr(Stdio::piped()),
+        );
         let stderr = child.stderr.take().unwrap();
         let (send, logs) = mpsc::channel();
         thread::spawn(move || {
@@ -165,14 +165,15 @@ impl Host {
     fn terminate(&mut self, limit: Duration) -> Duration {
         let start = Instant::now();
         self.signal_term();
-        self.finish(limit.saturating_sub(start.elapsed()));
-        start.elapsed()
+        self.finish(limit.saturating_sub(start.elapsed())) - start
     }
 
-    fn finish(&mut self, limit: Duration) {
+    fn finish(&mut self, limit: Duration) -> Instant {
         let status = child_process::wait(&mut self.child, limit);
+        let exited = Instant::now();
         self.seen.extend(self.logs.iter());
         assert!(status.success(), "{:?}", self.seen);
+        exited
     }
 }
 
