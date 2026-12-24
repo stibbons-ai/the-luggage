@@ -162,28 +162,72 @@ impl Server {
         args: &[&str],
         startup_deadline: Duration,
     ) -> Self {
-        let mut process = Process(
-            Command::new(binary)
-                .args(["--engine", engine, "--db"])
-                .arg(db)
-                .args([
-                    "--embedder",
-                    &format!("http://{embed}/embed"),
-                    "--vectors",
-                    &format!("http://{vector}/upsert"),
-                ])
-                .args(args)
-                .env_remove("DBOS__APPVERSION")
-                .env_remove("DBOS__VMID")
-                .env_remove("HTTP_PROXY")
-                .env_remove("http_proxy")
-                .env_remove("ALL_PROXY")
-                .env_remove("all_proxy")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
+        let child = Self::command(binary, db, engine, embed, vector, args)
+            .spawn()
+            .unwrap();
+        Self::wait_until_ready(child, engine, startup_deadline)
+    }
+
+    pub fn command(
+        binary: &Path,
+        db: &Path,
+        engine: &str,
+        embed: SocketAddr,
+        vector: SocketAddr,
+        args: &[&str],
+    ) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .args(["--engine", engine, "--db"])
+            .arg(db)
+            .args([
+                "--embedder",
+                &format!("http://{embed}/embed"),
+                "--vectors",
+                &format!("http://{vector}/upsert"),
+            ])
+            .args(args)
+            .env_remove("DBOS__APPVERSION")
+            .env_remove("DBOS__VMID")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    pub fn reject_start(mut command: Command, diagnostic: &str) {
+        use std::io::Read as _;
+
+        let mut process = Process(command.spawn().unwrap());
+        assert_eq!(process.wait(WAIT).code(), Some(1));
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        process
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        process
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            !stdout.lines().any(|line| line.starts_with("ready ")),
+            "{stdout}"
         );
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+
+    pub fn wait_until_ready(child: Child, engine: &str, startup_deadline: Duration) -> Self {
+        let mut process = Process(child);
         let (send_ready, readiness) = mpsc::channel();
         let mut send_ready = Some(send_ready);
         let events = lines(process.0.stdout.take().unwrap(), move |line| {
@@ -196,10 +240,13 @@ impl Server {
                 Some(line)
             }
         });
-        let diagnostics = lines(process.0.stderr.take().unwrap(), |line| {
-            eprintln!("{line}");
-            Some(line)
-        });
+        let diagnostics = match process.0.stderr.take() {
+            Some(stderr) => lines(stderr, |line| {
+                eprintln!("{line}");
+                Some(line)
+            }),
+            None => mpsc::channel().1,
+        };
         let ready = readiness
             .recv_timeout(startup_deadline)
             .expect("server did not print 'ready'");
@@ -237,9 +284,11 @@ impl Server {
         assert_eq!(self.process.wait(WAIT).signal(), Some(libc::SIGKILL));
     }
 
-    pub fn wait_for_exit(mut self, deadline: Duration, diagnostic: &str) -> ExitStatus {
+    pub fn wait_for_exit(mut self, deadline: Duration, diagnostic: Option<&str>) -> ExitStatus {
         let status = self.process.wait(deadline);
-        receive(&self.diagnostics, |line| line.contains(diagnostic));
+        if let Some(diagnostic) = diagnostic {
+            receive(&self.diagnostics, |line| line.contains(diagnostic));
+        }
         status
     }
 

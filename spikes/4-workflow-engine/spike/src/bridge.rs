@@ -110,9 +110,6 @@ fn peer_error(e: reqwest::Error, effect: Effect) -> Error {
     if e.is_connect() {
         return error(Cause::Unavailable, true, Effect::NotApplied);
     }
-    if e.is_decode() {
-        return error(Cause::Invalid, false, effect);
-    }
     error(Cause::Unavailable, true, effect)
 }
 
@@ -168,7 +165,17 @@ impl Embedder for HttpPeer {
             if !response.status().is_success() {
                 return Err(http_status(response.status(), effect));
             }
-            response.json().await.map_err(|e| peer_error(e, effect))
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|_| error(Cause::Unavailable, true, effect))?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                if e.is_eof() {
+                    error(Cause::Unavailable, true, effect)
+                } else {
+                    error(Cause::Invalid, false, effect)
+                }
+            })
         })
     }
 }

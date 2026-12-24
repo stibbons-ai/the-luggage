@@ -527,6 +527,101 @@ fn incompatible_replay_after_indexing_is_not_complete() {
 }
 
 #[test]
+fn truncated_embeddings_recover_without_restart() {
+    for engine in ENGINES {
+        for (name, reply) in [
+            ("length", "Content-Length: 13\r\n\r\n[0.31"),
+            ("chunked", "Transfer-Encoding: chunked\r\n\r\nD\r\n[0.31"),
+            ("close-delimited", "\r\n[0.31"),
+        ] {
+            let peers = Fake::new(Hold::None);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault.db");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let s = Server::start(
+                Path::new(env!("CARGO_BIN_EXE_spike")),
+                &path,
+                engine,
+                listener.local_addr().unwrap(),
+                peers.addr,
+                &["--deadline-ms", "6000"],
+            );
+            s.accepted(&submission(1, &[1]));
+            listener.set_nonblocking(true).unwrap();
+            let mut connection = eventually(WAIT, || match listener.accept() {
+                Ok((socket, _)) => Some(socket),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+                Err(e) => panic!("{e}"),
+            });
+            connection.set_read_timeout(Some(WAIT)).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"1 verbatim first") {
+                let mut byte = [0];
+                connection.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n{reply}"
+            )
+            .unwrap();
+            drop(connection);
+            let recovered = Fake::start(listener, Hold::None);
+            let status = eventually(WAIT, || {
+                let status = s.status(1);
+                assert!(status.failed.is_empty(), "{engine}/{name}: {status:?}");
+                status.complete().then_some(status)
+            });
+            assert_eq!(status.indexed, status.expected, "{engine}/{name}");
+            assert_eq!(recovered.state.embeds.lock().unwrap().len(), 3);
+            complete(&s, &path, &peers, 1, &[1]);
+        }
+    }
+}
+
+#[test]
+fn records_terminal_outcomes_with_closed_stderr() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
+    let engine = "durare";
+    for fault in ["peer", "sqlite"] {
+        let peers = Fake::new(Hold::None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let s = Server::start(
+            binary,
+            &path,
+            engine,
+            peers.addr,
+            peers.addr,
+            &["--fault", "embed.0.before"],
+        );
+        s.accepted(&submission(1, &[1]));
+        s.at("embed.0.before");
+        s.kill();
+        if fault == "peer" {
+            peers.publication_reply(StatusCode::BAD_REQUEST);
+        } else {
+            db(&path)
+                .execute("UPDATE revisions SET original=x'FF' WHERE id=1", [])
+                .unwrap();
+        }
+        let mut child = Server::command(binary, &path, engine, peers.addr, peers.addr, &[])
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let s = Server::wait_until_ready(child, engine, WAIT);
+        eventually(WAIT, || {
+            let status = s.status(1);
+            (status.failed == status.expected && !status.expected.is_empty()).then_some(())
+        });
+        assert!(
+            peers.state.points.lock().unwrap().is_empty(),
+            "{engine}/{fault}"
+        );
+    }
+}
+
+#[test]
 fn failure_commits_survive_kill_without_publication() {
     let b = builds();
     for (engine, unsupported) in [("pipeline", false), ("pipeline", true), ("durare", false)] {
@@ -1519,7 +1614,7 @@ fn durare_exits_when_launch_recovery_cannot_claim() {
         &args,
         Duration::from_secs(40),
     );
-    let status = s.wait_for_exit(Duration::from_secs(15), "recover-on-launch failed");
+    let status = s.wait_for_exit(Duration::from_secs(15), Some("recover-on-launch failed"));
     assert_eq!(status.code(), Some(1), "{status}");
     conn.execute_batch("ROLLBACK").unwrap();
     peers.release();
@@ -1585,7 +1680,10 @@ fn durare_exits_after_exhausting_recovery_claims() {
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     peers.release();
     let start = Instant::now();
-    let status = s.wait_for_exit(Duration::from_secs(90), "recovery claim retries exhausted");
+    let status = s.wait_for_exit(
+        Duration::from_secs(90),
+        Some("recovery claim retries exhausted"),
+    );
     assert_eq!(status.code(), Some(1), "{status}");
     eprintln!(
         "Durare exited under the write lock after {:?}",
@@ -1606,18 +1704,39 @@ fn durare_exits_after_exhausting_recovery_claims() {
 
 #[test]
 fn durare_exits_after_losing_recovery_claim() {
+    lose_recovery_claim(false);
+}
+
+#[test]
+fn durare_exits_after_losing_recovery_claim_with_closed_stderr() {
+    lose_recovery_claim(true);
+}
+
+fn lose_recovery_claim(close_stderr: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db");
     fs::write(path.with_extension("extract.cantopen"), []).unwrap();
     let peers = Fake::new(Hold::None);
-    let s = Server::start(
-        &builds().base,
+    let (binary, rebuilt) = if close_stderr {
+        let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
+        (binary, binary)
+    } else {
+        (&*builds().base, &*builds().rebuilt)
+    };
+    let mut child = Server::command(
+        binary,
         &path,
         "durare",
         peers.addr,
         peers.addr,
         &["--fault", "extract.cantopen"],
-    );
+    )
+    .spawn()
+    .unwrap();
+    if close_stderr {
+        drop(child.stderr.take());
+    }
+    let s = Server::wait_until_ready(child, "durare", WAIT);
     let conn = db(&path);
     // Force a zero-row claim update, not a lost acknowledgement.
     conn.execute_batch(
@@ -1626,19 +1745,92 @@ fn durare_exits_after_losing_recovery_claim() {
     )
     .unwrap();
     let _request = s.send_unacknowledged(&submission(1, &[1]));
-    let status = s.wait_for_exit(WAIT, "recovery generation changed");
+    let status = s.wait_for_exit(
+        WAIT,
+        (!close_stderr).then_some("recovery generation changed"),
+    );
     assert_eq!(status.code(), Some(1), "{status}");
     conn.execute_batch("DROP TRIGGER lose").unwrap();
 
-    let s = Server::start(
-        &builds().rebuilt,
-        &path,
-        "durare",
-        peers.addr,
-        peers.addr,
-        &[],
-    );
+    let s = Server::start(rebuilt, &path, "durare", peers.addr, peers.addr, &[]);
     complete(&s, &path, &peers, 1, &[1]);
+}
+
+#[test]
+fn durare_refuses_start_with_overridden_recovery_identity() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
+    for (key, expected) in [("DBOS__APPVERSION", "luggage-v1"), ("DBOS__VMID", "local")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let peers = Fake::new(Hold::EmbedFirst);
+        let s = Server::start(binary, &path, "durare", peers.addr, peers.addr, &[]);
+        s.accepted(&submission(1, &[1]));
+        peers.embedding_for(1);
+        assert!(s.status(1).indexed.is_empty());
+        s.kill();
+
+        let mut command = Server::command(binary, &path, "durare", peers.addr, peers.addr, &[]);
+        command.env(key, "override");
+        Server::reject_start(
+            command,
+            &format!("{key}: expected {expected}, resolved override"),
+        );
+        peers.release();
+        let s = Server::start(binary, &path, "durare", peers.addr, peers.addr, &[]);
+        complete(&s, &path, &peers, 1, &[1]);
+    }
+}
+
+#[test]
+fn contract_normal_dependencies_stay_runtime_independent() {
+    let out = std::process::Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            "contract",
+            "-e",
+            "normal",
+            "--all-features",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8(out.stdout).unwrap();
+    let allowed = [
+        "contract",
+        "serde",
+        "serde_core",
+        "serde_derive",
+        "proc-macro2",
+        "quote",
+        "syn",
+        "unicode-ident",
+    ];
+    let names = tree
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(names.contains("serde"), "{tree}");
+    let unexpected: Vec<_> = names
+        .into_iter()
+        .filter(|name| !allowed.contains(name))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected contract dependencies: {unexpected:?}"
+    );
 }
 
 #[test]

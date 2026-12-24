@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, io::Write as _};
 use tokio_util::sync::CancellationToken;
 use tracing::{Event, Metadata, Subscriber, field, span};
 
@@ -34,8 +34,8 @@ impl Subscriber for RecoverySignal {
         if message.0.contains("requires explicit recovery")
             || message.0.contains("recover-on-launch failed")
         {
-            eprintln!("{event:?}");
             self.0.cancel();
+            let _ = writeln!(std::io::stderr(), "{event:?}");
         }
     }
 

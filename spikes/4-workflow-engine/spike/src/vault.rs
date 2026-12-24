@@ -2,6 +2,7 @@ use crate::{Fault, PIPELINE_VERSION, error};
 use contract::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,7 +32,7 @@ pub(crate) fn retryable_sqlite(code: i32) -> bool {
 }
 
 fn storage(e: rusqlite::Error) -> Error {
-    eprintln!("SQLite: {e}");
+    let _ = writeln!(std::io::stderr(), "SQLite: {e}");
     let retryable = e
         .sqlite_error()
         .is_some_and(|e| retryable_sqlite(e.extended_code));

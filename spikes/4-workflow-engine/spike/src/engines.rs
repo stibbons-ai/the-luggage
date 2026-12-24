@@ -7,7 +7,10 @@ use crate::{
 use contract::*;
 use durare::{DurableContext, DurableEngine, SqliteProvider, WorkflowOptions, WorkflowQueue};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet, future::Future, io::Write as _, path::Path, pin::Pin, sync::Arc,
+    time::Duration,
+};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -63,7 +66,7 @@ impl Ingestion {
                     if e.cause == Cause::Deadline {
                         fault.sync("peer.deadline");
                     }
-                    eprintln!("upsert: {e}");
+                    let _ = writeln!(std::io::stderr(), "upsert: {e}");
                 })?;
             fault.sync(["upsert.0.after", "upsert.1.after", "upsert.2.after"][i]);
         }
@@ -95,11 +98,14 @@ pub async fn start_durare(
     ingestion: Arc<Ingestion>,
     version: &str,
 ) -> anyhow::Result<DurableEngine> {
+    let app_version = "luggage-v1";
+    let executor_id = "local";
     let mut builder =
         DurableEngine::builder(Arc::new(durare_provider(&ingestion.vault.path).await?));
     if version != "default" {
-        builder.app_version("luggage-v1");
+        builder.app_version(app_version);
     }
+    builder.executor_id(executor_id);
     let patched = version != "unpatched";
     for (queue, workers) in [
         (JOB_QUEUE, SUBMIT_LIMIT),
@@ -128,6 +134,16 @@ pub async fn start_durare(
             durare_publish(ctx, revision, attempt, ingestion.clone(), patched)
         });
     let engine = builder.build().await?;
+    anyhow::ensure!(
+        version == "default" || engine.app_version() == app_version,
+        "DBOS__APPVERSION: expected {app_version}, resolved {}",
+        engine.app_version()
+    );
+    anyhow::ensure!(
+        engine.executor_id() == executor_id,
+        "DBOS__VMID: expected {executor_id}, resolved {}",
+        engine.executor_id()
+    );
     engine.launch().await?;
     Ok(engine)
 }
@@ -183,10 +199,20 @@ fn accept_error(e: durare::Error) -> Error {
 }
 
 fn transaction_error(e: durare::Error) -> durare::Error {
-    if !e.is_tx_conflict()
-        && matches!(&e, durare::Error::Db(sqlx::Error::Database(db))
-            if db.code().and_then(|code| code.parse().ok()).is_some_and(retryable_sqlite))
-    {
+    let environmental = match &e {
+        durare::Error::Db(sqlx::Error::Database(db)) => db
+            .code()
+            .and_then(|code| code.parse().ok())
+            .is_some_and(retryable_sqlite),
+        durare::Error::Db(
+            sqlx::Error::Io(_)
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::WorkerCrashed,
+        ) => true,
+        _ => false,
+    };
+    if environmental && !e.is_tx_conflict() {
         // Leave conflicts to native live retry; other environmental errors need recovery.
         durare::Error::RecoveryRequired(Arc::new(e))
     } else {
@@ -492,6 +518,60 @@ pub async fn pipeline(app: Arc<Ingestion>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn durare_recovers_sqlx_worker_failure_from_transaction_body() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let provider = durare_provider(&path).await.unwrap();
+    let mut builder = DurableEngine::builder(Arc::new(provider));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    builder.register("accept", move |ctx, (): ()| {
+        let interrupted = interrupted.clone();
+        async move {
+            vault_transaction(&ctx, "record", move |tx| {
+                let interrupted = interrupted.clone();
+                Box::pin(async move {
+                    tx.execute("CREATE TABLE accepted(id INTEGER PRIMARY KEY)", &[])
+                        .await?;
+                    tx.execute("INSERT INTO accepted VALUES (1)", &[]).await?;
+                    if !interrupted.swap(true, Ordering::Relaxed) {
+                        return Err(sqlx::Error::WorkerCrashed.into());
+                    }
+                    Ok(())
+                })
+            })
+            .await
+        }
+    });
+    let engine = builder.build().await.unwrap();
+    engine.launch().await.unwrap();
+    let handle = engine
+        .start::<_, ()>("accept", &(), WorkflowOptions::with_id("accept"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = handle.get_status().await.unwrap();
+            match row.status.as_str() {
+                "SUCCESS" => break,
+                "ERROR" => panic!("worker interruption recorded as terminal: {:?}", row.error),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let accepted: i64 = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT id FROM accepted", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(accepted, 1);
+    engine.shutdown(Duration::from_millis(250)).await.unwrap();
 }
 
 #[cfg(test)]
