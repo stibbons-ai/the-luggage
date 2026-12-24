@@ -1,0 +1,150 @@
+{"id":"01a","lang":"en","text":"## Index cutover\nThe active generation pointer moves only after a read-back through the serving process returns the sentinel row. `INDEX_SENTINEL_MISSING` leaves the previous generation active."}
+{"id":"01b","lang":"de","text":"Beim Wiederanlauf nach einem abgebrochenen Indexwechsel genügt das Journal nicht. Der Aufräumer bewahrt beide Generationen bis zur ersten erfolgreichen Suchanfrage."}
+{"id":"01c","lang":"de","text":"Das Umschalten des Testindex wartet nur auf einen erfolgreichen Schreibaufruf. Der Testprozess besitzt keine getrennte Leseschnittstelle."}
+{"id":"01d","lang":"en","text":"The index recovery job may discard the old generation after a checksum passes when running in the disposable fixture environment."}
+{"id":"01e","lang":"en","text":"An index rebuild publishes its candidate only when the query worker can actually fetch the marker record. `INDEX_SENTINEL_MISSING` means building the index and writing metadata did not authorize promotion."}
+{"id":"02a","lang":"en","text":"The export contains labels but deliberately drops `highlight_offsets`; the offsets refer to the unescaped source and become wrong after CSV escaping."}
+{"id":"02b","lang":"de","text":"Ein abgebrochener Export mit `EXPORT_NOT_COMMITTED` hinterlässt die Zieldatei unverändert. Der Ersatz erfolgt erst nach dem Schließen des temporären Geschwisters im gleichen Verzeichnis."}
+{"id":"02c","lang":"en","text":"Failed exports are resumable only on the staging stream, which retains its partial file intentionally. The final file is not a staging stream."}
+{"id":"02d","lang":"de","text":"HTML-Exporte behalten Fundstellen als Zeichenpositionen. Die Positionsliste wird gegen den bereits maskierten Text erzeugt."}
+{"id":"02e","lang":"en","text":"The import preview reports the count of highlight spans but does not check whether they land on the underlying characters."}
+{"id":"03a","lang":"en","text":"After `SWEEP_STARTED`, the retention worker uses the cutoff captured when its scan began. A slow sweep therefore cannot start deleting documents that were eligible for reading when it began."}
+{"id":"03b","lang":"de","text":"`TTL_CLOCK_REVERSED` unterbricht einen Löschlauf, sobald die Systemzeit rückwärts springt. Der nächste geplante Lauf liest eine neue Uhrzeit."}
+{"id":"03c","lang":"de","text":"Die Vorschau der Aufbewahrung berechnet für jede Seite einen aktuellen Stichtag. Sie löscht keine Datensätze."}
+{"id":"03d","lang":"en","text":"A forward clock jump pauses expiration in the sandbox timer tests; the production watchdog handles only reverse jumps."}
+{"id":"03e","lang":"de","text":"Nach einem Zeitsprung aktualisiert die Statusseite sofort die nächste Ausführung. Ein alter Zeitstempel im Bericht ist kein Abbruchgrund."}
+{"id":"04a","lang":"en","text":"The interactive diff reserves one screen row for a fallback message; an unsupported terminal gets plain text, not an empty panel."}
+{"id":"04b","lang":"de","text":"Bei `--no-color` bleiben die Symbole für Hinzufügen und Entfernen im Vergleich stehen. Nur die Escape-Sequenzen entfallen."}
+{"id":"04c","lang":"de","text":"Der Minimalmodus des Vergleichs zeigt das Panel auch bei unbekanntem Terminaltyp. Fehlende Fähigkeiten werden dort nicht erkannt."}
+{"id":"04d","lang":"en","text":"The snapshot test strips both ANSI escapes and change glyphs before comparing the diff text."}
+{"id":"04e","lang":"en","text":"Diff exit status still distinguishes changes from an empty patch, independent of formatter settings."}
+{"id":"05a","lang":"en","text":"The file watcher treats `WATCH_RESCAN` as loss of history and reconciles the whole directory. Waiting for the next event leaves removals invisible."}
+{"id":"05b","lang":"de","text":"Die Dateisuche ignoriert symbolische Verweise auf Verzeichnisse, nimmt aber Verweise auf reguläre Dateien auf. So kann eine Schleife den Startscan nicht blockieren."}
+{"id":"05c","lang":"de","text":"Der Ereignispuffer löst bei voller Warteschlange eine kurze Sammelpause aus. Das ist normaler Rückstau, kein Verlust früherer Ereignisse."}
+{"id":"05d","lang":"en","text":"The backup walker follows directory links under the root and avoids cycles by remembering inode numbers. It has different traversal rules from file discovery."}
+{"id":"05e","lang":"de","text":"Die Vorschau einer Projektdatei dereferenziert nur den explizit geöffneten Eintrag. Ein Startscan findet hier nicht statt."}
+{"id":"06a","lang":"en","text":"Reject a duplicate heading slug at load time instead of attaching both help sections to the first anchor. The error quotes the two heading labels."}
+{"id":"06b","lang":"de","text":"Bei `--anchors=stable` zählen gelöschte Überschriften weiterhin als vergebene Kennungen. Eingehende Links sollen nicht plötzlich auf einen neuen Abschnitt zeigen."}
+{"id":"06c","lang":"de","text":"Der Hilfetextgenerator hängt bei doppelten Überschriften eine Zahl an. Die Ladeprüfung für bereits erzeugte Dokumente läuft danach."}
+{"id":"06d","lang":"en","text":"In scratch help mode, deleted heading identifiers can be reassigned. Links to previous previews are explicitly unsupported."}
+{"id":"06e","lang":"en","text":"A missing internal help target is printed in the build report but does not stop loading the manual."}
+{"id":"07a","lang":"en","text":"For replay, `cursor_after` refers to the last acknowledged frame and is exclusive. The current frame reappears if its acknowledgement never reached the publisher."}
+{"id":"07b","lang":"de","text":"Der Wiederholungsmodus beendet eine Sitzung nach dem dritten falschen Format. Ein korrektes Paket setzt den Fehlerzähler zurück."}
+{"id":"07c","lang":"de","text":"Die Stichprobe startet bei der angegebenen Position einschließlich dieses Eintrags. Für die Zustellung gelten andere Regeln."}
+{"id":"07d","lang":"en","text":"The live frame reader disconnects on the first invalid frame. It has no consecutive-failure allowance."}
+{"id":"07e","lang":"de","text":"Bei einer Anfrage nach Historie wird ein kaputtes Paket übersprungen und im Ergebnis als Lücke markiert. Der Import wird nicht beendet."}
+{"id":"08a","lang":"en","text":"Free-space admission for compaction reserves room for a second copy of the largest segment. Merely checking today's data size missed the peak during the swap."}
+{"id":"08b","lang":"de","text":"`COMPACT_QUIET` schaltet die Fortschrittsanzeige ab, nicht die Warnung vor abgebrochener Verdichtung. Der Warnkanal bleibt für Skripte nutzbar."}
+{"id":"08c","lang":"de","text":"Die Vorschau der Verdichtung meldet nur Platz für den erwarteten Gewinn. Sie legt keine zweite Kopie des größten Segments an."}
+{"id":"08d","lang":"en","text":"The offline compaction demo suppresses every message when run in fixture mode, including failure diagnostics."}
+{"id":"08e","lang":"en","text":"Background compaction skips immutable segments that already match the target encoding. No copy is made for those segments."}
+{"id":"09a","lang":"en","text":"The `--explain-route` flag prints the final rule and the rejected alternatives but never opens the destination vault. It is safe before any write is approved."}
+{"id":"09b","lang":"de","text":"Bei gleichem Gewicht gewinnt die enger gefasste Ingestion Route. Eine breitere Regel gewinnt erst, wenn die Gewichte verschieden sind und ihres höher ist."}
+{"id":"09c","lang":"de","text":"Die Vorschau des Importziels versucht eine Verbindung, damit ein fehlendes Ziel schon in der Maske auffällt."}
+{"id":"09d","lang":"en","text":"Presentation rules break equal weights by declaration order. The import router is independent of that sorted display."}
+{"id":"09e","lang":"en","text":"The route editor validates the syntax of every branch before it writes the new configuration, even if a branch currently never matches."}
+{"id":"10a","lang":"en","text":"When the packing worker restarts, it discards a compressed block whose footer is absent and reads those records again from the append-only source."}
+{"id":"10b","lang":"de","text":"`PACK_DICTIONARY_BAD` zeigt einen unlesbaren Kompressionswortschatz an. Der Prüfer darf diesen Fehler nicht als leeren Block melden."}
+{"id":"10c","lang":"de","text":"Der Diagnosemodus liest einen Block ohne Abschlussmarke bis zum letzten erkennbaren Eintrag. Das so gewonnene Material wird nicht gespeichert."}
+{"id":"10d","lang":"en","text":"Archive probes report an empty block only when decoding succeeds and the resulting record list has no entries."}
+{"id":"10e","lang":"en","text":"Packing clips no records to fit an output block. One oversized record gets its own block even if the preferred block size is exceeded."}
+{"id":"11a","lang":"en","text":"`STAT_SAMPLE_SKIPPED` means the histogram was left alone because the backend has not reported its unit yet. It does not insert a value of zero."}
+{"id":"11b","lang":"de","text":"Die Anzeige der Latenz sortiert Rohmessungen vor dem Runden. Sonst können zwei unterschiedliche Läufe fälschlich gleich gut aussehen."}
+{"id":"11c","lang":"de","text":"Das Diagramm zeichnet für ausgefallene Messungen eine Null ein. Diese Darstellung verändert die gespeicherte Verteilung nicht."}
+{"id":"11d","lang":"en","text":"The latency legend sorts its rounded labels lexically; it does not rank the underlying runs."}
+{"id":"11e","lang":"en","text":"The memory dashboard switches from microseconds to milliseconds at rendering only. Exported measurements are always stored in nanoseconds."}
+{"id":"12a","lang":"en","text":"External spellchecking starts only after the editor has saved once. Until then the path could refer to a stale document from another editor window."}
+{"id":"12b","lang":"de","text":"`SPELL_WORD_LIMIT` bricht die Kontrolle an der letzten ganzen Zeile ab. Die danach folgenden Zeilen werden als nicht geprüft markiert."}
+{"id":"12c","lang":"de","text":"Die eingebaute Rechtschreibprüfung läuft direkt im ungespeicherten Puffer. Sie startet kein externes Programm."}
+{"id":"12d","lang":"en","text":"The spellcheck preview stops exactly at its byte cap, which can land in the middle of a line. It does not write annotations."}
+{"id":"12e","lang":"en","text":"Spelling suggestions in a fenced code block appear only after enabling the language-specific dictionary for that fence."}
+{"id":"13a","lang":"en","text":"On `LEASE_FENCE_STALE`, the old worker exits rather than renewing. Renewing with the stale generation could mask the fact that another worker owns the queue."}
+{"id":"13b","lang":"de","text":"Der Leerlaufzähler einer Arbeitssperre beginnt beim letzten vollständig erledigten Auftrag, nicht beim letzten Lebenszeichen des Arbeiters."}
+{"id":"13c","lang":"de","text":"Bei einem vorübergehenden Verbindungsfehler wartet der Arbeiter und versucht dieselbe Verlängerung erneut. Das gilt nicht für eine abgelöste Sperre."}
+{"id":"13d","lang":"en","text":"In the dashboard, worker inactivity is counted from its latest heartbeat. That display does not control lease expiration."}
+{"id":"13e","lang":"en","text":"Queue shutdown rejects new claims immediately but lets the current owner report completion until its lease expires."}
+{"id":"14a","lang":"en","text":"The annotation importer matches a heading by the text plus its sibling ordinal. Identical headings under one parent are intentionally legal here."}
+{"id":"14b","lang":"de","text":"`NOTE_MARGIN_FULL` steht für ein Platzproblem in der gedruckten Seitenleiste. Die Anmerkung wandert als Fußnote an das Ende der Seite."}
+{"id":"14c","lang":"de","text":"Die Seitenvorschau rennt nur den ersten Texttreffer einer Überschrift an, selbst wenn der zweite gleich heißt. Beim Import ist diese Abkürzung verboten."}
+{"id":"14d","lang":"en","text":"The draft renderer omits margin notes that will not fit. It has no pagination or end-of-page area."}
+{"id":"14e","lang":"en","text":"An annotation that spans two sentences is ordered by its starting line, even when the end is on another page."}
+{"id":"15a","lang":"en","text":"`PREVIEW_ETAG` changes when line endings change, even if the rendered document looks identical. Clients use it for the original bytes, not for layout caching."}
+{"id":"15b","lang":"de","text":"Ein veraltetes Vorschaubild bleibt sichtbar, solange die Neuberechnung läuft. Ein Hinweis nennt es zwischengespeichert, bis der Ersatz fertig ist."}
+{"id":"15c","lang":"de","text":"Die Kennung der Druckansicht berücksichtigt normalisierte Zeilenenden. Gleiches Rendering kann denselben Layoutcache verwenden."}
+{"id":"15d","lang":"en","text":"The comparison pane blanks its image while rendering a replacement. Showing a prior rendering there would imply that it matches the new selection."}
+{"id":"15e","lang":"en","text":"The thumbnail service reuses a completed image for repeated requests with the same viewport and scale."}
+{"id":"16a","lang":"en","text":"The loader normalizes repeated separators after splitting a scope but before comparing it to the allowlist. It does not normalize the stored spelling shown in reports."}
+{"id":"16b","lang":"de","text":"`SCOPE_PART_EMPTY` meldet ein leeres Segment am Anfang eines Geltungsbereichs. Wiederholte Trennzeichen mitten im Ausdruck werden anders behandelt."}
+{"id":"16c","lang":"de","text":"Der Berichtsfilter vergleicht den sichtbaren Originaltext einer Bereichsangabe. Beim Zulassen einer Anfrage zählt dieser Text nicht."}
+{"id":"16d","lang":"en","text":"The optional path parser accepts a leading separator as the root of a filesystem path. It is not the scope identifier parser."}
+{"id":"16e","lang":"en","text":"The namespace field is case-sensitive on all platforms, including platforms where file paths are not."}
+{"id":"17a","lang":"en","text":"The `--quiet-retry` switch hides successive attempts but still emits the first failure and the final outcome. It is intended for build logs with many transient retries."}
+{"id":"17b","lang":"de","text":"Bei Schreibwiederholungen wird die Pause erst nach einer bestätigten Antwort zurückgesetzt. Eine offene Verbindung allein gilt nicht als Erfolg."}
+{"id":"17c","lang":"de","text":"Im Protokollmodus ohne Diagnostik erscheinen weder Zwischenschritte noch der erste Fehler. Nur der Exitwert signalisiert den Ausgang."}
+{"id":"17d","lang":"en","text":"The connection retry resets its delay on a successful connection. This says nothing about whether a particular write was confirmed."}
+{"id":"17e","lang":"en","text":"Read retries use a fixed delay for test stability when the fake clock is enabled."}
+{"id":"18a","lang":"en","text":"The table generator escapes a literal pipe before applying width calculations. Counting characters first makes the next cells drift in the emitted Markdown."}
+{"id":"18b","lang":"de","text":"`TABLE_ROW_SPAN` führt bei Textausgabe zur Wiederholung des Werts in jeder betroffenen Zeile. Nur die HTML-Ausgabe fasst diese Zellen zusammen."}
+{"id":"18c","lang":"de","text":"Die CSV-Ausgabe behandelt senkrechte Striche wie gewöhnliche Zeichen. Dort gibt es keine Ausrichtung nach Zellenbreite."}
+{"id":"18d","lang":"en","text":"PDF tables draw one cell across adjoining rows. The plain formatter cannot represent that shared vertical space."}
+{"id":"18e","lang":"en","text":"The Markdown formatter retains empty cells between separators. It drops a final row only when it has no cells at all."}
+{"id":"19a","lang":"en","text":"`BUNDLE_ORDER_LOCKED` means a pending review captured the member order. To rearrange the members, discard that review and request another."}
+{"id":"19b","lang":"de","text":"Beim Entpacken werden optionale Einträge erst nach dem Pflichtteil gelesen. Ein Fehler im Pflichtteil darf keine teilweise sichtbare Ausgabe erzeugen."}
+{"id":"19c","lang":"de","text":"Im reinen Entwurf kann die Reihenfolge der Paketmitglieder neu sortiert werden. Die Vorschau des Entwurfs löst keine Prüfung aus."}
+{"id":"19d","lang":"en","text":"The manifest browser lists optional items first to save scrolling. Listing them does not begin extraction."}
+{"id":"19e","lang":"en","text":"A bundle's archived timestamp is for display only. Repacking identical members need not preserve that time."}
+{"id":"20a","lang":"en","text":"The scheduler coalesces overlapping requests for the same report but keeps their subscribers separate. Cancelling one caller does not cancel the underlying work if someone else is waiting."}
+{"id":"20b","lang":"de","text":"`REPORT_SUPERSEDED` trifft nur wartende Aufträge für denselben Zeitraum. Ein bereits begonnener Bericht wird immer zu Ende gerechnet."}
+{"id":"20c","lang":"de","text":"Für die interaktive Vorschau stoppt eine abgebrochene Anfrage auch die Berechnung. Diese Ansicht teilt ihre Arbeit nicht."}
+{"id":"20d","lang":"en","text":"A new report interrupts a running calculation in the developer preview. Production only replaces work that is still in the queue."}
+{"id":"20e","lang":"en","text":"Reports for different ranges are isolated in the request map even if they happen to have identical current contents."}
+{"id":"21a","lang":"en","text":"`LINE_END_REQUIRED` means the tailer has seen text with no terminating newline. It leaves those bytes for the next pass instead of emitting half a record."}
+{"id":"21b","lang":"de","text":"Wird eine mitgelesene Datei umbenannt, verfolgt der Leser zuerst den offenen Deskriptor bis zum Ende. Die neue Datei am alten Pfad kommt erst danach dran."}
+{"id":"21c","lang":"de","text":"Einmalige Dateianzeige zeigt auch die unvollständige letzte Zeile an. Sie speichert keinen Fortschritt für einen Folgelauf."}
+{"id":"21d","lang":"en","text":"The seek helper reopens by current pathname immediately. It never follows the old handle across rotation."}
+{"id":"21e","lang":"en","text":"A tailer launched in historical mode begins at the start; live mode starts at the end of the last complete line."}
+{"id":"22a","lang":"en","text":"On a conflicted setting, the resolver retains the origin of both values in the diagnostic. Showing only the winner hid a misplaced override."}
+{"id":"22b","lang":"de","text":"`CONFIG_RESET_VALUE` ist ein ausdrückliches Zurücksetzen auf den eingebauten Wert, nicht das Entfernen des Eintrags aus der obersten Datei."}
+{"id":"22c","lang":"de","text":"Die kurze Statusansicht zeigt nur die Quelle des wirksamen Werts. Der Konfliktbericht hat einen anderen Zweck."}
+{"id":"22d","lang":"en","text":"Deleting a line in the user settings exposes the value below it rather than necessarily returning to a built-in value."}
+{"id":"22e","lang":"en","text":"A config overlay without a section header contributes no values. Its existence alone does not mask the lower layers."}
+{"id":"23a","lang":"en","text":"`SCAN_SYMLINK_LIMIT` records an overlong chain as one incomplete source. Other discoveries in the same scan remain eligible for ingestion."}
+{"id":"23b","lang":"de","text":"Die Scanzusammenfassung rechnet Ausschlüsse und ignorierte Duplikate getrennt ab. Letztere sind bereits bekannt und kein Hinweis auf eine Regel."}
+{"id":"23c","lang":"de","text":"Der Verweisprüfer stoppt die gesamte Prüfung beim ersten zyklischen Pfad. Er bereitet keine Aufnahme von Quellen vor."}
+{"id":"23d","lang":"en","text":"The compact badge presents a single combined number for all skipped files. The scan report keeps more detail than the badge."}
+{"id":"23e","lang":"en","text":"Scanning a directory includes its hidden ordinary entries unless a rule excludes them. The file-picker default does not carry over."}
+{"id":"24a","lang":"en","text":"The dry run of a deletion plan enumerates active memories and leaves their source revisions untouched. It does not reserve deletion rights for a later execution."}
+{"id":"24b","lang":"de","text":"`PLAN_GENERATION_CHANGED` erzwingt eine neue Vorschau, falls sich inzwischen eine betroffene Quelle geändert hat. Eine alte Bestätigung reicht dann nicht."}
+{"id":"24c","lang":"de","text":"In der Administrationsansicht für Testdaten räumt eine Vorschau alte Quellen auf. Für echte Löschpläne ist die Vorschau schreibfrei."}
+{"id":"24d","lang":"en","text":"Changing an unrelated source after approval does not invalidate a deletion plan. Only affected data can stale the preview."}
+{"id":"24e","lang":"en","text":"A deletion plan leaves tag suggestions alone. It addresses memories, facts and their eligible sources, not collection labels."}
+{"id":"25a","lang":"en","text":"`RECALL_CUT_AT_ITEM` is emitted when a result would cross the context budget. Recall omits the whole item rather than returning a clipped sentence."}
+{"id":"25b","lang":"de","text":"Die Startübersicht zählt ihre Abschnittstitel zum verfügbaren Platz. Beim Testszenario mit leeren Abschnitten kann deshalb ein späterer Treffer fehlen."}
+{"id":"25c","lang":"de","text":"Die Suchvorschau kürzt einzelne Treffer mitten im Satz, damit die Platzhalterzeile nicht umbricht. Das ist keine Antwort der Startübersicht."}
+{"id":"25d","lang":"en","text":"A search response's outer header rides outside its item envelope in the debug renderer. The session-start context uses a different packing routine."}
+{"id":"25e","lang":"en","text":"The context meter on the startup mock counts only example rows, leaving out the group captions. The live startup view uses its own accounting."}
+{"id":"26a","lang":"en","text":"Text chunking preserves the code fence with its contents when the block fits. A fence marker isolated from the example made the embedding unhelpful."}
+{"id":"26b","lang":"de","text":"`CHUNK_SINGLE_BLOCK` markiert einen unteilbaren Absatz ohne sinnvolle Schnittstelle. Der Lauf meldet die Stelle und darf den Text nicht unbemerkt kürzen."}
+{"id":"26c","lang":"de","text":"Die Zeilenvorschau bricht Codebeispiele unabhängig von Markdown-Grenzen um. Sie erzeugt keine Einbettung."}
+{"id":"26d","lang":"en","text":"The packing stress tool slices excessive inputs into fixed windows, even within prose. The ordinary chunker avoids those forced boundaries."}
+{"id":"26e","lang":"en","text":"A code fence with no closing marker belongs to the final section. The parser does not manufacture extra bytes to close it."}
+{"id":"27a","lang":"en","text":"`FACT_WINDOW_OPEN` denotes a fact with a known start but no known finish. It does not claim that the fact remains true today."}
+{"id":"27b","lang":"de","text":"Die Historienansicht zeigt Widerrufe nach ihrem Erfassungszeitpunkt. Für die Frage, wann ein Sachverhalt zutraf, zählt dagegen sein Gültigkeitsintervall."}
+{"id":"27c","lang":"de","text":"Die Kurzansicht setzt bei einem aktuellen Eintrag ein Häkchen. Ein unbekanntes Ende setzt dieses Häkchen nicht automatisch."}
+{"id":"27d","lang":"en","text":"The truth-at-date view is ordered by start of validity. It does not reconstruct the order in which changes were written to the vault."}
+{"id":"27e","lang":"en","text":"A correction retains the older fact in the audit view even if the corrected time range entirely replaces the earlier one."}
+{"id":"28a","lang":"en","text":"For a migration, the original directory stays read-only and the new directory becomes writable at activation. Rolling back points the application at the unchanged original."}
+{"id":"28b","lang":"de","text":"`MIGRATE_BARRIER` erzwingt, dass auch ein pausierter Hintergrundauftrag sein Ende meldet, bevor die Übernahme beginnen darf."}
+{"id":"28c","lang":"de","text":"Der Kopierprobelauf schreibt absichtlich keine Markierung. Er kann keinen neuen Datensatz zur aktiven Arbeitskopie erklären."}
+{"id":"28d","lang":"en","text":"A metadata migration of a disposable fixture ignores suspended test tasks. The production transition waits for its workers."}
+{"id":"28e","lang":"en","text":"The migration size estimator checks the destination volume independently from the storage location of the existing data."}
+{"id":"29a","lang":"en","text":"`FILTER_GROUP_EMPTY` rejects a group containing no clauses. An empty ungrouped filter still means all results."}
+{"id":"29b","lang":"de","text":"Eine negative Markierung beschränkt nur die gerade bearbeitete Gruppe. Andere Gruppen können denselben Eintrag weiterhin als Alternative anbieten."}
+{"id":"29c","lang":"de","text":"Eine leere Suchleiste zeigt alle Einträge des aktiven Vaults. In der erweiterten Abfrage gelten strengere Regeln für Klammergruppen."}
+{"id":"29d","lang":"en","text":"The page-level exclude switch applies before any alternative groups are evaluated. A negative clause inside a group does not do that."}
+{"id":"29e","lang":"en","text":"Group ordering in the filter editor has no effect on the result, though unsaved ordering is preserved when a draft is reopened."}
+{"id":"30a","lang":"en","text":"The bulk tag edit preview puts unchanged memories in a separate count. Applying it does not touch their revision timestamps."}
+{"id":"30b","lang":"de","text":"`TAG_ALIAS_LOOP` verhindert das Speichern einer Umbenennung, die über mehrere Verweise wieder beim Ausgangslabel landet."}
+{"id":"30c","lang":"de","text":"Der Einzel-Editor aktualisiert den Änderungszeitpunkt bei jedem Speichern, auch wenn keine Markierung hinzugekommen ist."}
+{"id":"30d","lang":"en","text":"The tag suggestion browser collapses mutually similar labels for display. It does not create alias links or save a rename."}
+{"id":"30e","lang":"en","text":"Bringing up the bulk edit panel does not count memories outside the selected collection, even when they share the same tag."}

@@ -1,0 +1,120 @@
+{"id":"01x","category":"exact_term","lang":"en","text":"What does INDEX_SENTINEL_MISSING say still has to work before we can switch indexes?","relevant":["01a","01e"]}
+{"id":"01p","category":"paraphrase","lang":"de","text":"Wann darf beim Neustart nach missglückter Umstellung einer der Suchbestände weg?","relevant":["01b"]}
+{"id":"01g","category":"de_to_en","lang":"de","text":"Reicht es bei der Umstellung der Suche, dass der neue Bestand geschrieben wurde, oder muss die Auslieferung einen Nachweis liefern?","relevant":["01a","01e"]}
+{"id":"01e","category":"en_to_de","lang":"en","text":"What keeps cleanup from dropping either copy when the switchover dies halfway?","relevant":["01b"]}
+{"id":"02x","category":"exact_term","lang":"de","text":"Was bedeutet EXPORT_NOT_COMMITTED für die bisherige Zieldatei?","relevant":["02b"]}
+{"id":"02p","category":"paraphrase","lang":"en","text":"Why don't outbound spreadsheets tell us where the emphasized text was?","relevant":["02a"]}
+{"id":"02g","category":"de_to_en","lang":"de","text":"Wieso fehlen in der heruntergeladenen Tabelle die Zeichenpositionen der Markierungen?","relevant":["02a"]}
+{"id":"02e","category":"en_to_de","lang":"en","text":"If output generation is interrupted, when is the old download replaced?","relevant":["02b"]}
+{"id":"03x","category":"exact_term","lang":"en","text":"Can the retention cutoff change after SWEEP_STARTED?","relevant":["03a"]}
+{"id":"03p","category":"paraphrase","lang":"de","text":"Was macht die Bereinigung, wenn die Uhr plötzlich eine frühere Zeit anzeigt?","relevant":["03b"]}
+{"id":"03g","category":"de_to_en","lang":"de","text":"Kann ein stundenlanger alter Löschjob inzwischen neu abgelaufene Einträge mitnehmen?","relevant":["03a"]}
+{"id":"03e","category":"en_to_de","lang":"en","text":"Does expiration keep running if a timestamp arrives earlier than the previous reading?","relevant":["03b"]}
+{"id":"04x","category":"exact_term","lang":"de","text":"Bleiben Plus und Minus im Vergleich bei --no-color erhalten?","relevant":["04b"]}
+{"id":"04p","category":"paraphrase","lang":"en","text":"How can I still see the changes on a console the interactive viewer doesn't know?","relevant":["04a"]}
+{"id":"04g","category":"de_to_en","lang":"de","text":"Sehe ich den Unterschied noch auf einer Konsole ohne passende Darstellungsfunktionen?","relevant":["04a"]}
+{"id":"04e","category":"en_to_de","lang":"en","text":"Will additions and removals have their own markers if I turn styling off?","relevant":["04b"]}
+{"id":"05x","category":"exact_term","lang":"en","text":"How does WATCH_RESCAN recover from dropped filesystem events?","relevant":["05a"]}
+{"id":"05p","category":"paraphrase","lang":"de","text":"Warum kann eine kreisförmige Abkürzung beim Ermitteln der Dateien nicht zum Hänger führen?","relevant":["05b"]}
+{"id":"05g","category":"de_to_en","lang":"de","text":"Wie findet die Beobachtung gelöschte Dateien wieder, wenn Benachrichtigungen verschwunden sind?","relevant":["05a"]}
+{"id":"05e","category":"en_to_de","lang":"en","text":"Does initial file discovery traverse shortcuts into folders, or only include ones pointing at files?","relevant":["05b"]}
+{"id":"06x","category":"exact_term","lang":"de","text":"Kann --anchors=stable eine entfernte Zielkennung wiederverwenden?","relevant":["06b"]}
+{"id":"06p","category":"paraphrase","lang":"en","text":"Does opening the help manual stop when two headings would jump to the same location?","relevant":["06a"]}
+{"id":"06g","category":"de_to_en","lang":"de","text":"Was meldet das Laden der Hilfe, wenn zwei Überschriften auf dieselbe Sprungmarke fallen?","relevant":["06a"]}
+{"id":"06e","category":"en_to_de","lang":"en","text":"What stops a bookmarked section from leading to unrelated content after deletion?","relevant":["06b"]}
+{"id":"07x","category":"exact_term","lang":"en","text":"Is the frame recorded in cursor_after sent again during replay?","relevant":["07a"]}
+{"id":"07p","category":"paraphrase","lang":"de","text":"Wie viele unlesbare Nachrichten hintereinander dürfen beim Nachspielen ankommen, bevor Schluss ist?","relevant":["07b"]}
+{"id":"07g","category":"de_to_en","lang":"de","text":"Taucht eine bereits bestätigte Nachricht beim erneuten Abruf noch einmal auf?","relevant":["07a"]}
+{"id":"07e","category":"en_to_de","lang":"en","text":"During playback, does one well-formed record clear the streak of corrupt records?","relevant":["07b"]}
+{"id":"08x","category":"exact_term","lang":"de","text":"Unterdrückt COMPACT_QUIET auch Hinweise zum Fehlschlag?","relevant":["08b"]}
+{"id":"08p","category":"paraphrase","lang":"en","text":"How much scratch storage does the rewrite check before it starts replacing files?","relevant":["08a"]}
+{"id":"08g","category":"de_to_en","lang":"de","text":"Welchen zusätzlichen Plattenbedarf prüft der Lauf, bevor er gespeicherte Teile verdichtet?","relevant":["08a"]}
+{"id":"08e","category":"en_to_de","lang":"en","text":"Will the segment rewrite still tell scripts about a failure with progress hidden?","relevant":["08b"]}
+{"id":"09x","category":"exact_term","lang":"en","text":"Does --explain-route connect to the target or just show how it was picked?","relevant":["09a"]}
+{"id":"09p","category":"paraphrase","lang":"de","text":"Welche Zuweisung setzt sich beim Import durch, wenn die Priorität identisch ist?","relevant":["09b"]}
+{"id":"09g","category":"de_to_en","lang":"de","text":"Kann ich den Grund für die Zielauswahl ausgeben lassen, ohne den gewählten Speicher überhaupt zu berühren?","relevant":["09a"]}
+{"id":"09e","category":"en_to_de","lang":"en","text":"For equally ranked ingestion choices, which match is preferred?","relevant":["09b"]}
+{"id":"10x","category":"exact_term","lang":"de","text":"Darf PACK_DICTIONARY_BAD als Block ohne Datensätze gezählt werden?","relevant":["10b"]}
+{"id":"10p","category":"paraphrase","lang":"en","text":"What happens to partly written packed data on the next launch?","relevant":["10a"]}
+{"id":"10g","category":"de_to_en","lang":"de","text":"Woher stammen nach einem Neustart die Einträge eines unvollständig geschriebenen Archivs?","relevant":["10a"]}
+{"id":"10e","category":"en_to_de","lang":"en","text":"Does an unreadable decompression dictionary count as a successful read of zero entries?","relevant":["10b","10d"]}
+{"id":"11x","category":"exact_term","lang":"en","text":"Does STAT_SAMPLE_SKIPPED add a zero to the timing distribution?","relevant":["11a"]}
+{"id":"11p","category":"paraphrase","lang":"de","text":"Wird die Reihenfolge der Laufzeiten aus den verkürzten Zahlen oder den ursprünglichen Werten bestimmt?","relevant":["11b"]}
+{"id":"11g","category":"de_to_en","lang":"de","text":"Wie behandelt die Statistik eine Beobachtung, wenn der Dienst noch nicht gesagt hat, in welcher Einheit er liefert?","relevant":["11a"]}
+{"id":"11e","category":"en_to_de","lang":"en","text":"Can formatting the durations cause the ranking to treat two genuinely different timings as tied?","relevant":["11b"]}
+{"id":"12x","category":"exact_term","lang":"de","text":"Markiert SPELL_WORD_LIMIT die Zeilen nach dem Abbruch als ungeprüft?","relevant":["12b"]}
+{"id":"12p","category":"paraphrase","lang":"en","text":"What has to happen before the separately launched spelling tool can look at a fresh editor buffer?","relevant":["12a"]}
+{"id":"12g","category":"de_to_en","lang":"de","text":"Warum wartet das separate Korrekturprogramm, bis das neue Dokument mindestens einmal auf Platte steht?","relevant":["12a"]}
+{"id":"12e","category":"en_to_de","lang":"en","text":"When proofreading hits the input cap, is the remainder visibly unverified, and where does the checker stop?","relevant":["12b"]}
+{"id":"13x","category":"exact_term","lang":"en","text":"Does the queue worker attempt renewal on LEASE_FENCE_STALE?","relevant":["13a"]}
+{"id":"13p","category":"paraphrase","lang":"de","text":"Hält ein Ping ohne abgeschlossene Arbeit den Inaktivitätszähler der Besitzberechtigung frisch?","relevant":["13b"]}
+{"id":"13g","category":"de_to_en","lang":"de","text":"Was soll der bisherige Auftragnehmer tun, wenn die Zuständigkeit an eine andere Instanz gegangen ist?","relevant":["13a"]}
+{"id":"13e","category":"en_to_de","lang":"en","text":"For the claim idle timer, does the clock start from a keepalive or when work was last finished?","relevant":["13b"]}
+{"id":"14x","category":"exact_term","lang":"de","text":"Wohin wird bei NOTE_MARGIN_FULL ausgewichen?","relevant":["14b"]}
+{"id":"14p","category":"paraphrase","lang":"en","text":"How can an imported note attach to the second of two sections with the same label?","relevant":["14a"]}
+{"id":"14g","category":"de_to_en","lang":"de","text":"Wie ordnet das Einlesen eine Notiz der richtigen von zwei namensgleichen Überschriften zu?","relevant":["14a"]}
+{"id":"14e","category":"en_to_de","lang":"en","text":"Where does the printed comment go if there's no room beside the body?","relevant":["14b"]}
+{"id":"15x","category":"exact_term","lang":"en","text":"Should PREVIEW_ETAG change when only the newline convention changes?","relevant":["15a"]}
+{"id":"15p","category":"paraphrase","lang":"de","text":"Wird die alte Grafik leergeräumt, während die frische Vorschau gerendert wird?","relevant":["15b"]}
+{"id":"15g","category":"de_to_en","lang":"de","text":"Reagiert die Kennung auf einen Wechsel zwischen LF und CRLF selbst bei gleichem Bild?","relevant":["15a","15c"]}
+{"id":"15e","category":"en_to_de","lang":"en","text":"What does the preview show while generating a fresh picture?","relevant":["15b"]}
+{"id":"16x","category":"exact_term","lang":"de","text":"Führt ein führendes Trennzeichen zu SCOPE_PART_EMPTY?","relevant":["16b"]}
+{"id":"16p","category":"paraphrase","lang":"en","text":"Do doubled dividers affect permission matching, and does the user still see the original string?","relevant":["16a"]}
+{"id":"16g","category":"de_to_en","lang":"de","text":"Werden doppelte Trenner beim Freigabevergleich gleich behandelt, aber in der Ausgabe unverändert gelassen?","relevant":["16a"]}
+{"id":"16e","category":"en_to_de","lang":"en","text":"May the identifier start with its delimiter the way an absolute filename does?","relevant":["16b"]}
+{"id":"17x","category":"exact_term","lang":"en","text":"What does --quiet-retry still print after a failed attempt?","relevant":["17a"]}
+{"id":"17p","category":"paraphrase","lang":"de","text":"Genügt ein Verbindungsaufbau, damit der nächste Anlauf zum Speichern wieder ohne die längere Wartezeit startet?","relevant":["17b"]}
+{"id":"17g","category":"de_to_en","lang":"de","text":"Welche Meldungen bleiben sichtbar, wenn Wiederholungen im Buildprotokoll ausgeblendet sind?","relevant":["17a"]}
+{"id":"17e","category":"en_to_de","lang":"en","text":"What response, beyond getting a socket back, clears write backoff?","relevant":["17b"]}
+{"id":"18x","category":"exact_term","lang":"de","text":"Wie erscheint TABLE_ROW_SPAN im Textformat?","relevant":["18b"]}
+{"id":"18p","category":"paraphrase","lang":"en","text":"Why did a vertical bar typed as content push the following Markdown columns out of alignment?","relevant":["18a"]}
+{"id":"18g","category":"de_to_en","lang":"de","text":"Wann wird ein senkrechter Strich maskiert, damit die folgende Tabellenspalte nicht verrutscht?","relevant":["18a"]}
+{"id":"18e","category":"en_to_de","lang":"en","text":"How does the text view represent one value associated with several successive records?","relevant":["18b"]}
+{"id":"19x","category":"exact_term","lang":"en","text":"After BUNDLE_ORDER_LOCKED, what do I have to do before moving a member?","relevant":["19a"]}
+{"id":"19p","category":"paraphrase","lang":"de","text":"Können Zusatzdateien schon erscheinen, obwohl das Auslesen des obligatorischen Inhalts fehlgeschlagen ist?","relevant":["19b"]}
+{"id":"19g","category":"de_to_en","lang":"de","text":"Was muss ich mit der laufenden Prüfung machen, wenn ich die Elemente im Paket umsortieren will?","relevant":["19a"]}
+{"id":"19e","category":"en_to_de","lang":"en","text":"May the extractor expose extras if the mandatory portion could not be decoded?","relevant":["19b"]}
+{"id":"20x","category":"exact_term","lang":"de","text":"Gilt REPORT_SUPERSEDED auch nach Beginn der Berechnung?","relevant":["20b"]}
+{"id":"20p","category":"paraphrase","lang":"en","text":"If my copy of a shared analytics request is withdrawn, does the other caller still get theirs?","relevant":["20a"]}
+{"id":"20g","category":"de_to_en","lang":"de","text":"Wird die Auswertung für alle gestoppt, wenn nur einer von mehreren Anfragenden absagt?","relevant":["20a"]}
+{"id":"20e","category":"en_to_de","lang":"en","text":"Can a duplicate period request replace an analysis already in progress?","relevant":["20b","20d"]}
+{"id":"21x","category":"exact_term","lang":"en","text":"Does LINE_END_REQUIRED consume the unfinished record?","relevant":["21a"]}
+{"id":"21p","category":"paraphrase","lang":"de","text":"In welcher Reihenfolge wird beim Rotieren einer Protokolldatei weitergelesen?","relevant":["21b"]}
+{"id":"21g","category":"de_to_en","lang":"de","text":"Hebt der fortlaufende Leser ein Satzstück ohne abschließenden Umbruch noch für später auf?","relevant":["21a"]}
+{"id":"21e","category":"en_to_de","lang":"en","text":"After rotation, does streaming drain the renamed log before reading its replacement?","relevant":["21b"]}
+{"id":"22x","category":"exact_term","lang":"de","text":"Überspringt CONFIG_RESET_VALUE die Einstellung aus der tieferen Ebene?","relevant":["22b"]}
+{"id":"22p","category":"paraphrase","lang":"en","text":"Can I trace both competing config entries instead of just seeing which setting took effect?","relevant":["22a"]}
+{"id":"22g","category":"de_to_en","lang":"de","text":"Kann ich bei widersprüchlichen Einstellungen nachvollziehen, woher jede der beiden Angaben stammt?","relevant":["22a"]}
+{"id":"22e","category":"en_to_de","lang":"en","text":"Is an explicit return to defaults equivalent to removing the nearest override?","relevant":["22b","22d"]}
+{"id":"23x","category":"exact_term","lang":"en","text":"Does SCAN_SYMLINK_LIMIT stop ingesting unrelated discovered files?","relevant":["23a"]}
+{"id":"23p","category":"paraphrase","lang":"de","text":"Kann ich im Abschlussbericht erkennen, ob eine Datei durch eine Regel unterdrückt oder nur schon erfasst war?","relevant":["23b"]}
+{"id":"23g","category":"de_to_en","lang":"de","text":"Bleibt beim Einlesen der Rest verwendbar, wenn ein Dateiverweis zu viele Stationen hat?","relevant":["23a"]}
+{"id":"23e","category":"en_to_de","lang":"en","text":"Are files already seen lumped together with rule-based omissions in the scan totals?","relevant":["23b"]}
+{"id":"24x","category":"exact_term","lang":"de","text":"Ist nach PLAN_GENERATION_CHANGED dieselbe Bestätigung noch gültig?","relevant":["24b"]}
+{"id":"24p","category":"paraphrase","lang":"en","text":"Does inspecting what would be forgotten authorize actually forgetting it later?","relevant":["24a"]}
+{"id":"24g","category":"de_to_en","lang":"de","text":"Reicht das bloße Anzeigen der geplanten Entfernung als Zustimmung für später aus?","relevant":["24a"]}
+{"id":"24e","category":"en_to_de","lang":"en","text":"Do I have to review a proposed removal again after one of its inputs is edited?","relevant":["24b"]}
+{"id":"25x","category":"exact_term","lang":"en","text":"Does RECALL_CUT_AT_ITEM give me a shortened result or no result for that item?","relevant":["25a"]}
+{"id":"25p","category":"paraphrase","lang":"de","text":"Verringern auch die Beschriftungen leerer Gruppen das Textkontingent zu Sitzungsbeginn?","relevant":["25b"]}
+{"id":"25g","category":"de_to_en","lang":"de","text":"Wenn der nächste Kontextfund zu groß ist, wird er stückweise ausgegeben oder ausgelassen?","relevant":["25a"]}
+{"id":"25e","category":"en_to_de","lang":"en","text":"Do captions count against the session-start allowance even when there are no entries underneath?","relevant":["25b"]}
+{"id":"26x","category":"exact_term","lang":"de","text":"Darf bei CHUNK_SINGLE_BLOCK stillschweigend Text wegfallen?","relevant":["26b"]}
+{"id":"26p","category":"paraphrase","lang":"en","text":"If a formatted code sample isn't too big, is its wrapper embedded alongside it?","relevant":["26a"]}
+{"id":"26g","category":"de_to_en","lang":"de","text":"Bleiben die Markdown-Begrenzer eines kurzen Quelltextbeispiels mit dem Inhalt zusammen?","relevant":["26a"]}
+{"id":"26e","category":"en_to_de","lang":"en","text":"What if a whole prose unit cannot fit and there's no reasonable place to break it?","relevant":["26b"]}
+{"id":"27x","category":"exact_term","lang":"en","text":"Does FACT_WINDOW_OPEN assert that a fact is current?","relevant":["27a"]}
+{"id":"27p","category":"paraphrase","lang":"de","text":"Nach welcher Uhr ordnet die Änderungsübersicht die Rücknahmen: Zeitpunkt der Eingabe oder Zeitpunkt in der beschriebenen Welt?","relevant":["27b"]}
+{"id":"27g","category":"de_to_en","lang":"de","text":"Ist eine Aussage ohne bekannten Endzeitpunkt automatisch heute noch gültig?","relevant":["27a","27c"]}
+{"id":"27e","category":"en_to_de","lang":"en","text":"When browsing the audit of rescinded claims, is the ordering by when a change was learned or when it applied?","relevant":["27b"]}
+{"id":"28x","category":"exact_term","lang":"de","text":"Kann die Übernahme trotz MIGRATE_BARRIER bei einem pausierten Auftrag starten?","relevant":["28b"]}
+{"id":"28p","category":"paraphrase","lang":"en","text":"Which copy will still be intact if the data format upgrade has to be undone?","relevant":["28a"]}
+{"id":"28g","category":"de_to_en","lang":"de","text":"Auf welchen Bestand zeigt das Programm bei Rückkehr zum alten Format, und wurde dieser überschrieben?","relevant":["28a"]}
+{"id":"28e","category":"en_to_de","lang":"en","text":"Does temporarily suspended work need to finish before the data-format switch?","relevant":["28b","28d"]}
+{"id":"29x","category":"exact_term","lang":"en","text":"Can I leave an explicit group blank without hitting FILTER_GROUP_EMPTY?","relevant":["29a"]}
+{"id":"29p","category":"paraphrase","lang":"de","text":"Verbannt eine Verneinung in einer Klammer einen Treffer auch aus allen anderen Alternativen?","relevant":["29b"]}
+{"id":"29g","category":"de_to_en","lang":"de","text":"Darf ein geklammerter Suchausdruck ganz ohne Bedingungen stehen wie ein leeres Eingabefeld?","relevant":["29a"]}
+{"id":"29e","category":"en_to_de","lang":"en","text":"Can an item rejected by one alternative still match through another branch?","relevant":["29b"]}
+{"id":"30x","category":"exact_term","lang":"de","text":"Verhindert TAG_ALIAS_LOOP das Speichern einer indirekt zyklischen Umbenennung?","relevant":["30b"]}
+{"id":"30p","category":"paraphrase","lang":"en","text":"Does applying a collection-wide label action make already-matching records look newly edited?","relevant":["30a"]}
+{"id":"30g","category":"de_to_en","lang":"de","text":"Ändert die Massenbearbeitung die Datumsangaben von Erinnerungen, an denen gar nichts geändert wurde?","relevant":["30a"]}
+{"id":"30e","category":"en_to_de","lang":"en","text":"Can I save a label rename if following the redirects eventually gets back to the original?","relevant":["30b"]}

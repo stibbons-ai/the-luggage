@@ -1,0 +1,61 @@
+{
+  "date_utc": "2026-12-23T19:32:40Z",
+  "ollama_version": "0.40.25",
+  "repeated_word": "apple",
+  "truncate": false,
+  "bge_m3": {
+    "model": "bge-m3:latest",
+    "digest": "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+    "requests": [
+      {
+        "options": {
+          "num_ctx": 8192
+        },
+        "word_count": 2046,
+        "http_status": 200,
+        "prompt_eval_count": 2048
+      },
+      {
+        "options": {
+          "num_ctx": 8192
+        },
+        "word_count": 2047,
+        "http_status": 413,
+        "error": "the input length exceeds the context length"
+      },
+      {
+        "options": {
+          "num_ctx": 8192,
+          "num_batch": 8192
+        },
+        "word_count": 8190,
+        "http_status": 200,
+        "prompt_eval_count": 8192
+      },
+      {
+        "options": {
+          "num_ctx": 8192,
+          "num_batch": 8192
+        },
+        "word_count": 8191,
+        "http_status": 400,
+        "error": "the input length exceeds the context length"
+      }
+    ]
+  },
+  "qwen_4b": {
+    "model": "qwen3-embedding:4b",
+    "digest": "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907",
+    "request": {
+      "options": {
+        "num_ctx": 32768
+      },
+      "word_count": 32766,
+      "http_status": 200,
+      "client_timeout_seconds": 240,
+      "wall_seconds": 52.592769,
+      "loaded_size_bytes": 7472456662,
+      "prompt_eval_count": 32767
+    }
+  }
+}
