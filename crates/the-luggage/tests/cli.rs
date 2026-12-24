@@ -45,6 +45,18 @@ fn client_config_refuses_inline_credentials_and_non_loopback_urls() {
             "url='http://[private-host/mcp'\ntoken_env='SECRET'\n",
             "invalid_loopback_url",
         ),
+        (
+            "url='http://192.0.2.1/mcp'\ntoken_env='LUGGAGE_TEST_UNSET'\n",
+            "invalid_loopback_url",
+        ),
+        (
+            "url='http://[2001:db8::1]/mcp'\ntoken_env='LUGGAGE_TEST_UNSET'\n",
+            "invalid_loopback_url",
+        ),
+        (
+            "url='http://0.0.0.0:7414/mcp'\ntoken_env='LUGGAGE_TEST_UNSET'\n",
+            "invalid_loopback_url",
+        ),
         ("token_env='LUGGAGE_TEST_UNSET'\n", "token_env_unavailable"),
     ] {
         std::fs::write(&config, contents).unwrap();
