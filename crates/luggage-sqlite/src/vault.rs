@@ -18,6 +18,14 @@ pub(crate) fn open(
     path: &Path,
     vault: &VaultName,
 ) -> Result<(Connection, Connection, bool), DomainError> {
+    open_with_wal_sync(path, vault, File::sync_all)
+}
+
+fn open_with_wal_sync(
+    path: &Path,
+    vault: &VaultName,
+    sync_wal: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(Connection, Connection, bool), DomainError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -59,6 +67,15 @@ pub(crate) fn open(
         if result != "ok" {
             return Err(store_error(StoreError::read(StoreFailure::Corrupt)));
         }
+    }
+    // A prior process can leave a visible commit record without having flushed it.
+    // Refuse a failed flush before opening a writer that could checkpoint on close.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match File::open(wal) {
+        Ok(wal) => sync_wal(&wal).map_err(file_error)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(file_error(error)),
     }
     let write = open_writer(&path, identity, vault)?;
     let mode: String = write
@@ -261,6 +278,92 @@ fn store_error(error: StoreError) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_recovered_wal() -> (tempfile::TempDir, VaultName) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let name = VaultName::new("work".into()).unwrap();
+        create(&path, dir.path(), &name).unwrap();
+        let db = open_writer(&path, identity(&path).unwrap(), &name).unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE recovered (id INTEGER NOT NULL); INSERT INTO recovered VALUES (7);",
+        )
+        .unwrap();
+        drop(db);
+        (dir, name)
+    }
+
+    #[test]
+    fn startup_flushes_recovered_wal() {
+        let (dir, name) = with_recovered_wal();
+        let path = dir.path().join("vault");
+        let expected = fs::metadata(dir.path().join("vault-wal")).unwrap();
+        assert!(expected.len() > 0);
+
+        let mut synced = false;
+        let (_, read, _) = open_with_wal_sync(&path, &name, |file| {
+            let actual = file.metadata().unwrap();
+            assert_eq!(
+                (actual.dev(), actual.ino()),
+                (expected.dev(), expected.ino())
+            );
+            synced = true;
+            file.sync_all()
+        })
+        .unwrap();
+        assert!(synced, "startup skipped the recovered WAL");
+        assert_eq!(
+            read.query_row("SELECT id FROM recovered", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn failed_recovery_flush_leaves_main_and_wal_untouched() {
+        let (dir, name) = with_recovered_wal();
+        let path = dir.path().join("vault");
+        let wal = dir.path().join("vault-wal");
+        let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+        assert!(!before.1.is_empty());
+
+        let result = open_with_wal_sync(&path, &name, |_| Err(io::Error::other("sync failed")));
+        assert_eq!(result.unwrap_err().cause, "vault_file_io");
+        assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
+    }
+
+    fn without_wal() -> (tempfile::TempDir, VaultName) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let name = VaultName::new("work".into()).unwrap();
+        create(&path, dir.path(), &name).unwrap();
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        drop(db);
+        assert!(!dir.path().join("vault-wal").exists());
+        (dir, name)
+    }
+
+    #[test]
+    fn missing_wal_needs_no_flush() {
+        let (dir, name) = without_wal();
+        open_with_wal_sync(&dir.path().join("vault"), &name, |_| {
+            panic!("no WAL to flush")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unreadable_wal_refuses_startup() {
+        let (dir, name) = without_wal();
+        let wal = dir.path().join("vault-wal");
+        std::os::unix::fs::symlink(&wal, &wal).unwrap();
+        let result =
+            open_with_wal_sync(&dir.path().join("vault"), &name, |_| panic!("unopened WAL"));
+        assert_eq!(result.unwrap_err().cause, "vault_file_io");
+    }
 
     #[test]
     fn only_a_verified_writer_checkpoints_on_close() {
