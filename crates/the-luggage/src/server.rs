@@ -385,6 +385,9 @@ fn protocol_error(
                 RpcCode::INVALID_REQUEST => "mcp_invalid_request",
                 RpcCode::METHOD_NOT_FOUND => "mcp_method_not_found",
                 RpcCode::INVALID_PARAMS => "mcp_invalid_params",
+                RpcCode::HEADER_MISMATCH => "mcp_header_mismatch",
+                RpcCode::UNSUPPORTED_PROTOCOL_VERSION => "mcp_unsupported_protocol_version",
+                RpcCode::MISSING_REQUIRED_CLIENT_CAPABILITY => "mcp_missing_client_capability",
                 _ => "mcp_request_rejected",
             },
         )
@@ -505,6 +508,29 @@ mod tests {
     use super::*;
     use luggage_domain::VaultName;
     use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn missing_client_capability_has_its_own_cause() {
+        let response = protocol_error(
+            StatusCode::BAD_REQUEST,
+            Uuid::nil(),
+            None,
+            rmcp::model::ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            Bytes::new(),
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let reply = to_bytes(response.into_body(), SMALL_BODY).await.unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32021);
+        assert_eq!(
+            reply["error"]["data"]["error"],
+            json!({
+                "code": "invalid_request", "operation": "mcp",
+                "cause": "mcp_missing_client_capability",
+                "retryability": "permanent", "effect": "not_applied"
+            })
+        );
+    }
 
     #[tokio::test]
     async fn sdk_failures_preserve_operation_identifiers_and_effect() {

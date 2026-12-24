@@ -137,39 +137,60 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let mut errors = Vec::new();
-    for (body, id, cause) in [
+    let mut causes = Vec::new();
+    for (body, id, cause, version) in [
         (
             r#"{"jsonrpc":"2.0","id":"abc","method":"private-method","params":{"key":"private-arg"}}"#,
             json!("abc"),
             "mcp_method_not_found",
+            None,
         ),
         (
             r#"{"jsonrpc":"2.0","id":42,"method":"private-malformed""#,
             Value::Null,
             "mcp_parse_error",
+            None,
         ),
         (
             r#"[{"jsonrpc":"2.0","id":42,"method":"private-batch"}]"#,
             Value::Null,
             "mcp_invalid_request",
+            None,
         ),
         (
             r#"{"jsonrpc":"2.0","id":42,"method":"server/discover","params":{}}"#,
             json!(42),
             "mcp_invalid_params",
+            None,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2025-03-26"}}}"#,
+            json!(42),
+            "mcp_header_mismatch",
+            None,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}"#,
+            json!(42),
+            "mcp_unsupported_protocol_version",
+            Some("2099-01-01"),
         ),
         (
             r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"luggage_job","arguments":"private-arguments"}}"#,
             json!(42),
             "invalid_tool_arguments",
+            None,
         ),
     ] {
-        let response = server
+        let mut request = server
             .request(Method::POST, "/mcp")
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .unwrap();
+            .header("content-type", "application/json");
+        if let Some(version) = version {
+            request = request
+                .header("MCP-Protocol-Version", version)
+                .header("Mcp-Method", "tools/list");
+        }
+        let response = request.body(body).send().unwrap();
         let text = response.text().unwrap();
         assert!(!text.contains("private-"), "{text}");
         let mut reply: Value = serde_json::from_str(&text).unwrap();
@@ -179,13 +200,29 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
             assert_eq!(reply["result"]["isError"], true, "{text}");
             reply["result"]["structuredContent"]["error"].take()
         } else {
+            match cause {
+                "mcp_header_mismatch" => assert_eq!(reply["error"]["code"], -32020, "{text}"),
+                "mcp_unsupported_protocol_version" => {
+                    assert_eq!(reply["error"]["code"], -32022, "{text}");
+                }
+                _ => {}
+            }
             reply["error"]["data"]["error"].take()
         };
         assert_eq!(error["code"], "invalid_request", "{text}");
-        assert_eq!(error["cause"], cause, "{text}");
+        assert_eq!(error["retryability"], "permanent", "{text}");
+        assert_eq!(error["effect"], "not_applied", "{text}");
         errors.push(error);
+        causes.push(cause);
     }
     assert_attributed(&server.stop_and_logs(), &errors);
+    assert_eq!(
+        errors
+            .iter()
+            .map(|error| error["cause"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        causes
+    );
 }
 
 #[test]
