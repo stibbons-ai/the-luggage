@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rusqlite::Connection;
@@ -105,6 +105,26 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
             .unwrap(),
         original
     );
+}
+
+#[test]
+fn receipt_reports_the_configured_vault_and_acceptance_time() {
+    let fixture = Fixture::new();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("[vaults.work]", "[vaults.receipts]");
+    fs::write(config, text).unwrap();
+    let server = fixture.start();
+
+    let now = || i64::try_from(SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap();
+    let before = now();
+    let reply = server.tool("luggage_ingest", input("time"));
+    let after = now();
+    let receipt = &reply["result"]["structuredContent"];
+    assert_eq!(receipt["vault"], "receipts", "{reply}");
+    let accepted = receipt["accepted_at_unix_ms"].as_i64().unwrap();
+    assert!((before - 1..=after).contains(&accepted), "{receipt}");
 }
 
 #[test]

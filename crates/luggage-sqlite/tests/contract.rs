@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Barrier, thread};
+use std::{fs, path::Path, sync::Barrier, thread, time::SystemTime};
 
 use luggage_application::{Ingestion, IngestionStore};
 use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, SourceKey, VaultName};
@@ -26,7 +26,14 @@ fn submit<S: IngestionStore>(
 }
 
 fn replay_contract<S: IngestionStore>(app: &Ingestion<S>) -> AcceptedJob {
+    let now = || i64::try_from(SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap();
+    let before = now();
     let original = submit(app, "req", &[("a", b"abc"), ("b", &[0, 255])]).unwrap();
+    assert_eq!(original.vault.as_str(), "work");
+    assert!(
+        (before - 1..=now()).contains(&original.accepted_at_unix_ms),
+        "{original:?}"
+    );
     assert_eq!(
         original.sources[0].hash.to_string(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
