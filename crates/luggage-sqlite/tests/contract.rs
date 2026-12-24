@@ -128,6 +128,10 @@ fn later_source_failure_rolls_back_every_original_and_job() {
         (error.cause, error.effect),
         ("storage_constraint", EffectStatus::NotApplied)
     );
+    assert_eq!(
+        error.diagnostic_code,
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER)
+    );
     for sql in [
         "SELECT count(*) FROM sources",
         "SELECT count(*) FROM revisions",
@@ -183,6 +187,10 @@ fn failure_at_real_commit_has_unknown_effect() {
     assert_eq!(
         (error.cause, error.retryability.as_str(), error.effect),
         ("storage_constraint", "retryable", EffectStatus::Unknown)
+    );
+    assert_eq!(
+        error.diagnostic_code,
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
     );
     db.execute_batch("DROP TRIGGER reject_commit").unwrap();
     let next = submit(&app, "next", &[("a", b"abc")]).unwrap();
