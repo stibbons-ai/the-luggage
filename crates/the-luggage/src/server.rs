@@ -360,13 +360,14 @@ fn protocol_error(
     code: rmcp::model::ErrorCode,
     body: Bytes,
 ) -> Response {
-    use rmcp::model::ErrorCode as RpcCode;
+    use rmcp::model::{CallToolRequestParams, ErrorCode as RpcCode};
 
     if !status.is_server_error()
         && code == RpcCode::INVALID_PARAMS
         && let Some(id) = id.as_ref()
         && let Ok(request) = serde_json::from_slice::<Value>(&body)
         && request["method"] == "tools/call"
+        && CallToolRequestParams::deserialize(&request["params"]).is_err()
     {
         let operation = tools::operation(request["params"]["name"].as_str().unwrap_or_default());
         let result = tools::failed(

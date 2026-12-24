@@ -191,6 +191,9 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
                 .header("Mcp-Method", "tools/list");
         }
         let response = request.body(body).send().unwrap();
+        if cause == "invalid_tool_arguments" {
+            assert_eq!(response.status(), 200);
+        }
         let text = response.text().unwrap();
         assert!(!text.contains("private-"), "{text}");
         let mut reply: Value = serde_json::from_str(&text).unwrap();
@@ -223,6 +226,49 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
             .collect::<Vec<_>>(),
         causes
     );
+}
+
+#[test]
+fn missing_tool_metadata_remains_a_protocol_refusal() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let mut errors = Vec::new();
+    for (id, meta) in [
+        ("missing-meta", None),
+        (
+            "missing-capabilities",
+            Some(json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"})),
+        ),
+    ] {
+        let mut query = super::support::tool_request("luggage_job", json!({"job_id": "missing"}));
+        query["id"] = json!(id);
+        if let Some(meta) = meta {
+            query["params"]["_meta"] = meta;
+        }
+        let response = server
+            .request(Method::POST, "/mcp")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", "luggage_job")
+            .json(&query)
+            .send()
+            .unwrap();
+        let status = response.status();
+        let reply: Value = response.json().unwrap();
+        assert_eq!(status, 400, "{reply}");
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32602);
+        let error = reply["error"]["data"]["error"].clone();
+        assert_eq!(
+            error,
+            json!({
+                "code": "invalid_request", "operation": "mcp",
+                "cause": "mcp_invalid_params", "retryability": "permanent", "effect": "not_applied"
+            })
+        );
+        errors.push(error);
+    }
+    assert_attributed(&server.stop_and_logs(), &errors);
 }
 
 #[test]
