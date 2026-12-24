@@ -41,6 +41,7 @@ use crate::{
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const SMALL_BODY: usize = 64 * 1024;
+const BODY_WAIT: Duration = Duration::from_secs(1);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
@@ -246,8 +247,13 @@ async fn receive<S: IngestionStore + Send + Sync + 'static>(
             Retryability::Retryable,
         )
     };
-    let Ok(permit) = pool.clone().try_acquire_owned() else {
-        return Err(overloaded("body_pool_full"));
+    let permit = tokio::select! {
+        biased;
+        _ = state.stop.cancelled() => return Err(overloaded("server_stopping")),
+        result = timeout(BODY_WAIT, pool.clone().acquire_owned()) => match result {
+            Ok(permit) => permit.expect("body pool is open"),
+            Err(_) => return Err(overloaded("body_pool_full")),
+        },
     };
     let (parts, body) = request.into_parts();
     let body = tokio::select! {
@@ -617,6 +623,74 @@ mod tests {
             }})
         );
         server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_slot_wait_ends_on_release_deadline_or_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &temp.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let stop = CancellationToken::new();
+        let state = http(
+            Sha256::digest("token").into(),
+            &Tools::new(store),
+            stop.clone(),
+            None,
+            Duration::from_millis(10),
+        );
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost")
+                .header("authorization", "Bearer token")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .header("content-length", body.len())
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let _held = state.small.acquire_many(15).await.unwrap();
+        for outcome in ["released", "body_pool_full", "server_stopping"] {
+            let last = state.small.acquire().await.unwrap();
+            let mut query = std::pin::pin!(receive(&state, request()));
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(query.as_mut().poll(cx))).await;
+            assert!(
+                first.is_pending(),
+                "{outcome}: request did not wait for a body slot"
+            );
+            match outcome {
+                "released" => {
+                    // The upload deadline must not start until a slot is granted.
+                    tokio::time::advance(Duration::from_millis(20)).await;
+                    drop(last);
+                    assert_eq!(query.await.unwrap().status(), 200);
+                }
+                cause => {
+                    let started = tokio::time::Instant::now();
+                    if cause == "server_stopping" {
+                        stop.cancel();
+                    }
+                    let refusal = query.await.unwrap_err();
+                    if cause == "server_stopping" {
+                        assert_eq!(started.elapsed(), Duration::ZERO);
+                    } else {
+                        assert!(started.elapsed() >= Duration::from_secs(1));
+                    }
+                    assert_eq!(refusal.status(), 503);
+                    let body = to_bytes(refusal.into_body(), SMALL_BODY).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap()["error"]["cause"],
+                        cause
+                    );
+                }
+            }
+        }
     }
 
     struct ReceiptPeer {

@@ -272,23 +272,31 @@ fn stalled_write_bounds_admission_and_leaves_status_responsive() {
             .unwrap();
         queued.push(stream);
     }
-    let assert_overloaded = |error: &Value, id: &str| {
+    let assert_overloaded = |error: &Value, id: &str, cause: &str| {
         assert_eq!(
             *error,
             json!({
-                "code":"overloaded", "operation":"ingest", "cause":"operation_pool_full",
+                "code":"overloaded", "operation":"ingest", "cause":cause,
                 "retryability":"retryable", "effect":"not_applied", "request_id":id,
             })
         );
     };
-    assert_overloaded(&receipt(host.submit("ninth"))["error"], "ninth");
+    assert_overloaded(
+        &receipt(host.submit("ninth"))["error"],
+        "ninth",
+        "operation_pool_full",
+    );
     assert_eq!(
         receipt(host.tool("luggage_job", json!({"job_id": accepted["job_id"]}))),
         accepted
     );
 
     for (index, stream) in queued.into_iter().enumerate() {
-        assert_overloaded(&receipt(stream)["error"], &format!("queued-{index}"));
+        assert_overloaded(
+            &receipt(stream)["error"],
+            &format!("queued-{index}"),
+            "operation_wait_deadline",
+        );
     }
     running
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -320,7 +328,7 @@ fn disconnect_cancels_waiter_but_preserves_dispatched_write() {
     host.event("test_operation_waiting");
     drop(waiting);
     let error = host.event("operation_failed");
-    assert_eq!(error["cause"], "operation_pool_full");
+    assert_eq!(error["cause"], "caller_disconnected");
     assert_eq!(error["effect"], "not_applied");
 
     drop(running);

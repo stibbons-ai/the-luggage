@@ -192,11 +192,11 @@ async fn blocking(
     call: impl FnOnce() -> Result<AcceptedJob, DomainError> + Send + 'static,
 ) -> Result<AcceptedJob, DomainError> {
     let deadline = Instant::now() + budget;
-    let overloaded = || {
+    let overloaded = |cause| {
         DomainError::new(
             ErrorCode::Overloaded,
             operation,
-            "operation_pool_full",
+            cause,
             Retryability::Retryable,
             EffectStatus::NotApplied,
         )
@@ -205,7 +205,7 @@ async fn blocking(
         .admitted
         .clone()
         .try_acquire_owned()
-        .map_err(|_| overloaded())?;
+        .map_err(|_| overloaded("operation_pool_full"))?;
     let acquire = pool.slot.clone().acquire_owned();
     #[cfg(test)]
     tokio::pin!(acquire);
@@ -223,12 +223,15 @@ async fn blocking(
     };
     let slot = tokio::select! {
         biased;
-        _ = disconnected.cancelled() => return Err(overloaded()),
-        _ = sleep_until(deadline) => return Err(overloaded()),
+        _ = disconnected.cancelled() => return Err(overloaded("caller_disconnected")),
+        _ = sleep_until(deadline) => return Err(overloaded("operation_wait_deadline")),
         slot = acquire => slot.expect("operation pool is open"),
     };
-    if disconnected.is_cancelled() || Instant::now() >= deadline {
-        return Err(overloaded());
+    if disconnected.is_cancelled() {
+        return Err(overloaded("caller_disconnected"));
+    }
+    if Instant::now() >= deadline {
+        return Err(overloaded("operation_wait_deadline"));
     }
     let effect = if operation == "ingest" {
         EffectStatus::Unknown
