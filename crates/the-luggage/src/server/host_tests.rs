@@ -49,6 +49,10 @@ impl IngestionStore for FaultStore {
     }
 
     fn job(&self, job: &JobId) -> Result<AcceptedJob, StoreError> {
+        if matches!(self.1, Fault::Stall) && job.as_str().starts_with("stalled-read-") {
+            tracing::info!("test_store_entered");
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+        }
         self.0.job(job)
     }
 }
@@ -311,6 +315,58 @@ fn stalled_write_bounds_admission_and_leaves_status_responsive() {
         .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(jobs, 2, "only the first and running submissions may write");
+}
+
+#[test]
+fn stalled_read_reports_not_applied_and_bounds_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(
+        "server::host_tests::stalled_read_reports_not_applied_and_bounds_admission",
+        &dir.path().join("vault"),
+        Fault::Stall,
+    ) else {
+        return;
+    };
+    let read = |host: &Host, index| {
+        let stream = host.tool(
+            "luggage_job",
+            json!({"job_id": format!("stalled-read-{index}")}),
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_secs(13)))
+            .unwrap();
+        stream
+    };
+    let running = read(&host, 0);
+    host.event("test_store_entered");
+    let queued = (1..8)
+        .map(|index| {
+            let stream = read(&host, index);
+            assert_eq!(host.event("test_operation_waiting")["operation"], "job");
+            stream
+        })
+        .collect::<Vec<_>>();
+    let check = |stream, index, code, cause| {
+        assert_eq!(
+            receipt(stream)["error"],
+            json!({
+                "code": code, "operation": "job", "cause": cause, "retryability": "retryable",
+                "effect": "not_applied", "job_id": format!("stalled-read-{index}"),
+            })
+        );
+    };
+    let ninth = read(&host, 8);
+    ninth
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    check(ninth, 8, "overloaded", "operation_pool_full");
+    assert_eq!(receipt(host.submit("while-reading"))["state"], "accepted");
+    check(running, 0, "deadline_exceeded", "operation_deadline");
+    for (index, stream) in (1..8).zip(queued) {
+        check(stream, index, "overloaded", "operation_wait_deadline");
+    }
+    host.release();
+    host.terminate(Duration::from_secs(5));
 }
 
 #[test]
