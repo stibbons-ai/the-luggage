@@ -157,3 +157,34 @@ impl AsyncWrite for TimedStream {
         Pin::new(&mut self.socket).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::poll_fn, task::Waker};
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_resets_the_stall_timer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let deadline = Duration::from_millis(50);
+        let mut stream = TimedListener(listener, deadline).accept().await.0;
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(stream.progress(cx, Poll::Pending).is_pending());
+        assert!(matches!(
+            stream.progress(cx, Poll::Ready(Ok(1))),
+            Poll::Ready(Ok(1))
+        ));
+        sleep(deadline * 2).await;
+
+        let started = Instant::now();
+        let error = poll_fn(|cx| stream.progress(cx, Poll::Pending))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= deadline, "stale stall timer");
+    }
+}
