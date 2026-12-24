@@ -59,7 +59,14 @@ fn exact_sets_request_replay_and_conflict() {
         let fake = Fake::new(Hold::None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
-        let server = Server::start(&builds().base, &path, engine, fake.addr, fake.addr, &[]);
+        let server = Server::start(
+            &builds().base,
+            &path,
+            engine,
+            fake.addr,
+            fake.addr,
+            &["--deadline-ms", "6000"],
+        );
         for (job, ids) in [(1, vec![1]), (2, vec![4, 3, 2]), (3, vec![5, 6, 7, 8, 9])] {
             let input = submission(job, &ids);
             assert_eq!(server.accepted(&input), input.request);
@@ -263,7 +270,7 @@ fn apply_upsert_lose_acknowledgement_then_recover() {
         old.kill();
         assert_no_vectors(&path);
         fake.release();
-        let new = Server::start(&b.rebuilt, &path, engine, fake.addr, fake.addr, &[]);
+        let new = Server::start(&b.rebuilt, &path, engine, fake.addr, fake.addr, &args);
         complete(&new, &path, &fake, 1, &[1]);
         assert_no_vectors(&path);
         assert_eq!(
@@ -1441,9 +1448,9 @@ fn pipeline_resumes_after_sqlite_write_lock() {
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     peers.release();
     s.diagnostic("SQLite: database is locked");
+    s.diagnostic("SQLite: database is locked");
     conn.execute_batch("ROLLBACK").unwrap();
     complete(&s, &path, &peers, 1, &[1]);
-    s.at("retry.after");
 }
 
 #[test]
@@ -1478,6 +1485,85 @@ fn durare_rolls_back_and_requeues_environmental_body_failure() {
         )
         .unwrap();
     assert!(claims > 0, "Durare did not reclaim the queued extraction");
+}
+
+#[test]
+fn durare_exits_when_launch_recovery_cannot_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let peers = Fake::new(Hold::EmbedTwo);
+    let b = builds();
+    let args = ["--deadline-ms", "30000"];
+    let ids = [1, 2];
+    let s = Server::start(&b.base, &path, "durare", peers.addr, peers.addr, &args);
+    s.accepted(&submission(1, &ids));
+    for id in ids {
+        peers.embedding_for(id);
+    }
+    let status = s.status(1);
+    assert_eq!(status.lexical, status.expected);
+    assert!(
+        status.indexed.is_empty() && status.failed.is_empty(),
+        "{status:?}"
+    );
+    s.kill();
+
+    let conn = db(&path);
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let s = Server::start_with_deadline(
+        &b.rebuilt,
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &args,
+        Duration::from_secs(40),
+    );
+    let status = s.wait_for_exit(Duration::from_secs(15), "recover-on-launch failed");
+    assert_eq!(status.code(), Some(1), "{status}");
+    conn.execute_batch("ROLLBACK").unwrap();
+    peers.release();
+
+    let s = Server::start(&b.rebuilt, &path, "durare", peers.addr, peers.addr, &args);
+    complete(&s, &path, &peers, 1, &ids);
+}
+
+#[test]
+fn durare_healthy_job_needs_no_recovery_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let peers = Fake::new(Hold::None);
+    let s = Server::start(
+        Path::new(env!("CARGO_BIN_EXE_spike")),
+        &path,
+        "durare",
+        peers.addr,
+        peers.addr,
+        &["--deadline-ms", "6000"],
+    );
+    let ids = (1..=200).collect::<Vec<_>>();
+    let start = Instant::now();
+    let response = s.send(&submission(1, &ids));
+    assert!(
+        matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::GATEWAY_TIMEOUT
+        ),
+        "{response:?}"
+    );
+    complete_with_deadline(&s, &path, &peers, 1, &ids, Duration::from_secs(25));
+    let claims: i64 = db(&path)
+        .query_row(
+            "SELECT count(*) FROM workflow_status WHERE recovery_attempts != 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    eprintln!(
+        "200 healthy Durare revisions: {:?}, {claims} workflows reclaimed",
+        start.elapsed()
+    );
+    assert_eq!(claims, 0, "healthy workflows went through crash recovery");
 }
 
 #[test]

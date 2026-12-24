@@ -150,6 +150,18 @@ impl Server {
         vector: SocketAddr,
         args: &[&str],
     ) -> Self {
+        Self::start_with_deadline(binary, db, engine, embed, vector, args, WAIT)
+    }
+
+    pub fn start_with_deadline(
+        binary: &Path,
+        db: &Path,
+        engine: &str,
+        embed: SocketAddr,
+        vector: SocketAddr,
+        args: &[&str],
+        startup_deadline: Duration,
+    ) -> Self {
         let mut process = Process(
             Command::new(binary)
                 .args(["--engine", engine, "--db"])
@@ -189,7 +201,7 @@ impl Server {
             Some(line)
         });
         let ready = readiness
-            .recv_timeout(WAIT)
+            .recv_timeout(startup_deadline)
             .expect("server did not print 'ready'");
         let address = ready.split_whitespace().nth(1).unwrap().parse().unwrap();
         let version = ready.split("version=").nth(1).unwrap().into();
@@ -403,11 +415,22 @@ pub fn job_ids(path: &Path) -> Vec<u32> {
 }
 
 pub fn complete(server: &Server, path: &Path, store: &Fake, job: u32, expected: &[u32]) {
+    complete_with_deadline(server, path, store, job, expected, WAIT);
+}
+
+pub fn complete_with_deadline(
+    server: &Server,
+    path: &Path,
+    store: &Fake,
+    job: u32,
+    expected: &[u32],
+    deadline: Duration,
+) {
     let ids = expected
         .iter()
         .map(|&id| RevisionId(id.try_into().unwrap()))
         .collect::<Vec<_>>();
-    let status = eventually(WAIT, || {
+    let status = eventually(deadline, || {
         let status = server.status(job);
         assert!(status.failed.is_empty(), "{status:?}");
         status.complete().then_some(status)

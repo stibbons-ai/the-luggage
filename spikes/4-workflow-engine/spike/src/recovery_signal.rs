@@ -30,8 +30,10 @@ impl Subscriber for RecoverySignal {
 
         let mut message = Message::default();
         event.record(&mut message);
-        // Durare 0.5.0 exposes exhausted/lost recovery claims only through this event.
-        if message.0.contains("requires explicit recovery") {
+        // Durare 0.5.0 signals abandoned recovery claims and launch sweeps only by logging.
+        if message.0.contains("requires explicit recovery")
+            || message.0.contains("recover-on-launch failed")
+        {
             eprintln!("{event:?}");
             self.0.cancel();
         }

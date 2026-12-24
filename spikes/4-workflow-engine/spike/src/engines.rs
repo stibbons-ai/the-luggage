@@ -183,10 +183,11 @@ fn accept_error(e: durare::Error) -> Error {
 }
 
 fn transaction_error(e: durare::Error) -> durare::Error {
-    if matches!(&e, durare::Error::Db(sqlx::Error::Database(db))
-        if db.code().and_then(|code| code.parse().ok()).is_some_and(retryable_sqlite))
+    if !e.is_tx_conflict()
+        && matches!(&e, durare::Error::Db(sqlx::Error::Database(db))
+            if db.code().and_then(|code| code.parse().ok()).is_some_and(retryable_sqlite))
     {
-        // Durare adopts this interruption before checkpointing a body error.
+        // Leave conflicts to native live retry; other environmental errors need recovery.
         durare::Error::RecoveryRequired(Arc::new(e))
     } else {
         e
