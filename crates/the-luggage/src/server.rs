@@ -317,15 +317,23 @@ async fn admitted<S: IngestionStore + Send + Sync + 'static>(
         if parts.status.is_success() {
             return Response::from_parts(parts, Body::from(data));
         }
-        return rejected(correlation, parts.status, &body);
+        return rejected(correlation, parts.status, &body, &data);
     }
     if response.status().is_success() {
         return response.map(Body::new);
     }
     // Do not forward SDK diagnostics: JSON deserialization errors can echo input.
-    let status = response.status();
-    let mut safe = rejected(correlation, status, &body);
-    if let Some(allow) = response.headers().get(header::ALLOW) {
+    let (parts, result) = response.into_parts();
+    let diagnostic = if parts.status == StatusCode::FORBIDDEN {
+        match result.collect().await {
+            Ok(data) => data.to_bytes(),
+            Err(impossible) => match impossible {},
+        }
+    } else {
+        Bytes::new()
+    };
+    let mut safe = rejected(correlation, parts.status, &body, &diagnostic);
+    if let Some(allow) = parts.headers.get(header::ALLOW) {
         safe.headers_mut().insert(header::ALLOW, allow.clone());
     }
     safe
@@ -367,7 +375,16 @@ fn protocol_error(
     let error = if status.is_server_error() || code == RpcCode::INTERNAL_ERROR {
         sdk_failure("mcp", "mcp_internal_error", &body)
     } else {
-        tools::invalid("mcp", "mcp_request_rejected")
+        tools::invalid(
+            "mcp",
+            match code {
+                RpcCode::PARSE_ERROR => "mcp_parse_error",
+                RpcCode::INVALID_REQUEST => "mcp_invalid_request",
+                RpcCode::METHOD_NOT_FOUND => "mcp_method_not_found",
+                RpcCode::INVALID_PARAMS => "mcp_invalid_params",
+                _ => "mcp_request_rejected",
+            },
+        )
     };
     wire::log_failure(correlation, &error);
     (
@@ -380,11 +397,25 @@ fn protocol_error(
         .into_response()
 }
 
-fn rejected(correlation: Uuid, status: StatusCode, body: &[u8]) -> Response {
+fn rejected(correlation: Uuid, status: StatusCode, body: &[u8], diagnostic: &[u8]) -> Response {
     let error = if status.is_server_error() {
         sdk_failure("http", "mcp_request_rejected", body)
     } else {
-        tools::invalid("http", "mcp_request_rejected")
+        // rmcp uses the same HTTP status and has no structured discriminator for these.
+        let cause = match (status, diagnostic) {
+            (StatusCode::FORBIDDEN, b"Forbidden: Host header is not allowed") => "host_not_allowed",
+            (
+                StatusCode::FORBIDDEN,
+                b"Forbidden: Invalid Origin header encoding"
+                | b"Forbidden: Invalid Origin header"
+                | b"Forbidden: Origin header is not allowed",
+            ) => "origin_not_allowed",
+            (StatusCode::METHOD_NOT_ALLOWED, _) => "method_not_allowed",
+            (StatusCode::NOT_ACCEPTABLE, _) => "not_acceptable",
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => "unsupported_media_type",
+            _ => "mcp_request_rejected",
+        };
+        tools::invalid("http", cause)
     };
     wire::log_failure(correlation, &error);
     (status, Json(wire::error(&error))).into_response()
@@ -544,7 +575,7 @@ mod tests {
             ),
         ] {
             let body = Bytes::from(body.to_string());
-            let http = rejected(Uuid::nil(), StatusCode::INTERNAL_SERVER_ERROR, &body);
+            let http = rejected(Uuid::nil(), StatusCode::INTERNAL_SERVER_ERROR, &body, b"");
             let rpc = protocol_error(
                 StatusCode::OK,
                 Uuid::nil(),

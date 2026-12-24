@@ -102,11 +102,13 @@ fn bearer_is_required_on_every_path_before_body_read() {
     assert!(server.address.ip().is_loopback());
     assert!(fixture.vault.is_file());
     let mut errors = Vec::new();
+    let correct_token_wrong_scheme = format!("Basic {TOKEN}");
     for path in ["/mcp", "/unknown"] {
         for auth in [
             None,
             Some("Bearer private-wrong"),
             Some("Basic private-credentials"),
+            Some(correct_token_wrong_scheme.as_str()),
             Some("Bearer private-two words"),
         ] {
             let response = server.post(path, auth, json!({}));
@@ -182,6 +184,65 @@ fn job_lookup_failures_fingerprint_private_ids() {
             "ad0c6b0f52c4e510b149ad733bf6e001b74ce513392614f1a982520e7ba023ca",
         ]
     );
+}
+
+#[test]
+fn mcp_handshake_advertises_tools_and_acknowledges_initialized() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let auth = format!("Bearer {TOKEN}");
+    let initialized = server.post("/mcp", Some(&auth), json!({
+        "jsonrpc": "2.0", "id": "handshake", "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    }));
+    assert_eq!(initialized.status(), 200);
+    let reply: Value = initialized.json().unwrap();
+    assert_eq!(reply["id"], "handshake");
+    assert!(
+        reply["result"]["capabilities"]["tools"].is_object(),
+        "{reply}"
+    );
+    let ack = server.post(
+        "/mcp",
+        Some(&auth),
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        }),
+    );
+    assert_eq!(ack.status(), 202);
+    assert!(ack.bytes().unwrap().is_empty());
+    support::assert_attributed(&server.stop_and_logs(), &[]);
+}
+
+#[test]
+fn unknown_tool_arguments_are_refused_without_writes() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let errors = [
+        ("luggage_ingest", json!({
+            "request_id": "extra-top-level", "sources": [{"key":"note","content":"original"}], "vault": "other",
+        })),
+        ("luggage_ingest", json!({
+            "request_id": "extra-in-source", "sources": [{"key":"note","content":"original","extra": true}],
+        })),
+        ("luggage_job", json!({"job_id": "missing", "extra": true})),
+    ].map(|(tool, args)| {
+        let reply = server.tool(tool, args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error = reply["result"]["structuredContent"]["error"].clone();
+        assert_eq!(error["cause"], "invalid_tool_arguments", "{reply}");
+        error
+    });
+    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
+    let rows: u32 = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM sources)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    support::assert_attributed(&server.stop_and_logs(), &errors);
 }
 
 #[test]

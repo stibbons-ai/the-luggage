@@ -32,24 +32,56 @@ fn refusals_have_one_matching_event_and_leak_nothing() {
                 .request(Method::POST, "/mcp")
                 .header("host", "private-host.example"),
             403,
-            "mcp_request_rejected",
+            "host_not_allowed",
         ),
         (
             server
                 .request(Method::POST, "/mcp")
                 .header("origin", "http://private-origin.example"),
             403,
-            "mcp_request_rejected",
+            "origin_not_allowed",
+        ),
+        (
+            server
+                .request(Method::POST, "/mcp")
+                .header("origin", "private-malformed-origin"),
+            403,
+            "origin_not_allowed",
+        ),
+        (
+            server.request(Method::POST, "/mcp").header(
+                "origin",
+                reqwest::header::HeaderValue::from_bytes(b"\xff").unwrap(),
+            ),
+            403,
+            "origin_not_allowed",
         ),
         (
             server.request(Method::GET, "/mcp"),
             405,
-            "mcp_request_rejected",
+            "method_not_allowed",
         ),
         (
             server.request(Method::PUT, "/mcp"),
             405,
-            "mcp_request_rejected",
+            "method_not_allowed",
+        ),
+        (
+            server
+                .request(Method::POST, "/mcp")
+                .headers(reqwest::header::HeaderMap::from_iter([(
+                    reqwest::header::ACCEPT,
+                    reqwest::header::HeaderValue::from_static("text/plain"),
+                )])),
+            406,
+            "not_acceptable",
+        ),
+        (
+            server
+                .request(Method::POST, "/mcp")
+                .header("content-type", "text/plain"),
+            415,
+            "unsupported_media_type",
         ),
     ] {
         let response = request.json(&json!({"private-body": 1})).send().unwrap();
@@ -105,10 +137,32 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let mut errors = Vec::new();
-    for body in [
-        r#"{"jsonrpc":"2.0","id":1,"method":"private-method","params":{"key":"private-arg"}}"#,
-        r#"{"jsonrpc":"2.0","id":1,"method":"private-malformed""#,
-        r#"[{"jsonrpc":"2.0","id":1,"method":"private-batch"}]"#,
+    for (body, id, cause) in [
+        (
+            r#"{"jsonrpc":"2.0","id":"abc","method":"private-method","params":{"key":"private-arg"}}"#,
+            json!("abc"),
+            "mcp_method_not_found",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"private-malformed""#,
+            Value::Null,
+            "mcp_parse_error",
+        ),
+        (
+            r#"[{"jsonrpc":"2.0","id":42,"method":"private-batch"}]"#,
+            Value::Null,
+            "mcp_invalid_request",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"server/discover","params":{}}"#,
+            json!(42),
+            "mcp_invalid_params",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"luggage_job","arguments":"private-arguments"}}"#,
+            json!(42),
+            "invalid_tool_arguments",
+        ),
     ] {
         let response = server
             .request(Method::POST, "/mcp")
@@ -119,13 +173,16 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
         let text = response.text().unwrap();
         assert!(!text.contains("private-"), "{text}");
         let mut reply: Value = serde_json::from_str(&text).unwrap();
-        let error = if reply["jsonrpc"] == "2.0" {
-            reply["error"]["data"]["error"].take()
+        assert_eq!(reply["jsonrpc"], "2.0", "{text}");
+        assert_eq!(reply.get("id"), Some(&id), "{text}");
+        let error = if cause == "invalid_tool_arguments" {
+            assert_eq!(reply["result"]["isError"], true, "{text}");
+            reply["result"]["structuredContent"]["error"].take()
         } else {
-            reply["error"].take()
+            reply["error"]["data"]["error"].take()
         };
         assert_eq!(error["code"], "invalid_request", "{text}");
-        assert_eq!(error["cause"], "mcp_request_rejected", "{text}");
+        assert_eq!(error["cause"], cause, "{text}");
         errors.push(error);
     }
     assert_attributed(&server.stop_and_logs(), &errors);
@@ -193,7 +250,7 @@ fn configured_host_is_added_to_defaults() {
     assert_eq!(unlisted.status(), 403);
     assert_eq!(
         unlisted.json::<Value>().unwrap()["error"]["cause"],
-        "mcp_request_rejected"
+        "host_not_allowed"
     );
     let cli = job(server.address.port(), "missing", true);
     assert_eq!(cli.status.code(), Some(1));
