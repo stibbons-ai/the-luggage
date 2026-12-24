@@ -57,7 +57,7 @@ pub(crate) fn open(
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
             .map_err(sql_error)?;
         if result != "ok" {
-            return Err(store_error(StoreFailure::Corrupt));
+            return Err(store_error(StoreError::read(StoreFailure::Corrupt)));
         }
     }
     let write = open_writer(&path, identity, vault)?;
@@ -249,11 +249,11 @@ fn file_error(error: io::Error) -> DomainError {
 }
 
 fn sql_error(error: rusqlite::Error) -> DomainError {
-    store_error(super::failure(&error))
+    store_error(super::failure(error, StoreError::read))
 }
 
-fn store_error(failure: StoreFailure) -> DomainError {
-    let mut error = DomainError::from(StoreError::read(failure));
+fn store_error(error: StoreError) -> DomainError {
+    let mut error = DomainError::from(error);
     error.operation = "open_vault";
     error
 }

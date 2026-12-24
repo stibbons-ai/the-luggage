@@ -3,6 +3,8 @@ use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, Retryability, 
 
 struct FailingStore(StoreFailure);
 
+const ADAPTER_DIAGNOSTIC: i32 = 1234;
+
 impl IngestionStore for FailingStore {
     fn submit(
         &self,
@@ -14,11 +16,11 @@ impl IngestionStore for FailingStore {
             sources[0].hash.to_string(),
             "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
         );
-        Err(StoreError::submit(self.0))
+        Err(StoreError::submit(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
     }
 
     fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
-        Err(StoreError::read(self.0))
+        Err(StoreError::read(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
     }
 }
 
@@ -85,6 +87,13 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
             NotApplied,
         ),
         (
+            StoreFailure::OutOfMemory,
+            "storage_failed",
+            "storage_out_of_memory",
+            Retryable,
+            NotApplied,
+        ),
+        (
             StoreFailure::Other,
             "storage_failed",
             "storage_other",
@@ -105,6 +114,7 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.retryability, retryability);
         assert_eq!(error.effect, effect);
         assert_eq!(error.request_id, Some(request));
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         let job = JobId::new("job-1".into()).unwrap();
         let error = Ingestion::new(FailingStore(failure))
             .job(job.clone())
@@ -115,9 +125,11 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.retryability, retryability);
         assert_eq!(error.effect, NotApplied);
         assert_eq!(error.job_id, Some(job));
-        let commit = StoreError::commit(failure);
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
+        let commit = StoreError::commit(failure).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC));
         let error = luggage_domain::DomainError::from(commit);
         assert_eq!(error.effect, Unknown);
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         assert_eq!(error.retryability, Retryable);
     }
 }

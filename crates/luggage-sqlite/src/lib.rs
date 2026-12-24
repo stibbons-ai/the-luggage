@@ -27,7 +27,14 @@ impl SqliteStore {
         ))
     }
 
-    fn receipt(&self, db: &Connection, job_id: JobId) -> Result<AcceptedJob, StoreFailure> {
+    fn receipt(
+        &self,
+        db: &Connection,
+        job_id: JobId,
+        stage: fn(StoreFailure) -> StoreError,
+    ) -> Result<AcceptedJob, StoreError> {
+        let sql_error = |error| failure(error, stage);
+        let corrupt = || stage(StoreFailure::Corrupt);
         let (request, accepted_at_unix_ms): (String, i64) = db
             .query_row(
                 "SELECT request_id, accepted_at_unix_ms FROM jobs WHERE id=?1",
@@ -35,35 +42,31 @@ impl SqliteStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|error| failure(&error))?
-            .ok_or(StoreFailure::NotFound)?;
-        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original) FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(|error| failure(&error))?;
-        let mut rows = statement
-            .query([job_id.as_str()])
-            .map_err(|error| failure(&error))?;
+            .map_err(sql_error)?
+            .ok_or_else(|| stage(StoreFailure::NotFound))?;
+        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original) FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(sql_error)?;
+        let mut rows = statement.query([job_id.as_str()]).map_err(sql_error)?;
         let mut sources: Vec<SourceReceipt> = Vec::new();
-        while let Some(row) = rows.next().map_err(|error| failure(&error))? {
-            let key = row.get(0).map_err(|error| failure(&error))?;
-            let key = SourceKey::new(key).ok_or(StoreFailure::Corrupt)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let key = row.get(0).map_err(sql_error)?;
+            let key = SourceKey::new(key).ok_or_else(corrupt)?;
             if sources.last().is_some_and(|source| source.key == key) {
-                return Err(StoreFailure::Corrupt);
+                return Err(corrupt());
             }
-            let hash = row
-                .get::<_, [u8; 32]>(1)
-                .map_err(|_| StoreFailure::Corrupt)?;
-            let bytes: i64 = row.get(2).map_err(|error| failure(&error))?;
+            let hash = row.get::<_, [u8; 32]>(1).map_err(|_| corrupt())?;
+            let bytes: i64 = row.get(2).map_err(sql_error)?;
             sources.push(SourceReceipt {
                 key,
                 hash: ContentHash::new(hash),
-                bytes: bytes.try_into().map_err(|_| StoreFailure::Corrupt)?,
+                bytes: bytes.try_into().map_err(|_| corrupt())?,
             });
         }
         if sources.is_empty() {
-            return Err(StoreFailure::Corrupt);
+            return Err(corrupt());
         }
         Ok(AcceptedJob {
             job_id,
-            request_id: RequestId::new(request).ok_or(StoreFailure::Corrupt)?,
+            request_id: RequestId::new(request).ok_or_else(corrupt)?,
             vault: self.vault.clone(),
             accepted_at_unix_ms,
             sources,
@@ -78,7 +81,7 @@ impl IngestionStore for SqliteStore {
         job_id: &JobId,
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError> {
-        let before_commit = |error| StoreError::submit(failure(&error));
+        let before_commit = |error| failure(error, StoreError::submit);
         let mut db = self
             .write
             .lock()
@@ -97,7 +100,7 @@ impl IngestionStore for SqliteStore {
         if let Some(prior) = prior {
             let prior =
                 JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
-            let job = self.receipt(&tx, prior).map_err(StoreError::submit)?;
+            let job = self.receipt(&tx, prior, StoreError::submit)?;
             let mut submitted = sources.iter().collect::<Vec<_>>();
             submitted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
             if submitted.len() != job.sources.len()
@@ -137,11 +140,9 @@ impl IngestionStore for SqliteStore {
                 }
             }
         }
-        let result = self
-            .receipt(&tx, job_id.clone())
-            .map_err(StoreError::submit)?;
+        let result = self.receipt(&tx, job_id.clone(), StoreError::submit)?;
         tx.commit()
-            .map_err(|error| StoreError::commit(failure(&error)))?;
+            .map_err(|error| failure(error, StoreError::commit))?;
         Ok(result)
     }
 
@@ -150,21 +151,23 @@ impl IngestionStore for SqliteStore {
             .read
             .lock()
             .map_err(|_| StoreError::read(StoreFailure::Other))?;
-        self.receipt(&db, job_id.clone()).map_err(StoreError::read)
+        self.receipt(&db, job_id.clone(), StoreError::read)
     }
 }
 
-fn failure(error: &rusqlite::Error) -> StoreFailure {
+fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> StoreError {
     use rusqlite::ErrorCode::*;
-    match error.sqlite_error_code() {
+    let kind = match error.sqlite_error_code() {
         Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => StoreFailure::Busy,
         Some(DiskFull) => StoreFailure::Full,
         Some(ReadOnly | PermissionDenied) => StoreFailure::ReadOnly,
         Some(SystemIoFailure | CannotOpen) => StoreFailure::Io,
         Some(DatabaseCorrupt | NotADatabase) => StoreFailure::Corrupt,
         Some(ConstraintViolation | TypeMismatch) => StoreFailure::Constraint,
+        Some(OutOfMemory) => StoreFailure::OutOfMemory,
         _ => StoreFailure::Other,
-    }
+    };
+    stage(kind).with_diagnostic_code(error.sqlite_error().map(|error| error.extended_code.get()))
 }
 
 #[cfg(test)]
@@ -183,6 +186,9 @@ mod tests {
             (SQLITE_READONLY, StoreFailure::ReadOnly),
             (SQLITE_PERM, StoreFailure::ReadOnly),
             (SQLITE_IOERR, StoreFailure::Io),
+            (SQLITE_IOERR_FSYNC, StoreFailure::Io),
+            (SQLITE_IOERR_READ, StoreFailure::Io),
+            (SQLITE_NOMEM, StoreFailure::OutOfMemory),
             (SQLITE_CANTOPEN, StoreFailure::Io),
             (SQLITE_CORRUPT, StoreFailure::Corrupt),
             (SQLITE_NOTADB, StoreFailure::Corrupt),
@@ -190,12 +196,16 @@ mod tests {
             (SQLITE_MISMATCH, StoreFailure::Constraint),
             (SQLITE_ERROR, StoreFailure::Other),
         ] {
-            let actual = failure(&rusqlite::Error::SqliteFailure(Error::new(code), None));
+            let actual = DomainError::from(failure(
+                rusqlite::Error::SqliteFailure(Error::new(code), None),
+                StoreError::read,
+            ));
             assert_eq!(
-                std::mem::discriminant(&actual),
-                std::mem::discriminant(&expected),
-                "SQLite code {code}: {actual:?}, expected {expected:?}"
+                actual.cause,
+                DomainError::from(StoreError::read(expected)).cause,
+                "SQLite code {code}"
             );
+            assert_eq!(actual.diagnostic_code, Some(code));
         }
     }
 

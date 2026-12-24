@@ -275,6 +275,7 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     let mut assert_failure = |id: &str, cause: &str| {
         let tool = server.tool("luggage_job", json!({"job_id": id}));
         assert_eq!(tool["result"]["isError"], true, "{tool}");
+        assert!(!tool.to_string().contains("diagnostic_code"), "{tool}");
         let tool = &tool["result"]["structuredContent"];
         assert_eq!(
             tool["error"],
@@ -294,7 +295,19 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     db.execute_batch("ALTER TABLE sources RENAME TO moved")
         .unwrap();
     assert_failure(&first, "storage_other");
-    assert_attributed(&server.stop_and_logs(), &errors);
+    let logs = server.stop_and_logs();
+    assert_attributed(&logs, &errors);
+    let diagnostics = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .map(|event| event["fields"].get("diagnostic_code").cloned())
+        .collect::<Vec<_>>();
+    let sql_error = Some(json!(rusqlite::ffi::SQLITE_ERROR));
+    assert_eq!(
+        diagnostics,
+        [None, None, None, None, sql_error.clone(), sql_error]
+    );
 }
 
 #[test]

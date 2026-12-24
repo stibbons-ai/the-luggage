@@ -560,23 +560,29 @@ fn refuses_incompatible_changes_in_wal_without_changing_main_or_wal() {
 #[test]
 fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
-    let attempt = |path: &Path, name: &str, cause: &str| {
+    let attempt = |path: &Path, name: &str, cause: &str, diagnostic| {
         let before = fs::read(path).unwrap();
         let error = SqliteStore::open(path, VaultName::new(name.into()).unwrap())
             .err()
             .unwrap();
         assert_eq!(error.cause, cause);
+        assert_eq!(error.diagnostic_code, diagnostic);
         assert_eq!(fs::read(path).unwrap(), before);
     };
     let invalid = dir.path().join("invalid");
     fs::write(&invalid, b"not SQLite").unwrap();
-    attempt(&invalid, "work", "storage_corrupt");
+    attempt(
+        &invalid,
+        "work",
+        "storage_corrupt",
+        Some(rusqlite::ffi::SQLITE_NOTADB),
+    );
     let path = dir.path().join("vault.sqlite");
     drop(open(&path));
     let db = Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA user_version=999").unwrap();
     drop(db);
-    attempt(&path, "work", "unsupported_vault_schema");
+    attempt(&path, "work", "unsupported_vault_schema", None);
     assert_eq!(
         SqliteStore::open(dir.path(), VaultName::new("work".into()).unwrap())
             .err()

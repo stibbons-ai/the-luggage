@@ -31,6 +31,7 @@ pub enum StoreFailure {
     Io,
     Corrupt,
     Constraint,
+    OutOfMemory,
     Other,
 }
 
@@ -39,6 +40,7 @@ pub struct StoreError {
     operation: &'static str,
     failure: StoreFailure,
     commit: bool,
+    diagnostic_code: Option<i32>,
 }
 
 impl StoreError {
@@ -47,6 +49,7 @@ impl StoreError {
             operation: "ingest",
             failure,
             commit: false,
+            diagnostic_code: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl StoreError {
             operation: "job",
             failure,
             commit: false,
+            diagnostic_code: None,
         }
     }
 
@@ -63,6 +67,11 @@ impl StoreError {
             commit: true,
             ..Self::submit(failure)
         }
+    }
+
+    pub fn with_diagnostic_code(mut self, code: Option<i32>) -> Self {
+        self.diagnostic_code = code;
+        self
     }
 }
 
@@ -79,24 +88,16 @@ impl From<StoreError> for DomainError {
             StoreFailure::Io => (StorageFailed, "storage_io", Retryable),
             StoreFailure::Corrupt => (StorageFailed, "storage_corrupt", Permanent),
             StoreFailure::Constraint => (StorageFailed, "storage_constraint", Permanent),
+            StoreFailure::OutOfMemory => (StorageFailed, "storage_out_of_memory", Retryable),
             StoreFailure::Other => (StorageFailed, "storage_other", Permanent),
         };
-        if error.commit {
-            Self::new(
-                code,
-                error.operation,
-                cause,
-                Retryable,
-                EffectStatus::Unknown,
-            )
+        let (retryability, effect) = if error.commit {
+            (Retryable, EffectStatus::Unknown)
         } else {
-            Self::new(
-                code,
-                error.operation,
-                cause,
-                retryability,
-                EffectStatus::NotApplied,
-            )
-        }
+            (retryability, EffectStatus::NotApplied)
+        };
+        let mut mapped = Self::new(code, error.operation, cause, retryability, effect);
+        mapped.diagnostic_code = error.diagnostic_code;
+        mapped
     }
 }

@@ -63,6 +63,8 @@ pub struct DomainError {
     pub effect: EffectStatus,
     pub request_id: Option<RequestId>,
     pub job_id: Option<JobId>,
+    /// Private adapter diagnostic; never serialize in a public reply.
+    pub diagnostic_code: Option<i32>,
 }
 
 impl DomainError {
@@ -81,6 +83,7 @@ impl DomainError {
             effect,
             request_id: None,
             job_id: None,
+            diagnostic_code: None,
         }
     }
 }
