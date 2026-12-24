@@ -336,7 +336,7 @@ fn write_before_read_gets_complete_upload_refusals() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let data = vec![b'x'; 1024 * 1024];
-    let send = |mib, authorized, code, cause| {
+    let send = |mib, authorized, code, cause, retryability| {
         let framing = format!("Content-Length: {}\r\n", mib * data.len());
         let mut stream = upload(&server, &framing, authorized);
         for _ in 0..mib {
@@ -351,14 +351,16 @@ fn write_before_read_gets_complete_upload_refusals() {
         stream.read_to_string(&mut body).unwrap();
         let reply: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(reply["error"]["cause"], cause);
+        assert_eq!(reply["error"]["retryability"], retryability, "{cause}");
+        assert_eq!(reply["error"]["effect"], "not_applied", "{cause}");
     };
-    send(5, false, 401, "invalid_bearer");
-    send(40, true, 413, "body_limit");
+    send(5, false, 401, "invalid_bearer", "permanent");
+    send(40, true, 413, "body_limit", "permanent");
     let held = "Content-Length: 131072\r\nExpect: 100-continue\r\n";
     let (mut first, mut second) = (raw(&server, held), raw(&server, held));
     assert_eq!(status(&mut first), 100);
     assert_eq!(status(&mut second), 100);
-    send(1, true, 503, "body_pool_full");
+    send(1, true, 503, "body_pool_full", "retryable");
 }
 
 #[test]

@@ -90,6 +90,8 @@ fn refusals_have_one_matching_event_and_leak_nothing() {
         let error = response.json::<Value>().unwrap()["error"].take();
         assert_eq!(error["code"], "invalid_request");
         assert_eq!(error["cause"], cause);
+        assert_eq!(error["retryability"], "permanent", "{cause}");
+        assert_eq!(error["effect"], "not_applied", "{cause}");
         errors.push(error);
     }
 
@@ -116,6 +118,8 @@ fn refusals_have_one_matching_event_and_leak_nothing() {
         assert_eq!(actual, status);
         assert_eq!(error["code"], code);
         assert_eq!(error["cause"], cause);
+        assert_eq!(error["retryability"], "permanent", "{cause}");
+        assert_eq!(error["effect"], "not_applied", "{cause}");
         errors.push(error);
     }
 
@@ -289,6 +293,8 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
         (503, &json!("body_pool_full"))
     );
     assert_eq!(full["error"]["code"], "overloaded");
+    assert_eq!(full["error"]["retryability"], "retryable", "body_pool_full");
+    assert_eq!(full["error"]["effect"], "not_applied", "body_pool_full");
     let mut errors = vec![full["error"].clone()];
     let cli = job(server.address.port(), "missing", true);
     assert_eq!(cli.status.code(), Some(1));
@@ -299,6 +305,8 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
         let (code, mut reply) = refusal(stream);
         let stopping = reply["error"].take();
         assert_eq!((code, &stopping["cause"]), (503, &json!("server_stopping")));
+        assert_eq!(stopping["retryability"], "retryable", "server_stopping");
+        assert_eq!(stopping["effect"], "not_applied", "server_stopping");
         errors.push(stopping);
     }
     server.wait_for_shutdown();

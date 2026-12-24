@@ -210,6 +210,8 @@ mod tests {
         assert_eq!(client.url.as_str(), "http://127.0.0.1:7414/mcp");
         let inline = parse("token='never-echo-inline-secret'").err().unwrap();
         assert_eq!(inline.cause, "invalid_config");
+        assert_eq!(inline.retryability, Retryability::Permanent);
+        assert_eq!(inline.effect, EffectStatus::NotApplied);
         assert!(!inline.to_string().contains("never-echo-inline-secret"));
         for fields in [String::new(), format!("{token_file}token_env='TOKEN'\n")] {
             assert_eq!(
