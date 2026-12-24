@@ -1498,7 +1498,7 @@ fn durare_exits_after_losing_recovery_claim() {
          WHEN OLD.workflow_uuid='revision-1' BEGIN SELECT RAISE(IGNORE); END",
     )
     .unwrap();
-    s.accepted(&submission(1, &[1]));
+    let _request = s.send_unacknowledged(&submission(1, &[1]));
     let status = s.wait_for_exit(WAIT, "recovery generation changed");
     assert_eq!(status.code(), Some(1), "{status}");
     conn.execute_batch("DROP TRIGGER lose").unwrap();
