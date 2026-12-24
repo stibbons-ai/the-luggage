@@ -350,11 +350,7 @@ mod tests {
             _: &[PreparedSource],
         ) -> Result<AcceptedJob, StoreError> {
             let _ = self.entered.lock().unwrap().take().unwrap().send(());
-            let _ = self
-                .release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2));
+            let _ = self.release.lock().unwrap().recv();
             Err(StoreError::submit(StoreFailure::Other))
         }
 
@@ -429,10 +425,41 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(read.code, ErrorCode::JobNotFound);
+        let mut finish = std::pin::pin!(crate::server::finish(std::future::ready(()), &tools));
+        let state =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(finish.as_mut().poll(cx))).await;
+        assert!(
+            state.is_pending(),
+            "shutdown left a dispatched write running"
+        );
         release.send(()).unwrap();
-        let _slot = timeout(Duration::from_secs(1), tools.submissions.slot.acquire())
+        timeout(Duration::from_secs(1), finish).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_leaves_the_slot_to_a_request_still_being_served() {
+        let tools = Tools::new(StalledStore {
+            entered: Mutex::new(None),
+            release: Mutex::new(mpsc::channel().1),
+        });
+        let serving = async {
+            tokio::task::yield_now().await;
+            let app = tools.ingestion.clone();
+            blocking(
+                &tools.status,
+                "job",
+                CALL_DEADLINE,
+                &CancellationToken::new(),
+                move || app.job(JobId::new("unknown".into()).unwrap()),
+            )
             .await
-            .unwrap()
-            .unwrap();
+        };
+        let served = timeout(
+            Duration::from_secs(1),
+            crate::server::finish(serving, &tools),
+        )
+        .await
+        .expect("shutdown must not starve a served request");
+        assert_eq!(served.unwrap_err().code, ErrorCode::JobNotFound);
     }
 }

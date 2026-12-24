@@ -130,17 +130,23 @@ async fn run<S: IngestionStore + Send + Sync + 'static>(
     stop.cancel();
     #[cfg(test)]
     tracing::info!("test_shutdown_started");
-    match timeout(SHUTDOWN_DEADLINE, async {
-        tokio::join!(&mut serving, tools.drain()).0
-    })
-    .await
-    {
+    match timeout(SHUTDOWN_DEADLINE, finish(serving, &tools)).await {
         Ok(result) => result.map_err(|_| startup("server_failed")),
         Err(_) => {
             tracing::warn!("shutdown_deadline");
             Ok(())
         }
     }
+}
+
+pub(crate) async fn finish<S: IngestionStore, T>(
+    serving: impl Future<Output = T>,
+    tools: &Tools<S>,
+) -> T {
+    // A served request may still need a slot; drain only detached calls.
+    let result = serving.await;
+    let _slots = tools.drain().await;
+    result
 }
 
 fn http<S: IngestionStore + Send + Sync + 'static>(
