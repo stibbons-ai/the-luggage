@@ -286,6 +286,89 @@ fn tools_list_exposes_both_input_schemas() {
 }
 
 #[test]
+fn negotiated_stateless_mcp_discovers_tools_and_matches_legacy_receipts() {
+    const VERSION: &str = "2026-07-28";
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let negotiated = |mut query: Value| {
+        let mut request = server
+            .request(reqwest::Method::POST, "/mcp")
+            .header("MCP-Protocol-Version", VERSION)
+            .header("Mcp-Method", query["method"].as_str().unwrap());
+        if let Some(name) = query["params"]["name"].as_str() {
+            request = request.header("Mcp-Name", name);
+        }
+        query["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": VERSION,
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let response = request.json(&query).send().unwrap();
+        let status = response.status();
+        let mut reply: Value = response.json().unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
+        assert_eq!(reply["id"], query["id"], "{reply}");
+        assert!(reply["result"].is_object(), "{reply}");
+        reply["result"].take()
+    };
+
+    let discover = negotiated(json!({"jsonrpc":"2.0", "id":1, "method":"server/discover"}));
+    assert!(
+        discover["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(VERSION)),
+        "{discover}"
+    );
+    assert!(discover["capabilities"]["tools"].is_object(), "{discover}");
+    let list = negotiated(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}));
+    let mut names = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["luggage_ingest", "luggage_job"]);
+
+    let source = json!({
+        "request_id": "negotiated-replay", "sources": [{"key":"example", "content":"original"}]
+    });
+    let accepted = negotiated(support::tool_request("luggage_ingest", source.clone()));
+    assert_ne!(accepted["isError"], true, "{accepted}");
+    let receipt = &accepted["structuredContent"];
+    assert_eq!(receipt["state"], "accepted", "{accepted}");
+    assert_eq!(receipt["request_id"], "negotiated-replay", "{accepted}");
+    assert_eq!(
+        *receipt,
+        server.tool("luggage_ingest", source)["result"]["structuredContent"]
+    );
+    let lookup = json!({"job_id": receipt["job_id"].as_str().unwrap()});
+    let found = negotiated(support::tool_request("luggage_job", lookup.clone()));
+    assert_ne!(found["isError"], true, "{found}");
+    assert_eq!(found["structuredContent"], *receipt);
+    assert_eq!(
+        server.tool("luggage_job", lookup)["result"]["structuredContent"],
+        *receipt
+    );
+
+    let missing = json!({"job_id": "private-negotiated-missing"});
+    let refused = negotiated(support::tool_request("luggage_job", missing.clone()));
+    let legacy = server.tool("luggage_job", missing);
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(legacy["result"]["isError"], true, "{legacy}");
+    assert_eq!(
+        refused["structuredContent"],
+        legacy["result"]["structuredContent"]
+    );
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "job_not_found");
+    assert_eq!(error["job_id"], "private-negotiated-missing");
+    support::assert_attributed(&server.stop_and_logs(), &[error.clone(), error.clone()]);
+}
+
+#[test]
 fn server_accepts_original_above_sdk_default_body_limit() {
     let fixture = Fixture::new();
     let server = fixture.start();
