@@ -83,6 +83,19 @@ fn replay_and_revision_contract_survive_reopen() {
 }
 
 #[test]
+fn replay_orders_reused_older_sources_by_key() {
+    fn contract<S: IngestionStore>(app: &Ingestion<S>) {
+        submit(app, "first", &[("b", b"older")]).unwrap();
+        let sources = [("a", &b"new"[..]), ("b", &b"older"[..])];
+        let accepted = submit(app, "second", &sources).unwrap();
+        assert_eq!(submit(app, "second", &sources).unwrap(), accepted);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    contract(&Ingestion::new(open(&dir.path().join("vault.sqlite"))));
+}
+
+#[test]
 fn concurrent_first_open_and_replay_converge() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
