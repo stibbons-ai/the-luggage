@@ -172,9 +172,25 @@ impl Server {
                 .spawn()
                 .unwrap(),
         );
-        let events = lines(process.0.stdout.take().unwrap(), false);
-        let diagnostics = lines(process.0.stderr.take().unwrap(), true);
-        let ready = receive(&events, |line| line.starts_with("ready "));
+        let (send_ready, readiness) = mpsc::channel();
+        let mut send_ready = Some(send_ready);
+        let events = lines(process.0.stdout.take().unwrap(), move |line| {
+            if line.starts_with("ready ")
+                && let Some(send) = send_ready.take()
+            {
+                let _ = send.send(line);
+                None
+            } else {
+                Some(line)
+            }
+        });
+        let diagnostics = lines(process.0.stderr.take().unwrap(), |line| {
+            eprintln!("{line}");
+            Some(line)
+        });
+        let ready = readiness
+            .recv_timeout(WAIT)
+            .expect("server did not print 'ready'");
         let address = ready.split_whitespace().nth(1).unwrap().parse().unwrap();
         let version = ready.split("version=").nth(1).unwrap().into();
         let client = Client::builder()
@@ -277,13 +293,17 @@ impl Server {
     }
 }
 
-fn lines(reader: impl std::io::Read + Send + 'static, stderr: bool) -> mpsc::Receiver<String> {
+fn lines(
+    reader: impl std::io::Read + Send + 'static,
+    route: impl FnMut(String) -> Option<String> + Send + 'static,
+) -> mpsc::Receiver<String> {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            if stderr {
-                eprintln!("{line}");
-            }
+        for line in BufReader::new(reader)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(route)
+        {
             if send.send(line).is_err() {
                 break;
             }

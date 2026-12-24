@@ -12,6 +12,47 @@ use std::{
 };
 use support::*;
 
+fn start_fixture(dir: &Path, script: &str) -> Server {
+    use std::os::unix::fs::PermissionsExt;
+
+    let binary = dir.join("server");
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let unused = "127.0.0.1:9".parse().unwrap();
+    Server::start(
+        &binary,
+        &dir.join("vault.db"),
+        "pipeline",
+        unused,
+        unused,
+        &[],
+    )
+}
+
+#[test]
+fn server_preserves_marker_order_across_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_fixture(
+        dir.path(),
+        "#!/bin/sh\n\
+         echo 'at startup.marker'\n\
+         echo 'at startup.second'\n\
+         echo 'ready 127.0.0.1:9876 version=fixture'\n\
+         echo 'at startup.third'\n\
+         exec /bin/sleep 30\n",
+    );
+    server.at("startup.marker");
+    server.at("startup.second");
+    server.at("startup.third");
+}
+
+#[test]
+#[should_panic(expected = "server did not print 'ready': Disconnected")]
+fn server_reports_exit_before_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    start_fixture(dir.path(), "#!/bin/sh\nexit 1\n");
+}
+
 #[test]
 fn exact_sets_request_replay_and_conflict() {
     for engine in ENGINES {
