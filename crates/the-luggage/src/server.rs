@@ -687,6 +687,33 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn body_slot_wait_ends_on_release_deadline_or_shutdown() {
+        use std::{
+            convert::Infallible,
+            pin::Pin,
+            task::{Context, Poll, ready},
+        };
+
+        use http_body::Frame;
+        use tokio::time::{Sleep, advance, sleep};
+
+        struct DelayedBody {
+            delay: Pin<Box<Sleep>>,
+            bytes: Option<Bytes>,
+        }
+
+        impl http_body::Body for DelayedBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                ready!(self.delay.as_mut().poll(cx));
+                Poll::Ready(self.bytes.take().map(|bytes| Ok(Frame::data(bytes))))
+            }
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let (store, _) = SqliteStore::open(
             &temp.path().join("vault"),
@@ -702,7 +729,7 @@ mod tests {
             Duration::from_millis(10),
         );
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let request = || {
+        let request = |body_payload| {
             Request::builder()
                 .method("POST")
                 .uri("/mcp")
@@ -711,13 +738,21 @@ mod tests {
                 .header("accept", "application/json, text/event-stream")
                 .header("content-type", "application/json")
                 .header("content-length", body.len())
-                .body(Body::from(body))
+                .body(body_payload)
                 .unwrap()
         };
         let _held = state.small.acquire_many(15).await.unwrap();
         for outcome in ["released", "body_pool_full", "server_stopping"] {
             let last = state.small.acquire().await.unwrap();
-            let mut query = std::pin::pin!(receive(&state, request()));
+            let body_payload = if outcome == "released" {
+                Body::new(DelayedBody {
+                    delay: Box::pin(sleep(Duration::from_millis(28))),
+                    bytes: Some(Bytes::from_static(body.as_bytes())),
+                })
+            } else {
+                Body::from(body)
+            };
+            let mut query = std::pin::pin!(receive(&state, request(body_payload)));
             let first =
                 std::future::poll_fn(|cx| std::task::Poll::Ready(query.as_mut().poll(cx))).await;
             assert!(
@@ -727,9 +762,15 @@ mod tests {
             match outcome {
                 "released" => {
                     // The upload deadline must not start until a slot is granted.
-                    tokio::time::advance(Duration::from_millis(20)).await;
+                    advance(Duration::from_millis(20)).await;
                     drop(last);
-                    assert_eq!(query.await.unwrap().status(), 200);
+                    assert_eq!(
+                        query
+                            .await
+                            .map(|reply| reply.status())
+                            .map_err(|reply| reply.status()),
+                        Ok(StatusCode::OK)
+                    );
                 }
                 cause => {
                     let started = tokio::time::Instant::now();
