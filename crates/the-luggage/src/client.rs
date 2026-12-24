@@ -156,10 +156,10 @@ fn refusal(status: StatusCode) -> DomainError {
 }
 
 fn transport_failure(error: reqwest::Error) -> DomainError {
-    if error.is_timeout() {
-        deadline()
-    } else if error.is_connect() {
+    if error.is_connect() {
         unavailable("server_unreachable")
+    } else if error.is_timeout() {
+        deadline()
     } else {
         unavailable("mcp_transport_failed")
     }

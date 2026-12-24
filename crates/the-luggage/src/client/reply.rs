@@ -41,7 +41,7 @@ struct RpcError<'a> {
     data: &'a RawValue,
 }
 
-// Unknown fields are ignored: an additive server change must not break an older CLI.
+// Ignore extra fields, but reject unknown states and error codes.
 #[derive(Deserialize)]
 struct Receipt {
     schema_version: u32,

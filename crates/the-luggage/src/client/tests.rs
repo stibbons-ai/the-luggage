@@ -8,7 +8,7 @@ use std::{
 use luggage_domain::{DomainError, EffectStatus, ErrorCode};
 use tokio::sync::oneshot;
 
-use super::read_body;
+use super::{read_body, transport_failure};
 
 const CHUNKED: &str = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
 const PARTIAL: &str =
@@ -68,6 +68,40 @@ async fn truncated_response_body_keeps_the_http_refusal() {
     assert_eq!(
         (error.code, error.cause),
         (ErrorCode::Overloaded, "server_unavailable")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_timeout_reports_not_applied() {
+    struct StalledDns;
+    impl reqwest::dns::Resolve for StalledDns {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let transport = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(StalledDns))
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get("http://localhost")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        transport.is_connect() && transport.is_timeout(),
+        "{transport:?}"
+    );
+    let error = transport_failure(transport);
+    assert_eq!(
+        (error.code, error.cause, error.effect),
+        (
+            ErrorCode::TransportFailed,
+            "server_unreachable",
+            EffectStatus::NotApplied
+        )
     );
 }
 
