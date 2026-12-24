@@ -1,0 +1,14 @@
+name: Self-hosted
+
+# Placeholder: the org runner group only accepts workflows that exist on main.
+# Public repo: gate untrusted pull requests before adding a self-hosted job here.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  placeholder:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Self-hosted macOS job not configured yet"
