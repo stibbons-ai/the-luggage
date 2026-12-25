@@ -208,14 +208,24 @@ const job = (source, name) => {
   assert.ok(body, `missing job ${name}`);
   return body;
 };
+const triggers = (source) => source.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " ");
+const step = (body, id) => {
+  const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n|\\n)*)`, "m"));
+  assert.ok(match, `missing step ${id}`);
+  return match[1];
+};
 // Compare the whole job condition, not a substring that can be weakened with `|| ...`.
 const condition = (body) => body.match(/^    if: *(?:>-? *\n((?:^      .*\n)+)|([^\n]*))/m)
   ?.slice(1).find((part) => part !== undefined).trim().replace(/\s+/g, " ");
 
 test("self-hosted has only the main push and trusted PR target triggers", () => {
-  assert.equal(selfHosted.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " "),
+  assert.equal(triggers(selfHosted),
     "push: branches: [main] pull_request_target: branches: [main] types: [opened, synchronize, reopened]");
   assert.deepEqual([...selfHosted.split("\njobs:\n")[1].matchAll(/^  (\w+): *$/gm)].map((m) => m[1]), ["gate", "macos", "stale"]);
+});
+
+test("hosted CI has only unrestricted pull requests and main pushes as triggers", () => {
+  assert.equal(triggers(ci), "pull_request: push: branches: [main]");
 });
 
 test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
@@ -228,8 +238,9 @@ test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
   assert.match(gate, /^ +ref: \$\{\{ github\.sha \}\}$/m);
   assert.match(gate, /^ +persist-credentials: false$/m);
   assert.match(gate, /^ +test "\$head" = "\$GITHUB_SHA"$/m);
-  assert.match(gate, /^ +SELF_HOSTED_MACOS_ENABLED: \$\{\{ vars\.SELF_HOSTED_MACOS_ENABLED \}\}$/m);
-  assert.match(gate, /^ +run: node \.github\/self-hosted\/gate\.mjs$/m);
+  const decideStep = step(gate, "decide");
+  assert.match(decideStep, /^        run: node \.github\/self-hosted\/gate\.mjs$/m);
+  assert.match(decideStep, /^ +SELF_HOSTED_MACOS_ENABLED: \$\{\{ vars\.SELF_HOSTED_MACOS_ENABLED \}\}$/m);
   for (const key of ["run", "sha", "attempt"]) assert.ok(gate.includes(`${key}: \${{ steps.decide.outputs.${key} }}`));
 });
 
@@ -269,7 +280,8 @@ test("hosted macOS skips only for covered events with the switch on", (t) => {
   const check = job(ci, "check");
   assert.match(check, /^    runs-on: macos-26$/m);
   const route = job(ci, "self-hosted-gate");
-  const shell = route.match(/^      - id: route\n(?:^ {8,10}.*\n)*?^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
+  const routeStep = step(route, "route");
+  const shell = routeStep.match(/^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
   assert.ok(shell, "missing case-sensitive routing step");
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -293,7 +305,7 @@ test("hosted macOS skips only for covered events with the switch on", (t) => {
     assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), expected ? "covered=true\n" : "");
   }
   assert.match(route, /^    outputs:\n      covered: \$\{\{ steps\.route\.outputs\.covered \}\}$/m);
-  assert.match(route, /^ +HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \}\}$/m);
+  assert.match(routeStep, /^ +HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \}\}$/m);
   assert.match(check, /^    needs: self-hosted-gate$/m);
   assert.equal(condition(check), "!cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' || needs.self-hosted-gate.outputs.covered != 'true')");
 });
