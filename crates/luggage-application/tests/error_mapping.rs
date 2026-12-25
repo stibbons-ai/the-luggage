@@ -1,95 +1,155 @@
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
+use luggage_application::{Ingestion, IngestionStore, PreparedSource, StoreError, StoreFailure};
+use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, Retryability, SourceKey};
 
-trait WritePort {
-    fn write(&self) -> Result<(), WriteError>;
-}
+struct FailingStore(StoreFailure);
 
-#[derive(Clone, Copy)]
-enum WriteError {
-    ConnectionRefused,
-    AcknowledgementLost,
-    InvalidRequest,
-    CleanupFailed,
-}
+const ADAPTER_DIAGNOSTIC: i32 = 1234;
 
-impl From<WriteError> for DomainError {
-    fn from(error: WriteError) -> Self {
-        let (cause, retryability, effect) = match error {
-            WriteError::ConnectionRefused => (
-                "connection_refused",
-                Retryability::Retryable,
-                EffectStatus::NotApplied,
-            ),
-            WriteError::AcknowledgementLost => (
-                "acknowledgement_lost",
-                Retryability::Retryable,
-                EffectStatus::Unknown,
-            ),
-            WriteError::InvalidRequest => (
-                "invalid_request",
-                Retryability::Permanent,
-                EffectStatus::NotApplied,
-            ),
-            WriteError::CleanupFailed => (
-                "cleanup_failed",
-                Retryability::Permanent,
-                EffectStatus::Applied,
-            ),
-        };
-        Self {
-            code: ErrorCode::WriteFailed,
-            operation: "write",
-            cause,
-            retryability,
-            effect,
-        }
+impl IngestionStore for FailingStore {
+    fn submit(
+        &self,
+        _: &RequestId,
+        _: &JobId,
+        sources: &[PreparedSource],
+    ) -> Result<AcceptedJob, StoreError> {
+        assert_eq!(
+            sources[0].hash.to_string(),
+            "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"
+        );
+        Err(StoreError::submit(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
     }
-}
 
-struct FailingWriter(WriteError);
-
-impl WritePort for FailingWriter {
-    fn write(&self) -> Result<(), WriteError> {
-        Err(self.0)
+    fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
+        Err(StoreError::read(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
     }
 }
 
 #[test]
 fn shared_code_keeps_distinct_causes_and_write_decisions() {
-    for (failure, cause, retryability, effect) in [
+    use EffectStatus::{NotApplied, Unknown};
+    use Retryability::{Permanent, Retryable};
+
+    for (failure, code, cause, retryability, effect) in [
         (
-            WriteError::ConnectionRefused,
-            "connection_refused",
-            Retryability::Retryable,
-            EffectStatus::NotApplied,
+            StoreFailure::Conflict,
+            "request_conflict",
+            "source_set_changed",
+            Permanent,
+            NotApplied,
         ),
         (
-            WriteError::AcknowledgementLost,
-            "acknowledgement_lost",
-            Retryability::Retryable,
-            EffectStatus::Unknown,
+            StoreFailure::NotFound,
+            "job_not_found",
+            "job_missing",
+            Permanent,
+            NotApplied,
         ),
         (
-            WriteError::InvalidRequest,
-            "invalid_request",
-            Retryability::Permanent,
-            EffectStatus::NotApplied,
+            StoreFailure::Busy,
+            "storage_failed",
+            "storage_busy",
+            Retryable,
+            NotApplied,
         ),
         (
-            WriteError::CleanupFailed,
-            "cleanup_failed",
-            Retryability::Permanent,
-            EffectStatus::Applied,
+            StoreFailure::Full,
+            "storage_failed",
+            "storage_full",
+            Permanent,
+            NotApplied,
+        ),
+        (
+            StoreFailure::ReadOnly,
+            "storage_failed",
+            "storage_read_only",
+            Permanent,
+            NotApplied,
+        ),
+        (
+            StoreFailure::Io,
+            "storage_failed",
+            "storage_io",
+            Retryable,
+            NotApplied,
+        ),
+        (
+            StoreFailure::Corrupt,
+            "storage_failed",
+            "storage_corrupt",
+            Permanent,
+            NotApplied,
+        ),
+        (
+            StoreFailure::Constraint,
+            "storage_failed",
+            "storage_constraint",
+            Permanent,
+            NotApplied,
+        ),
+        (
+            StoreFailure::OutOfMemory,
+            "storage_failed",
+            "storage_out_of_memory",
+            Retryable,
+            NotApplied,
+        ),
+        (
+            StoreFailure::Other,
+            "storage_failed",
+            "storage_other",
+            Permanent,
+            NotApplied,
         ),
     ] {
-        let error = WritePort::write(&FailingWriter(failure))
-            .map_err(DomainError::from)
+        let request = RequestId::new("request-1".into()).unwrap();
+        let error = Ingestion::new(FailingStore(failure))
+            .submit(
+                request.clone(),
+                vec![(SourceKey::new("s".into()).unwrap(), "é".as_bytes().to_vec())],
+            )
             .unwrap_err();
-        assert_eq!(error.code.as_str(), "write_failed");
-        assert_eq!(error.operation, "write");
+        assert_eq!(error.code.as_str(), code);
+        assert_eq!(error.operation, "ingest");
         assert_eq!(error.cause, cause);
-        assert_eq!(error.retryability, retryability, "{cause}");
-        assert_eq!(error.effect, effect, "{cause}");
-        assert_eq!(error.to_string(), format!("write: write_failed ({cause})"));
+        assert_eq!(error.retryability, retryability);
+        assert_eq!(error.effect, effect);
+        assert_eq!(error.request_id, Some(request));
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
+        let job = JobId::new("job-1".into()).unwrap();
+        let error = Ingestion::new(FailingStore(failure))
+            .job(job.clone())
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), code);
+        assert_eq!(error.operation, "job");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.retryability, retryability);
+        assert_eq!(error.effect, NotApplied);
+        assert_eq!(error.job_id, Some(job));
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
+        let commit = StoreError::commit(failure).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC));
+        let error = luggage_domain::DomainError::from(commit);
+        assert_eq!(error.effect, Unknown);
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
+        assert_eq!(error.retryability, Retryable);
+    }
+}
+
+#[test]
+fn invalid_source_sets_never_reach_the_store() {
+    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other));
+    let key = SourceKey::new("same".into()).unwrap();
+    for (sources, cause) in [
+        (vec![], "empty_sources"),
+        (
+            vec![(key.clone(), vec![]), (key, vec![1])],
+            "duplicate_source",
+        ),
+    ] {
+        let error = ingestion
+            .submit(RequestId::new("id".into()).unwrap(), sources)
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "invalid_request");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.effect, EffectStatus::NotApplied);
     }
 }

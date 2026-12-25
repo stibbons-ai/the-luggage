@@ -1,13 +1,5 @@
-pub struct Application {
-    version: &'static str,
-}
+mod ingestion;
+mod store;
 
-impl Application {
-    pub fn new(version: &'static str) -> Self {
-        Self { version }
-    }
-
-    pub fn version(&self) -> &'static str {
-        self.version
-    }
-}
+pub use ingestion::Ingestion;
+pub use store::{IngestionStore, PreparedSource, StoreError, StoreFailure};

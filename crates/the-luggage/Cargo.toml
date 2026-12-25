@@ -12,3 +12,26 @@ path = "src/main.rs"
 
 [dependencies]
 luggage-application = { version = "0.1.0", path = "../luggage-application" }
+luggage-domain = { version = "0.1.0", path = "../luggage-domain" }
+luggage-sqlite = { version = "0.1.0", path = "../luggage-sqlite" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+http-body = "1.0"
+http-body-util = "0.1.5"
+reqwest = { version = "0.13.5", default-features = false }
+rmcp = { version = "3.17.0", default-features = false, features = ["transport-streamable-http-server"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+sha2 = { version = "0.11.3", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "json"] }
+uuid = { version = "1.30.0", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["test-util"] }
