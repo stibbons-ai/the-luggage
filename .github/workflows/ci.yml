@@ -16,15 +16,11 @@ jobs:
       !cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' ||
       needs.self-hosted-gate.outputs.covered != 'true')
     runs-on: macos-26
-    env:
-      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --all-features --locked
+      - run: .github/check.sh
 
   cargo-deny:
     runs-on: ubuntu-latest
@@ -58,6 +54,8 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            .github/self-hosted
-            .github/workflows
+            /.github/check.sh
+            /.github/self-hosted/
+            /.github/workflows/
+          sparse-checkout-cone-mode: false
       - run: node --test .github/self-hosted/gate.test.mjs

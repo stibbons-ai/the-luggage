@@ -58,7 +58,6 @@ jobs:
         shell: bash
     env:
       SHA: ${{ needs.gate.outputs.sha }}
-      CARGO_BUILD_WARNINGS: deny
     steps:
       - name: Fetch the approved commit without credentials
         run: |
@@ -80,10 +79,7 @@ jobs:
 
       - name: Check workspace
         working-directory: the-luggage
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo test --workspace --all-features --locked
+        run: .github/check.sh
 
   stale:
     needs: [gate, macos]

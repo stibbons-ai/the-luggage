@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { decide } from "./gate.mjs";
 
@@ -290,10 +290,7 @@ test("macOS requires current approval, verified anonymous checkout and no runner
 
       - name: Check workspace
         working-directory: the-luggage
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo test --workspace --all-features --locked`);
+        run: .github/check.sh`);
   const fetch = macos.match(/^      - name: Fetch the approved commit without credentials\n        run: \|\n((?:^ {10}.*\n)+)/m)[1];
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-checkout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -356,13 +353,50 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   assert.equal(condition(check), "!cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' || needs.self-hosted-gate.outputs.covered != 'true')");
 });
 
-test("hosted and self-hosted macOS commands and Rust warning policy agree", () => {
-  const check = job(ci, "check");
-  const cargo = (body) => [...body.matchAll(/^ +(?:- run: )?(cargo .+)$/gm)].map((m) => m[1].trim().replace(/\s+/g, " "));
-  const macos = job(selfHosted, "macos");
-  assert.deepEqual(cargo(macos), cargo(check));
-  assert.deepEqual(cargo(check).map((cmd) => cmd.split(" ")[1]), ["fmt", "clippy", "test"]);
-  for (const body of [macos, check]) assert.match(body, /^ +CARGO_BUILD_WARNINGS: deny$/m);
+test("hosted macOS runs only the shared check script after checkout", () => {
+  const check = steps(job(ci, "check"));
+  assert.match(check, /^      - uses: actions\/checkout@\S+\n        with:\n          persist-credentials: false\n      - run: \.github\/check\.sh$/);
+});
+
+test("shared check script runs checks in order and stops at the first failure", async (t) => {
+  const commands = [
+    ["fmt", "--all", "--", "--check"],
+    ["clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"],
+    ["test", "--workspace", "--all-features", "--locked"],
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "workspace-check-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "calls");
+  writeFileSync(join(dir, "cargo"), `#!/usr/bin/env bash
+{
+  printf '%s' "$CARGO_BUILD_WARNINGS"
+  printf '\\t%s' "$@"
+  printf '\\n'
+} >> "$CARGO_LOG"
+if [[ "$1" == "$FAIL_COMMAND" ]]; then exit 7; fi
+`, { mode: 0o755 });
+  for (const failed of [-1, 0, 1, 2]) {
+    const failCommand = commands[failed]?.[0] ?? "";
+    await t.test(failCommand ? `${failCommand} fails` : "all checks pass", () => {
+      writeFileSync(log, "");
+      const result = spawnSync(".github/check.sh", [], {
+        cwd: new URL("../../", import.meta.url),
+        env: {
+          ...process.env,
+          PATH: `${dir}${delimiter}${process.env.PATH}`,
+          CARGO_BUILD_WARNINGS: "warn",
+          CARGO_LOG: log,
+          FAIL_COMMAND: failCommand,
+        },
+        encoding: "utf8",
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, failed < 0 ? 0 : 7, result.stderr);
+      const ran = failed < 0 ? commands : commands.slice(0, failed + 1);
+      assert.deepEqual(readFileSync(log, "utf8").trimEnd().split("\n").map((line) => line.split("\t")),
+        ran.map((command) => ["deny", ...command]));
+    });
+  }
 });
 
 test("dependency audit and gate tests always run on hosted Ubuntu", () => {

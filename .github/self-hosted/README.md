@@ -31,8 +31,8 @@ re-run would reuse prior approval, `macos` skips and `stale` fails. Use **Re-run
 
 `macos` has `permissions: {}` and uses no secrets, caches or actions. It fetches the approved
 SHA anonymously from the public repository, checks it out detached and verifies `HEAD`
-before running the same format, Clippy and test commands as hosted `check`. The VM needs
-Bash, Git, the macOS Command Line Tools and rustup 1.24.0 or later (except 1.28.0) in
+before running [`.github/check.sh`](../check.sh), the same script as hosted `check`. The VM
+needs Bash, Git, the macOS Command Line Tools and rustup 1.24.0 or later (except 1.28.0) in
 `~/.cargo/bin`, with no toolchain overrides. Rustup 1.28.0 can report the pinned toolchain as
 active without installing missing components such as Clippy. Rustup reads the checked out
 `rust-toolchain.toml` for the pinned channel, profile and components; the job uses
@@ -88,6 +88,7 @@ with no trusted runs in flight and re-run both workflows for affected PRs.
 - A new approved PR job can cancel an older one for that PR. Approval order may differ
   from event order. Separate pushes to `main` do not cancel each other.
 - PRs retargeted to `main` do not trigger this workflow on `edited`; push or close and
-  reopen the PR. Changes to this workflow or the gate in a PR only take effect after merge.
+  reopen the PR. Script changes in a trusted PR run self-hosted in that PR when enabled;
+  workflow and gate changes only take effect there after merge.
 
 Offline tests: `node --test .github/self-hosted/gate.test.mjs` (Node built-ins only).
