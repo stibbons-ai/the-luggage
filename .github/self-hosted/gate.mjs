@@ -105,7 +105,7 @@ async function trusted(person, api) {
 const diagnosticHeaders = [
   ["x-ratelimit-remaining", /^[0-9]{1,10}$/],
   ["retry-after", /^[0-9]{1,10}$/],
-  ["x-github-request-id", /^[A-Za-z0-9:-]{1,64}$/],
+  ["x-github-request-id", /^(?=.{1,64}$)[0-9a-f]+(?::[0-9a-f]+)+$/i],
 ];
 
 class GitHubApiError extends Error {

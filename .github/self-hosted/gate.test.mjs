@@ -176,15 +176,20 @@ test("malformed SHAs and API errors fail closed", async () => {
   }
 });
 
+const GITHUB_TOKEN = "synthetic-gate-test-token";
+
 function cliRunner(t, dir) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_EVENT_PATH = join(dir, "event.json");
   const GITHUB_OUTPUT = join(dir, "output");
-  const GITHUB_TOKEN = "synthetic-gate-test-token";
   return ({ env, event }, status, log, output = "", failure, script = "gate.mjs") => {
     writeFileSync(GITHUB_EVENT_PATH, JSON.stringify(event));
     writeFileSync(GITHUB_OUTPUT, "");
     const stub = `const failure = ${JSON.stringify(failure)};
+      if (failure?.stalledBody) {
+        const timeout = AbortSignal.timeout;
+        AbortSignal.timeout = () => timeout(20);
+      }
       globalThis.fetch = async (url, options) => {
         const {origin, pathname} = new URL(url);
         if (origin !== "https://api.github.com" ||
@@ -193,7 +198,17 @@ function cliRunner(t, dir) {
         }
         if (pathname === failure?.path) {
           if (failure.error) throw new DOMException(failure.body, failure.error);
-          return new Response(failure.body, {status: failure.status, headers: failure.headers});
+          const body = failure.stalledBody ? new ReadableStream({
+            start(controller) {
+              // AbortSignal.timeout alone does not keep the process alive.
+              const keepAlive = setInterval(() => {}, 1_000);
+              options.signal?.addEventListener("abort", () => {
+                clearInterval(keepAlive);
+                controller.error(options.signal.reason);
+              }, {once: true});
+            },
+          }) : failure.body;
+          return new Response(body, {status: failure.status, headers: failure.headers});
         }
         return Response.json((${reply})(pathname, ${JSON.stringify(event.pull_request)}, ${JSON.stringify(people)}, ${JSON.stringify(permissions)}));
       };`;
@@ -201,12 +216,12 @@ function cliRunner(t, dir) {
       cwd: new URL(".", import.meta.url),
       env: { ...env, GITHUB_EVENT_PATH, GITHUB_OUTPUT, GITHUB_TOKEN },
       encoding: "utf8",
+      timeout: 5_000,
     });
     assert.ifError(result.error);
     assert.equal(result.status, status, result.stderr || result.stdout);
     assert.equal(result.stderr, "");
-    if (typeof log === "string") assert.equal(result.stdout, `${log}\n`);
-    else assert.match(result.stdout, log);
+    assert.equal(result.stdout, `${log}\n`);
     assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), output);
   };
 }
@@ -215,28 +230,34 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-gate-"));
   const cli = cliRunner(t, dir);
   const env = { GITHUB_RUN_ATTEMPT: "2" };
-  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
+  const pushApproval = `self-hosted CI run approved for ${MAIN_SHA}`;
+  const pushOutput = `run=true\nsha=${MAIN_SHA}\nattempt=2\n`;
+  cli(pushEvent({ env }), 0, pushApproval, pushOutput);
   const linkedGate = join(dir, "linked-gate.mjs");
   symlinkSync(new URL("./gate.mjs", import.meta.url), linkedGate);
-  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`, undefined, linkedGate);
-  cli(prEvent({ env }), 0, /approved/, `run=true\nsha=${HEAD}\nattempt=2\n`);
+  cli(pushEvent({ env }), 0, pushApproval, pushOutput, undefined, linkedGate);
+  cli(prEvent({ env }), 0, `self-hosted CI run approved for ${HEAD}`, `run=true\nsha=${HEAD}\nattempt=2\n`);
   for (const GITHUB_RUN_ATTEMPT of [undefined, "", "0", "2\nrun=true"]) {
-    cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, /::error::.*attempt/);
+    cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, "::error::self-hosted CI skipped: invalid run attempt");
   }
-  cli(pushEvent({ actor: otherBot }), 1, /::error::.*not trusted/);
+  cli(pushEvent({ actor: otherBot }), 1, "::error::self-hosted CI skipped: sender not trusted");
   cli(prEvent({ pull: pr({ user: reader }), sender: admin }), 1,
-    /^::error::self-hosted CI skipped: pull request author not trusted\n$/);
-  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0, /::notice::/);
-  cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0, /::notice::/);
-  cli(pushEvent({ env: { SELF_HOSTED_MACOS_ENABLED: "false" } }), 0, /::notice::/);
+    "::error::self-hosted CI skipped: pull request author not trusted");
+  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(pushEvent({ env: { SELF_HOSTED_MACOS_ENABLED: "false" } }), 0,
+    "::notice::self-hosted CI skipped: SELF_HOSTED_MACOS_ENABLED is not 'true'");
 });
 
 test("CLI API failures emit one safe error and publish nothing", async (t) => {
   const cli = cliRunner(t, mkdtempSync(join(tmpdir(), "self-hosted-gate-api-")));
   const path = `/repos/${REPO}/collaborators/admin/permission`;
+  const requestId = "AC5B:C723E:29B989:485015:6B2EF950";
   for (const [name, failure, log] of [
-    ["primary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-github-request-id": "AB12:CD-34" } },
-      "403 for collaborator permission (x-ratelimit-remaining=0, x-github-request-id=AB12:CD-34)"],
+    ["primary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-github-request-id": requestId } },
+      `403 for collaborator permission (x-ratelimit-remaining=0, x-github-request-id=${requestId})`],
     ["secondary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "12", "retry-after": "15" } },
       "403 for collaborator permission (x-ratelimit-remaining=12, retry-after=15)"],
     ["permission denied", { status: 403, headers: { "x-ratelimit-remaining": "12" } },
@@ -245,16 +266,23 @@ test("CLI API failures emit one safe error and publish nothing", async (t) => {
     ["malformed headers", { status: 403, headers: {
       "x-ratelimit-remaining": "0::error::x", "retry-after": "1.5", "x-github-request-id": "bad id::error::x",
     } }, "403 for collaborator permission"],
-    ["overlong headers", { status: 403, headers: {
-      "x-ratelimit-remaining": "1".repeat(11), "retry-after": "1".repeat(11), "x-github-request-id": "A".repeat(65),
+    ["overlong rate-limit headers", { status: 403, headers: {
+      "x-ratelimit-remaining": "1".repeat(11), "retry-after": "1".repeat(11),
     } }, "403 for collaborator permission"],
+    ...[
+      ["token", GITHUB_TOKEN],
+      ["workflow command", "::error::x"],
+      ["login", "dead-beef"],
+      ["overlong ID", `${"A".repeat(63)}:B`],
+    ].map(([name, value]) => [`request ID rejects ${name}`,
+      { status: 403, headers: { "x-github-request-id": value } }, "403 for collaborator permission"]),
     ["invalid JSON", { path: "/users/admin", status: 200 }, "200 for user: could not read JSON"],
     ["network error", { path: "/users/admin", error: "NetworkError" }, "request failed for user"],
-    ["timeout", { error: "TimeoutError" }, "request failed for collaborator permission"],
+    ["stalled response body", { status: 200, stalledBody: true }, "200 for collaborator permission: could not read JSON"],
   ]) {
     await t.test(name, () => {
       cli(prEvent(), 1, `::error::GitHub API ${log}`, "", {
-        path, body: "private-body-with-synthetic-gate-test-token", ...failure,
+        path, body: `private-body-with-${GITHUB_TOKEN}`, ...failure,
       });
     });
   }
@@ -418,6 +446,18 @@ test("stale approval fails even though the macOS job was skipped", () => {
   assert.doesNotMatch(stale, /\bcontinue-on-error:/);
 });
 
+const routeShell = (routeStep) => {
+  const match = routeStep.match(/^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)/m);
+  assert.ok(match, "missing case-sensitive routing step");
+  return match[1];
+};
+
+test("route extraction includes script lines after a blank line", () => {
+  const edited = ci.replace("\n          fi\n", '\n          fi\n\n          echo covered=true >> "$GITHUB_OUTPUT"\n');
+  const shell = routeShell(step(job(edited, "self-hosted-gate"), "route"));
+  assert.match(shell, /\n\n {10}echo covered=true >> "\$GITHUB_OUTPUT"\n$/);
+});
+
 test("hosted macOS skips only for covered events with the switch on", async (t) => {
   const check = job(ci, "check");
   assert.match(check, /^    runs-on: macos-26$/m);
@@ -426,28 +466,28 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   const route = job(ci, "self-hosted-gate");
   assert.match(route, /^    timeout-minutes: 5$/m);
   const routeStep = step(route, "route");
-  const shell = routeStep.match(/^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
-  assert.ok(shell, "missing case-sensitive routing step");
+  const shell = routeShell(routeStep);
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_OUTPUT = join(dir, "output");
   const renamed = "stibbons-ai/the-luggage-renamed";
+  const mergeRef = "refs/pull/5/merge";
   for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected, GITHUB_REPOSITORY = REPO] of [
     ["push", MAIN, "", "", true],
     ["push", "refs/heads/release", "", "", false],
     ["push", "refs/heads/MAIN", "", "", false],
     ["push", "refs/tags/main", "", "", false],
-    ["pull_request", "", "main", REPO, true],
-    ["pull_request", "", "MAIN", REPO, false],
-    ["pull_request", "", "release", REPO, false],
-    ["pull_request", "", "main", fork.full_name, false],
-    ["pull_request", "", "main", "stibbons-ai/The-Luggage", false],
-    ["pull_request", "", "main", "", false],
-    ["pull_request_target", "", "main", REPO, false],
+    ["pull_request", mergeRef, "main", REPO, true],
+    ["pull_request", mergeRef, "MAIN", REPO, false],
+    ["pull_request", mergeRef, "release", REPO, false],
+    ["pull_request", mergeRef, "main", fork.full_name, false],
+    ["pull_request", mergeRef, "main", "stibbons-ai/The-Luggage", false],
+    ["pull_request", mergeRef, "main", "", false],
+    ["pull_request_target", MAIN, "main", REPO, false],
     ["push", MAIN, "", "", false, renamed],
-    ["pull_request", "", "main", renamed, false, renamed],
+    ["pull_request", mergeRef, "main", renamed, false, renamed],
   ]) {
-    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_REF || GITHUB_BASE_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
+    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_BASE_REF || GITHUB_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
       writeFileSync(GITHUB_OUTPUT, "");
       const result = spawnSync("bash", ["-e", "-c", shell], {
         env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
@@ -463,7 +503,10 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
         } : {};
         for (const [switchValue, enabled] of [["true", true], ["TrUe", true], ["false", false]]) {
           const env = {
-            GITHUB_EVENT_NAME: name, GITHUB_REF, GITHUB_REPOSITORY, SELF_HOSTED_MACOS_ENABLED: switchValue,
+            GITHUB_EVENT_NAME: name,
+            GITHUB_REF: name === "pull_request_target" ? `refs/heads/${GITHUB_BASE_REF}` : GITHUB_REF,
+            GITHUB_REPOSITORY,
+            SELF_HOSTED_MACOS_ENABLED: switchValue,
           };
           assert.equal(replacesHosted({ env, event }), enabled && output === "covered=true\n",
             `gate and route disagree with switch ${switchValue}`);
