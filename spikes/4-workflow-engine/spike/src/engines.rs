@@ -1,16 +1,13 @@
 use crate::{
     Fault, LIMIT, PIPELINE_VERSION, SUBMIT_LIMIT,
     bridge::{Bridge, PeerRuntime},
-    error,
+    diagnostics, error,
     vault::{SAVE, STAGE, SqliteVault, canonical, retryable_sqlite},
 };
 use contract::*;
 use durare::{DurableContext, DurableEngine, SqliteProvider, WorkflowOptions, WorkflowQueue};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::{
-    collections::BTreeSet, future::Future, io::Write as _, path::Path, pin::Pin, sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -66,7 +63,7 @@ impl Ingestion {
                     if e.cause == Cause::Deadline {
                         fault.sync("peer.deadline");
                     }
-                    let _ = writeln!(std::io::stderr(), "upsert: {e}");
+                    diagnostics::stderr(format_args!("upsert: {e}"));
                 })?;
             fault.sync(["upsert.0.after", "upsert.1.after", "upsert.2.after"][i]);
         }
@@ -186,7 +183,7 @@ fn accept_error(e: durare::Error) -> Error {
     if matches!(&e, durare::Error::Portable(p) if p.name == CONFLICT) {
         return error(Cause::Conflict, false, Effect::NotApplied);
     }
-    eprintln!("accept: {e}");
+    diagnostics::stderr(format_args!("accept: {e}"));
     error(
         Cause::Storage,
         e.is_retryable()
@@ -349,7 +346,7 @@ async fn durare_extract(
                     &durare::params![path.to_string_lossy().as_ref()],
                 )
                 .await
-                .inspect_err(|_| println!("at extract.cantopen"))?;
+                .inspect_err(|_| diagnostics::stdout(format_args!("at extract.cantopen")))?;
             }
             marker.asynchronous("extract.before").await;
             Ok(())
@@ -488,14 +485,16 @@ pub async fn pipeline(app: Arc<Ingestion>) -> anyhow::Result<()> {
             Some(outcome) = tasks.join_next() => {
                 let (id, result) = outcome?;
                 active.remove(&id);
-                if let Err(e) = result { eprintln!("pipeline revision {}: could not persist outcome: {e}", id.0); }
+                if let Err(e) = result {
+                    diagnostics::stderr(format_args!("pipeline revision {}: could not persist outcome: {e}", id.0));
+                }
             }
             _ = tick.tick(), if active.len() < LIMIT => {
                 let vault = app.vault.clone();
                 let rows = match app.bridge.run(move || vault.due(LIMIT)).await {
                     Ok(rows) => rows,
                     Err(e) => {
-                        eprintln!("pipeline could not read due revisions: {e}");
+                        diagnostics::stderr(format_args!("pipeline could not read due revisions: {e}"));
                         continue;
                     }
                 };
@@ -612,10 +611,10 @@ fn pipeline_step(
 ) -> Result<()> {
     let vault = &app.vault;
     if version > PIPELINE_VERSION {
-        eprintln!(
+        diagnostics::stderr(format_args!(
             "pipeline revision {}: unsupported stage version {version}",
             id.0
-        );
+        ));
         return vault.fail(id);
     }
     let outcome = match (stage, version) {
@@ -633,7 +632,7 @@ fn pipeline_step(
         // All upserts use stable point IDs, so unknown acknowledgements are replayable.
         Err(e) if e.retryable => vault.retry(id, backoff(u64::from(attempts))),
         Err(e) => {
-            eprintln!("pipeline revision {}: {e}", id.0);
+            diagnostics::stderr(format_args!("pipeline revision {}: {e}", id.0));
             vault.fail(id)
         }
     }

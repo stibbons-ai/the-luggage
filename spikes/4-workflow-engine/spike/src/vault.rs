@@ -1,8 +1,7 @@
-use crate::{Fault, PIPELINE_VERSION, error};
+use crate::{Fault, PIPELINE_VERSION, diagnostics, error};
 use contract::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    io::Write as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,7 +31,7 @@ pub(crate) fn retryable_sqlite(code: i32) -> bool {
 }
 
 fn storage(e: rusqlite::Error) -> Error {
-    let _ = writeln!(std::io::stderr(), "SQLite: {e}");
+    diagnostics::stderr(format_args!("SQLite: {e}"));
     let retryable = e
         .sqlite_error()
         .is_some_and(|e| retryable_sqlite(e.extended_code));
@@ -128,7 +127,8 @@ impl SqliteVault {
             .fault
             .inaccessible_database(&self.path, "publish.cantopen")
         {
-            let conn = Self::connect_at(&path).inspect_err(|_| println!("at publish.cantopen"))?;
+            let conn = Self::connect_at(&path)
+                .inspect_err(|_| diagnostics::stdout(format_args!("at publish.cantopen")))?;
             return Self::read_original(&conn, id);
         }
         self.read(id)

@@ -1,3 +1,4 @@
+use crate::diagnostics;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,7 +10,7 @@ pub struct Fault(pub Arc<str>);
 
 impl Fault {
     fn hit(&self, event: &str) -> bool {
-        println!("at {event}");
+        diagnostics::stdout(format_args!("at {event}"));
         self.0.as_ref() == event
     }
 

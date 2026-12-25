@@ -5,8 +5,9 @@ use reqwest::StatusCode;
 use rusqlite::types::ValueRef;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, PipeWriter, Read, Write, pipe},
     net::{TcpListener, TcpStream},
+    os::fd::AsRawFd,
     path::Path,
     time::{Duration, Instant},
 };
@@ -526,6 +527,32 @@ fn incompatible_replay_after_indexing_is_not_complete() {
     assert!(state.indexed.is_empty(), "{state:?}");
 }
 
+fn first_embedding_request(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let mut connection = eventually(WAIT, || match listener.accept() {
+        Ok((socket, _)) => Some(socket),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+        Err(e) => panic!("{e}"),
+    });
+    connection.set_nonblocking(false).unwrap();
+    connection.set_read_timeout(Some(WAIT)).unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"1 verbatim first") {
+        let mut byte = [0];
+        connection.read_exact(&mut byte).unwrap();
+        request.push(byte[0]);
+    }
+    connection
+}
+
+fn interrupt_embedding(mut connection: TcpStream, reply: &str) {
+    write!(
+        connection,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n{reply}"
+    )
+    .unwrap();
+}
+
 #[test]
 fn truncated_embeddings_recover_without_restart() {
     for engine in ENGINES {
@@ -533,6 +560,7 @@ fn truncated_embeddings_recover_without_restart() {
             ("length", "Content-Length: 13\r\n\r\n[0.31"),
             ("chunked", "Transfer-Encoding: chunked\r\n\r\nD\r\n[0.31"),
             ("close-delimited", "\r\n[0.31"),
+            ("intact-length", "Content-Length: 4\r\n\r\n[0.1"),
         ] {
             let peers = Fake::new(Hold::None);
             let dir = tempfile::tempdir().unwrap();
@@ -547,25 +575,7 @@ fn truncated_embeddings_recover_without_restart() {
                 &["--deadline-ms", "6000"],
             );
             s.accepted(&submission(1, &[1]));
-            listener.set_nonblocking(true).unwrap();
-            let mut connection = eventually(WAIT, || match listener.accept() {
-                Ok((socket, _)) => Some(socket),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
-                Err(e) => panic!("{e}"),
-            });
-            connection.set_read_timeout(Some(WAIT)).unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"1 verbatim first") {
-                let mut byte = [0];
-                connection.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
-            }
-            write!(
-                connection,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n{reply}"
-            )
-            .unwrap();
-            drop(connection);
+            interrupt_embedding(first_embedding_request(&listener), reply);
             let recovered = Fake::start(listener, Hold::None);
             let status = eventually(WAIT, || {
                 let status = s.status(1);
@@ -576,6 +586,147 @@ fn truncated_embeddings_recover_without_restart() {
             assert_eq!(recovered.state.embeds.lock().unwrap().len(), 3);
             complete(&s, &path, &peers, 1, &[1]);
         }
+    }
+}
+
+fn set_nonblocking(pipe: &impl AsRawFd, enabled: bool) {
+    let fd = pipe.as_raw_fd();
+    // Both fcntl operations use an owned, live pipe descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_ne!(flags, -1, "{}", std::io::Error::last_os_error());
+    let flags = (flags & !libc::O_NONBLOCK) | if enabled { libc::O_NONBLOCK } else { 0 };
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn fill_pipe(mut writer: &PipeWriter, blocking: bool) {
+    set_nonblocking(writer, true);
+    for bytes in [&[0; 4096][..], &[0][..]] {
+        loop {
+            match writer.write(bytes) {
+                Ok(n) => assert_ne!(n, 0),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    set_nonblocking(writer, !blocking);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PipeFault {
+    FullNonblocking,
+    Closed,
+    FullBlocking,
+}
+
+#[test]
+fn publication_retry_completes_despite_stdout_fault() {
+    retry_with_faulted_stdout(false);
+}
+
+#[test]
+fn unfinished_publication_resumes_after_stdout_fault() {
+    retry_with_faulted_stdout(true);
+}
+
+fn retry_with_faulted_stdout(unfinished: bool) {
+    let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
+    for engine in ["durare", "pipeline"] {
+        for fault in [
+            PipeFault::FullNonblocking,
+            PipeFault::Closed,
+            PipeFault::FullBlocking,
+        ] {
+            let peers = Fake::new(Hold::None);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault.db");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let embed = listener.local_addr().unwrap();
+            let (reader, writer) = pipe().unwrap();
+            set_nonblocking(&reader, true);
+            let child = Server::command(
+                binary,
+                &path,
+                engine,
+                embed,
+                peers.addr,
+                &["--deadline-ms", "6000"],
+            )
+            .stdout(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+            let s = Server::wait_until_ready_without_draining_stdout(child, &reader, engine);
+            s.accepted(&submission(1, &[1]));
+            let first = first_embedding_request(&listener);
+            let _undrained = match fault {
+                PipeFault::Closed => {
+                    drop(reader);
+                    None
+                }
+                PipeFault::FullNonblocking | PipeFault::FullBlocking => {
+                    fill_pipe(&writer, matches!(fault, PipeFault::FullBlocking));
+                    Some(reader)
+                }
+            };
+            let truncate =
+                |request| interrupt_embedding(request, "Content-Length: 13\r\n\r\n[0.31");
+            truncate(first);
+            if unfinished {
+                truncate(first_embedding_request(&listener));
+                let stalled = first_embedding_request(&listener);
+                let status = s.status(1);
+                assert_eq!(status.lexical, status.expected, "{engine}/{fault:?}");
+                assert!(
+                    status.failed.is_empty() && status.indexed.is_empty(),
+                    "{status:?}"
+                );
+                s.terminate();
+                drop(stalled);
+            } else {
+                let recovered = Fake::start(listener, Hold::None);
+                complete(&s, &path, &peers, 1, &[1]);
+                s.terminate();
+                drop(recovered);
+            }
+            let restarted = Server::start(binary, &path, engine, peers.addr, peers.addr, &[]);
+            complete(&restarted, &path, &peers, 1, &[1]);
+        }
+    }
+}
+
+#[test]
+fn publication_retry_completes_despite_blocked_stderr() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
+    for engine in ENGINES {
+        let peers = Fake::new(Hold::None);
+        peers.publication_reply(StatusCode::SERVICE_UNAVAILABLE);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let (_undrained, writer) = pipe().unwrap();
+        fill_pipe(&writer, true);
+        let child = Server::command(binary, &path, engine, peers.addr, peers.addr, &[])
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let s = Server::wait_until_ready(child, engine, WAIT);
+        s.accepted(&submission(1, &[1]));
+        eventually(WAIT, || {
+            let embeds = peers.state.embeds.lock().unwrap();
+            (embeds
+                .iter()
+                .filter(|text| *text == "1 verbatim first")
+                .count()
+                >= 2)
+                .then_some(())
+        });
+        peers.publication_reply(StatusCode::NO_CONTENT);
+        complete(&s, &path, &peers, 1, &[1]);
+        s.terminate();
     }
 }
 
@@ -1704,36 +1855,49 @@ fn durare_exits_after_exhausting_recovery_claims() {
 
 #[test]
 fn durare_exits_after_losing_recovery_claim() {
-    lose_recovery_claim(false);
+    lose_recovery_claim(None);
 }
 
 #[test]
 fn durare_exits_after_losing_recovery_claim_with_closed_stderr() {
-    lose_recovery_claim(true);
+    lose_recovery_claim(Some(PipeFault::Closed));
 }
 
-fn lose_recovery_claim(close_stderr: bool) {
+#[test]
+fn durare_exits_after_losing_recovery_claim_with_blocked_stderr() {
+    lose_recovery_claim(Some(PipeFault::FullBlocking));
+}
+
+fn lose_recovery_claim(fault: Option<PipeFault>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.db");
     fs::write(path.with_extension("extract.cantopen"), []).unwrap();
     let peers = Fake::new(Hold::None);
-    let (binary, rebuilt) = if close_stderr {
+    let (binary, rebuilt) = if fault.is_some() {
         let binary = Path::new(env!("CARGO_BIN_EXE_spike"));
         (binary, binary)
     } else {
         (&*builds().base, &*builds().rebuilt)
     };
-    let mut child = Server::command(
+    let mut command = Server::command(
         binary,
         &path,
         "durare",
         peers.addr,
         peers.addr,
         &["--fault", "extract.cantopen"],
-    )
-    .spawn()
-    .unwrap();
-    if close_stderr {
+    );
+    let undrained = match fault {
+        Some(PipeFault::FullBlocking | PipeFault::FullNonblocking) => {
+            let (reader, writer) = pipe().unwrap();
+            fill_pipe(&writer, matches!(fault, Some(PipeFault::FullBlocking)));
+            command.stderr(writer);
+            Some(reader)
+        }
+        None | Some(PipeFault::Closed) => None,
+    };
+    let mut child = command.spawn().unwrap();
+    if matches!(fault, Some(PipeFault::Closed)) {
         drop(child.stderr.take());
     }
     let s = Server::wait_until_ready(child, "durare", WAIT);
@@ -1745,11 +1909,17 @@ fn lose_recovery_claim(close_stderr: bool) {
     )
     .unwrap();
     let _request = s.send_unacknowledged(&submission(1, &[1]));
+    let bound = if undrained.is_some() {
+        Duration::from_secs(2)
+    } else {
+        WAIT
+    };
     let status = s.wait_for_exit(
-        WAIT,
-        (!close_stderr).then_some("recovery generation changed"),
+        bound,
+        fault.is_none().then_some("recovery generation changed"),
     );
     assert_eq!(status.code(), Some(1), "{status}");
+    drop(undrained);
     conn.execute_batch("DROP TRIGGER lose").unwrap();
 
     let s = Server::start(rebuilt, &path, "durare", peers.addr, peers.addr, &[]);

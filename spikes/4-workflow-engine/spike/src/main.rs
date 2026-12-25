@@ -1,4 +1,5 @@
 mod bridge;
+mod diagnostics;
 mod engines;
 mod fault;
 mod recovery_signal;
@@ -15,7 +16,7 @@ use bridge::{Bridge, HttpPeer, PeerRuntime, QdrantStore};
 use contract::*;
 use engines::{DurareSubmit, Ingestion};
 use fault::Fault;
-use std::{future::IntoFuture, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::IntoFuture, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -98,7 +99,20 @@ async fn search(
     Ok(Json(state.reads.run(move || vault.search(&q)).await?))
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    let drain_diagnostics = diagnostics::install();
+    let code = match serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostics::stderr(format_args!("Error: {error:?}"));
+            ExitCode::FAILURE
+        }
+    };
+    drain_diagnostics();
+    code
+}
+
+fn serve() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (pairs, remainder) = args.as_chunks::<2>();
     anyhow::ensure!(remainder.is_empty(), "expected option/value pairs");
@@ -178,8 +192,8 @@ fn main() -> anyhow::Result<()> {
         };
         let state = Arc::new(HttpState { vault, submit: submit_port, reads: Bridge::new(READ_LIMIT), submissions: Bridge::new(SUBMIT_LIMIT) });
         let app = Router::new().route("/submit", post(submit)).route("/status/{job}", get_route(status)).route("/search", get_route(search)).with_state(state);
-        println!("ready {} rebuilt={} changed={} changed-rebuilt={} version={}", listener.local_addr()?, cfg!(feature = "rebuilt"), cfg!(feature = "changed"), cfg!(feature = "changed-rebuilt"),
-            engine.as_deref().map_or("pipeline", durare::DurableEngine::app_version));
+        diagnostics::stdout(format_args!("ready {} rebuilt={} changed={} changed-rebuilt={} version={}", listener.local_addr()?, cfg!(feature = "rebuilt"), cfg!(feature = "changed"), cfg!(feature = "changed-rebuilt"),
+            engine.as_deref().map_or("pipeline", durare::DurableEngine::app_version)));
         let mut server = Box::pin(axum::serve(listener, app).into_future());
         let result = tokio::select! {
             result = &mut server => result.map_err(anyhow::Error::from),

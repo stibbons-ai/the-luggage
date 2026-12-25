@@ -1,4 +1,5 @@
-use std::{fmt::Debug, io::Write as _};
+use crate::diagnostics;
+use std::fmt::Debug;
 use tokio_util::sync::CancellationToken;
 use tracing::{Event, Metadata, Subscriber, field, span};
 
@@ -35,7 +36,7 @@ impl Subscriber for RecoverySignal {
             || message.0.contains("recover-on-launch failed")
         {
             self.0.cancel();
-            let _ = writeln!(std::io::stderr(), "{event:?}");
+            diagnostics::stderr(format_args!("{event:?}"));
         }
     }
 

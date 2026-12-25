@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, PipeReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -240,16 +240,53 @@ impl Server {
                 Some(line)
             }
         });
-        let diagnostics = match process.0.stderr.take() {
+        let diagnostics = Self::read_diagnostics(&mut process);
+        let ready = readiness
+            .recv_timeout(startup_deadline)
+            .expect("server did not print 'ready'");
+        Self::from_ready(process, events, diagnostics, &ready, engine)
+    }
+
+    pub fn wait_until_ready_without_draining_stdout(
+        child: Child,
+        stdout: &PipeReader,
+        engine: &str,
+    ) -> Self {
+        let mut process = Process(child);
+        let diagnostics = Self::read_diagnostics(&mut process);
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        eventually(WAIT, || {
+            loop {
+                match stdout.read_line(&mut line) {
+                    Ok(0) => panic!("server exited before 'ready'"),
+                    Ok(_) if line.starts_with("ready ") => return Some(()),
+                    Ok(_) => line.clear(),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        Self::from_ready(process, mpsc::channel().1, diagnostics, &line, engine)
+    }
+
+    fn read_diagnostics(process: &mut Process) -> mpsc::Receiver<String> {
+        match process.0.stderr.take() {
             Some(stderr) => lines(stderr, |line| {
                 eprintln!("{line}");
                 Some(line)
             }),
             None => mpsc::channel().1,
-        };
-        let ready = readiness
-            .recv_timeout(startup_deadline)
-            .expect("server did not print 'ready'");
+        }
+    }
+
+    fn from_ready(
+        process: Process,
+        events: mpsc::Receiver<String>,
+        diagnostics: mpsc::Receiver<String>,
+        ready: &str,
+        engine: &str,
+    ) -> Self {
         let address = ready.split_whitespace().nth(1).unwrap().parse().unwrap();
         let version = ready.split("version=").nth(1).unwrap().into();
         let client = Client::builder()
