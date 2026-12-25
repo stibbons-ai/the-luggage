@@ -1,0 +1,70 @@
+use std::fmt;
+
+macro_rules! validated_string {
+    ($name:ident, $valid:expr) => {
+        #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: String) -> Option<Self> {
+                $valid(&value).then_some(Self(value))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+
+fn visible_id(value: &str) -> bool {
+    (1..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn name(value: &str, max_bytes: usize) -> bool {
+    (1..=max_bytes).contains(&value.len()) && !value.chars().any(char::is_control)
+}
+
+validated_string!(RequestId, visible_id);
+validated_string!(JobId, visible_id);
+validated_string!(SourceKey, |value| name(value, 1024));
+validated_string!(VaultName, |value: &str| !value.trim().is_empty()
+    && name(value, 128));
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentHash([u8; 32]);
+
+impl ContentHash {
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct AcceptedJob {
+    pub job_id: JobId,
+    pub request_id: RequestId,
+    pub vault: VaultName,
+    pub accepted_at_unix_ms: i64,
+    pub sources: Vec<SourceReceipt>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SourceReceipt {
+    pub key: SourceKey,
+    pub hash: ContentHash,
+    pub bytes: u64,
+}
