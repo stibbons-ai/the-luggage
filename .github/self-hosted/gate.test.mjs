@@ -189,6 +189,12 @@ function cliRunner(t, dir) {
     writeFileSync(GITHUB_EVENT_PATH, JSON.stringify(event));
     writeFileSync(GITHUB_OUTPUT, "");
     const stub = `const failure = ${JSON.stringify(failure)};
+      if (failure?.delayedStdout) {
+        const stdout = process.stdout;
+        const write = stdout._write;
+        stdout._write = (chunk, encoding, callback) =>
+          setTimeout(() => write.call(stdout, chunk, encoding, callback), 20);
+      }
       if (failure?.stalledBody && failure.status === 200) {
         const timeout = AbortSignal.timeout;
         AbortSignal.timeout = () => timeout(20);
@@ -292,6 +298,8 @@ test("CLI API failures emit one safe error and publish nothing", async (t) => {
     ["network error", { path: "/users/admin", error: "NetworkError" }, "request failed for user"],
     ["stalled response body", { status: 200, stalledBody: true }, "200 for collaborator permission: could not read JSON"],
     ["stalled error response body", { status: 403, stalledBody: true }, "403 for collaborator permission"],
+    ["stalled error response body with delayed stdout", { status: 403, stalledBody: true, delayedStdout: true },
+      "403 for collaborator permission"],
   ]) {
     await t.test(name, () => {
       cli(prEvent(), 1, `::error::GitHub API ${log}`, {

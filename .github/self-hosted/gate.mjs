@@ -166,7 +166,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     await main();
   } catch (error) {
     if (!(error instanceof GitHubApiError)) throw error;
-    console.log(`::error::${error.message}`);
-    process.exit(1);
+    // Flush the diagnostic before exiting without waiting for a stalled response body.
+    process.stdout.write(`::error::${error.message}\n`, () => process.exit(1));
   }
 }
