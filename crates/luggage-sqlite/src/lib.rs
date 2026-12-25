@@ -1,0 +1,306 @@
+mod vault;
+
+use std::{path::Path, sync::Mutex};
+
+use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure};
+use luggage_domain::{
+    AcceptedJob, ContentHash, DomainError, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+pub struct SqliteStore {
+    vault: VaultName,
+    read: Mutex<Connection>,
+    write: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path, name: VaultName) -> Result<(Self, bool), DomainError> {
+        let (write, read, created) = vault::open(path, &name)?;
+        Ok((
+            Self {
+                vault: name,
+                write: Mutex::new(write),
+                read: Mutex::new(read),
+            },
+            created,
+        ))
+    }
+
+    fn receipt(
+        &self,
+        db: &Connection,
+        job_id: JobId,
+        stage: fn(StoreFailure) -> StoreError,
+    ) -> Result<AcceptedJob, StoreError> {
+        let sql_error = |error| failure(error, stage);
+        let corrupt = || stage(StoreFailure::Corrupt);
+        let (request, accepted_at_unix_ms): (String, i64) = db
+            .query_row(
+                "SELECT request_id, accepted_at_unix_ms FROM jobs WHERE id=?1",
+                [job_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| stage(StoreFailure::NotFound))?;
+        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original) FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(sql_error)?;
+        let mut rows = statement.query([job_id.as_str()]).map_err(sql_error)?;
+        let mut sources: Vec<SourceReceipt> = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let key = row.get(0).map_err(sql_error)?;
+            let key = SourceKey::new(key).ok_or_else(corrupt)?;
+            if sources.last().is_some_and(|source| source.key == key) {
+                return Err(corrupt());
+            }
+            let hash = row.get::<_, [u8; 32]>(1).map_err(|_| corrupt())?;
+            let bytes: i64 = row.get(2).map_err(sql_error)?;
+            sources.push(SourceReceipt {
+                key,
+                hash: ContentHash::new(hash),
+                bytes: bytes.try_into().map_err(|_| corrupt())?,
+            });
+        }
+        if sources.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(AcceptedJob {
+            job_id,
+            request_id: RequestId::new(request).ok_or_else(corrupt)?,
+            vault: self.vault.clone(),
+            accepted_at_unix_ms,
+            sources,
+        })
+    }
+}
+
+impl IngestionStore for SqliteStore {
+    fn submit(
+        &self,
+        request_id: &RequestId,
+        job_id: &JobId,
+        sources: &[PreparedSource],
+    ) -> Result<AcceptedJob, StoreError> {
+        let before_commit = |error| failure(error, StoreError::submit);
+        let mut db = self
+            .write
+            .lock()
+            .map_err(|_| StoreError::submit(StoreFailure::Other))?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(before_commit)?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE request_id=?1",
+                [request_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(before_commit)?;
+        if let Some(prior) = prior {
+            let prior =
+                JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
+            let job = self.receipt(&tx, prior, StoreError::submit)?;
+            let mut submitted = sources.iter().collect::<Vec<_>>();
+            submitted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            if submitted.len() != job.sources.len()
+                || submitted
+                    .iter()
+                    .zip(&job.sources)
+                    .any(|(a, b)| a.key != b.key || a.hash != b.hash)
+            {
+                return Err(StoreError::submit(StoreFailure::Conflict));
+            }
+            return Ok(job);
+        }
+        tx.execute(
+            "INSERT INTO jobs VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+            params![job_id.as_str(), request_id.as_str()],
+        )
+        .map_err(before_commit)?;
+        {
+            let mut source = tx
+                .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
+                .map_err(before_commit)?;
+            let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash) SELECT id, ?2, ?3 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
+            let mut membership = tx.prepare("INSERT INTO job_revisions SELECT ?1, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
+            for input in sources {
+                let key = input.key.as_str();
+                let hash = input.hash.as_bytes();
+                source.execute([key]).map_err(before_commit)?;
+                revision
+                    .execute(params![key, input.content, hash])
+                    .map_err(before_commit)?;
+                if membership
+                    .execute(params![job_id.as_str(), key, hash])
+                    .map_err(before_commit)?
+                    != 1
+                {
+                    return Err(StoreError::submit(StoreFailure::Constraint));
+                }
+            }
+        }
+        let result = self.receipt(&tx, job_id.clone(), StoreError::submit)?;
+        tx.commit()
+            .map_err(|error| failure(error, StoreError::commit))?;
+        Ok(result)
+    }
+
+    fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {
+        let db = self
+            .read
+            .lock()
+            .map_err(|_| StoreError::read(StoreFailure::Other))?;
+        self.receipt(&db, job_id.clone(), StoreError::read)
+    }
+}
+
+fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> StoreError {
+    use rusqlite::ErrorCode::*;
+    let kind = match error.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => StoreFailure::Busy,
+        Some(DiskFull) => StoreFailure::Full,
+        Some(ReadOnly | PermissionDenied) => StoreFailure::ReadOnly,
+        Some(SystemIoFailure | CannotOpen) => StoreFailure::Io,
+        Some(DatabaseCorrupt | NotADatabase) => StoreFailure::Corrupt,
+        Some(ConstraintViolation | TypeMismatch) => StoreFailure::Constraint,
+        Some(OutOfMemory) => StoreFailure::OutOfMemory,
+        _ => StoreFailure::Other,
+    };
+    stage(kind).with_diagnostic_code(error.sqlite_error().map(|error| error.extended_code.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luggage_application::Ingestion;
+
+    #[test]
+    fn maps_distinct_sqlite_failures() {
+        use rusqlite::ffi::*;
+        for (code, expected) in [
+            (SQLITE_BUSY, StoreFailure::Busy),
+            (SQLITE_LOCKED, StoreFailure::Busy),
+            (SQLITE_PROTOCOL, StoreFailure::Busy),
+            (SQLITE_FULL, StoreFailure::Full),
+            (SQLITE_READONLY, StoreFailure::ReadOnly),
+            (SQLITE_PERM, StoreFailure::ReadOnly),
+            (SQLITE_IOERR, StoreFailure::Io),
+            (SQLITE_IOERR_FSYNC, StoreFailure::Io),
+            (SQLITE_IOERR_READ, StoreFailure::Io),
+            (SQLITE_NOMEM, StoreFailure::OutOfMemory),
+            (SQLITE_CANTOPEN, StoreFailure::Io),
+            (SQLITE_CORRUPT, StoreFailure::Corrupt),
+            (SQLITE_NOTADB, StoreFailure::Corrupt),
+            (SQLITE_CONSTRAINT, StoreFailure::Constraint),
+            (SQLITE_MISMATCH, StoreFailure::Constraint),
+            (SQLITE_ERROR, StoreFailure::Other),
+        ] {
+            let actual = DomainError::from(failure(
+                rusqlite::Error::SqliteFailure(Error::new(code), None),
+                StoreError::read,
+            ));
+            assert_eq!(
+                actual.cause,
+                DomainError::from(StoreError::read(expected)).cause,
+                "SQLite code {code}"
+            );
+            assert_eq!(actual.diagnostic_code, Some(code));
+        }
+    }
+
+    #[test]
+    fn reads_accepted_job_with_writer_held() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let job = JobId::new("job".into()).unwrap();
+        let accepted = store
+            .submit(
+                &RequestId::new("request".into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new("note".into()).unwrap(),
+                    hash: ContentHash::new([0; 32]),
+                    content: vec![],
+                }],
+            )
+            .unwrap();
+        thread::scope(|scope| {
+            let lock = store.write.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let store = &store;
+            scope.spawn(move || send.send(store.job(&job)).unwrap());
+            let read = receive.recv_timeout(Duration::from_secs(3));
+            drop(lock);
+            assert_eq!(read.expect("job read blocked on writer").unwrap(), accepted);
+        });
+    }
+
+    #[test]
+    fn writer_is_configured_for_durable_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        for created in [true, false] {
+            let (store, new) = SqliteStore::open(
+                &dir.path().join("vault"),
+                VaultName::new("work".into()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(new, created);
+            let db = store.write.lock().unwrap();
+            for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
+                let actual: i32 = db
+                    .pragma_query_value(None, pragma, |row| row.get(0))
+                    .unwrap();
+                assert_eq!(actual, expected, "{pragma}, new vault: {created}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_and_full_writers_never_acknowledge() {
+        let dir = tempfile::tempdir().unwrap();
+        for (limit, cause, content) in [
+            (
+                "PRAGMA query_only=ON".to_owned(),
+                "storage_read_only",
+                vec![0],
+            ),
+            (String::new(), "storage_full", vec![0; 128 * 1024]),
+        ] {
+            let path = dir.path().join(cause);
+            let (store, _) =
+                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            {
+                let db = store.write.lock().unwrap();
+                if limit.is_empty() {
+                    let pages: i64 = db
+                        .pragma_query_value(None, "page_count", |row| row.get(0))
+                        .unwrap();
+                    db.pragma_update(None, "max_page_count", pages).unwrap();
+                } else {
+                    db.execute_batch(&limit).unwrap();
+                }
+            }
+            let error = Ingestion::new(store)
+                .submit(
+                    RequestId::new("test".into()).unwrap(),
+                    vec![(SourceKey::new("source".into()).unwrap(), content)],
+                )
+                .unwrap_err();
+            assert_eq!(error.cause, cause);
+            assert_eq!(error.effect, luggage_domain::EffectStatus::NotApplied);
+            let db = Connection::open(path).unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}

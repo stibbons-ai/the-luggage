@@ -1,0 +1,258 @@
+pub mod run;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub const TOKEN: &str = "test-bearer-9312";
+const BINARY: &str = env!("CARGO_BIN_EXE_luggage");
+
+pub struct Fixture {
+    root: tempfile::TempDir,
+    pub vault: PathBuf,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let token = root.path().join("token");
+        let vault = root.path().join("vault.sqlite");
+        fs::write(&token, format!("{TOKEN}\n")).unwrap();
+        fs::write(
+            root.path().join("server.toml"),
+            format!(
+                "listen = '127.0.0.1:0'\ntoken_file = '{}'\n[vaults.work]\npath = '{}'\n",
+                token.display(),
+                vault.display()
+            ),
+        )
+        .unwrap();
+        Self { root, vault }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.root.path()
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .args(["serve", "--config"])
+            .arg(self.path().join("server.toml"));
+        command
+    }
+
+    pub fn start(&self) -> Server {
+        Self::start_with(&mut self.command())
+    }
+
+    pub fn start_with(command: &mut Command) -> Server {
+        let mut child = run::spawn(command.stdout(Stdio::null()).stderr(Stdio::piped()));
+        let stderr = child.stderr.take().unwrap();
+        let (send, logs) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let address = loop {
+            let line = match logs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => line,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("server did not start: {error}; logs: {seen:?}");
+                }
+            };
+            let ready = serde_json::from_str::<Value>(&line).ok().and_then(|value| {
+                (value["fields"]["message"] == "server_ready")
+                    .then(|| value["fields"]["listen"].as_str().unwrap().parse().unwrap())
+            });
+            seen.push(line);
+            if let Some(address) = ready {
+                break address;
+            }
+        };
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        Server {
+            child,
+            address,
+            client,
+            logs,
+            seen,
+        }
+    }
+}
+
+/// Looks up a job with the real CLI against the server on `port`.
+pub fn job(port: u16, id: &str, json: bool) -> Output {
+    job_at(&format!("http://127.0.0.1:{port}/mcp"), id, json)
+}
+
+pub fn job_at(url: &str, id: &str, json: bool) -> Output {
+    job_with_token(url, id, json, TOKEN)
+}
+
+pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.toml");
+    fs::write(
+        &config,
+        format!("url='{url}'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
+    )
+    .unwrap();
+    let mut command = Command::new(BINARY);
+    command
+        .args(["job", id, "--config"])
+        .arg(config)
+        .env("LUGGAGE_TEST_TOKEN", token);
+    if json {
+        command.arg("--json");
+    }
+    run::output(&mut command)
+}
+
+pub fn lookup(port: u16, json: bool) -> Output {
+    job(port, "missing", json)
+}
+
+/// Requires exactly one event per error, in order, with the same decision and its own correlation.
+pub fn assert_attributed(logs: &[String], errors: &[Value]) {
+    let events = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .map(|event| event["fields"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), errors.len(), "{logs:?}");
+    let mut correlations = std::collections::BTreeSet::new();
+    for (event, error) in events.iter().zip(errors) {
+        for field in ["code", "operation", "cause", "retryability", "effect"] {
+            assert!(error[field].is_string(), "{error}");
+            assert_eq!(event[field], error[field], "{event} {error}");
+        }
+        for field in ["request_id", "job_id"] {
+            assert!(event.get(field).is_none());
+            let fingerprint = format!("{field}_sha256");
+            if let Some(id) = error[field].as_str() {
+                let expected: String = Sha256::digest(id.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                assert_eq!(event[&fingerprint], expected, "{event} {error}");
+            } else {
+                assert!(error.get(field).is_none());
+                assert!(event.get(&fingerprint).is_none(), "{event}");
+            }
+        }
+        assert!(correlations.insert(event["correlation_id"].as_str().unwrap()));
+    }
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains(TOKEN) || line.contains("private-")),
+        "{logs:?}"
+    );
+}
+
+pub struct Server {
+    pub child: Child,
+    pub address: SocketAddr,
+    client: Client,
+    logs: mpsc::Receiver<String>,
+    pub seen: Vec<String>,
+}
+
+impl Server {
+    pub fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("http://{}{path}", self.address))
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(TOKEN)
+    }
+
+    pub fn post(&self, path: &str, bearer: Option<&str>, body: Value) -> Response {
+        let mut request = self
+            .client
+            .post(format!("http://{}{path}", self.address))
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        request.send().unwrap()
+    }
+
+    pub fn tool(&self, name: &str, arguments: Value) -> Value {
+        self.post(
+            "/mcp",
+            Some(&format!("Bearer {TOKEN}")),
+            tool_request(name, arguments),
+        )
+        .json()
+        .unwrap()
+    }
+
+    pub fn signal_term(&self) {
+        let pid = self.child.id().to_string();
+        let killed = run::output(Command::new("/bin/kill").args(["-TERM", &pid]));
+        assert!(killed.status.success());
+    }
+
+    pub fn terminate(&mut self) {
+        self.signal_term();
+        self.wait_for_shutdown();
+    }
+
+    pub fn wait_for_shutdown(&mut self) {
+        let start = Instant::now();
+        loop {
+            let remaining = Duration::from_secs(6).saturating_sub(start.elapsed());
+            match self.logs.recv_timeout(remaining) {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("SIGTERM deadline exceeded: {:?}", self.seen)
+                }
+            }
+        }
+        let status = run::wait(&mut self.child, Duration::from_secs(6));
+        assert!(status.success(), "{:?}", self.seen);
+    }
+
+    /// SIGTERM flushes the log buffer; SIGKILL would lose its tail.
+    pub fn stop_and_logs(mut self) -> Vec<String> {
+        self.terminate();
+        std::mem::take(&mut self.seen)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn tool_request(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+}

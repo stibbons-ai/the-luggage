@@ -1,0 +1,13 @@
+[package]
+name = "luggage-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+luggage-application = { version = "0.1.0", path = "../luggage-application" }
+luggage-domain = { version = "0.1.0", path = "../luggage-domain" }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+tempfile = "3.27.0"

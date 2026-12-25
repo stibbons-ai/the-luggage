@@ -1,30 +1,58 @@
 use std::{error::Error, fmt};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ErrorCode {
-    WriteFailed,
-}
+mod ingestion;
+pub use ingestion::{
+    AcceptedJob, ContentHash, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+};
 
-impl ErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WriteFailed => "write_failed",
+macro_rules! named_enum {
+    ($name:ident { $($variant:ident = $text:literal),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum $name {
+            $($variant),*
         }
-    }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),*
+                }
+            }
+
+            pub fn parse(text: &str) -> Option<Self> {
+                match text {
+                    $($text => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Retryability {
-    Retryable,
-    Permanent,
-}
+named_enum!(ErrorCode {
+    InvalidRequest = "invalid_request",
+    RequestConflict = "request_conflict",
+    JobNotFound = "job_not_found",
+    StorageFailed = "storage_failed",
+    Overloaded = "overloaded",
+    DeadlineExceeded = "deadline_exceeded",
+    Internal = "internal",
+    Unauthorized = "unauthorized",
+    PayloadTooLarge = "payload_too_large",
+    ConfigurationFailed = "configuration_failed",
+    TransportFailed = "transport_failed",
+});
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EffectStatus {
-    NotApplied,
-    Applied,
-    Unknown,
-}
+named_enum!(Retryability {
+    Retryable = "retryable",
+    Permanent = "permanent",
+});
+
+named_enum!(EffectStatus {
+    NotApplied = "not_applied",
+    Applied = "applied",
+    Unknown = "unknown",
+});
 
 #[derive(Debug)]
 pub struct DomainError {
@@ -33,6 +61,31 @@ pub struct DomainError {
     pub cause: &'static str,
     pub retryability: Retryability,
     pub effect: EffectStatus,
+    pub request_id: Option<RequestId>,
+    pub job_id: Option<JobId>,
+    /// Private adapter diagnostic; never serialize in a public reply.
+    pub diagnostic_code: Option<i32>,
+}
+
+impl DomainError {
+    pub fn new(
+        code: ErrorCode,
+        operation: &'static str,
+        cause: &'static str,
+        retryability: Retryability,
+        effect: EffectStatus,
+    ) -> Self {
+        Self {
+            code,
+            operation,
+            cause,
+            retryability,
+            effect,
+            request_id: None,
+            job_id: None,
+            diagnostic_code: None,
+        }
+    }
 }
 
 impl fmt::Display for DomainError {
