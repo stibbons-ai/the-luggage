@@ -29,6 +29,7 @@ export function replacesHosted({ env, event }) {
 }
 
 // `api(path, endpoint)` resolves to parsed JSON for a 2xx response and throws otherwise.
+// `endpoint` is logged and must be a fixed label.
 export async function decide({ env, event, api }) {
   const repo = event.repository;
   if (env.GITHUB_REPOSITORY !== REPO || repo?.full_name !== REPO || !validId(repo.id)) {
@@ -99,7 +100,7 @@ async function trusted(person, api) {
   if (type === "Bot") return BOTS.get(id) === login;
   if (type !== "User") return false;
   const grant = await api(`/repos/${REPO}/collaborators/${encodeURIComponent(login)}/permission`, "collaborator permission");
-  return grant.user?.id === id && grant.user.login === login && WRITERS.has(grant.permission);
+  return grant?.user?.id === id && grant.user.login === login && WRITERS.has(grant.permission);
 }
 
 const diagnosticHeaders = [
@@ -166,6 +167,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   } catch (error) {
     if (!(error instanceof GitHubApiError)) throw error;
     console.log(`::error::${error.message}`);
-    process.exitCode = 1;
+    process.exit(1);
   }
 }
