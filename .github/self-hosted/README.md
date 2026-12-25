@@ -60,9 +60,11 @@ TLS and rustup manifest hashes.
 6. With no trusted runs in flight (PRs or pushes to `main`), set the switch to `true`. Test a
    trusted PR, a push to `main` and a fork PR. Verify the trusted PR and push skip hosted
    `check` and run `macos` at the approved SHA. The fork has a gate notice, no VM and every
-   hosted check. Check the gate checkout log for the main SHA and the job setup logs for
-   read-only gate grants and no build grants (implicit metadata read may appear). Use
-   **Re-run failed jobs** on a failed macOS build to verify `stale` fails and no VM starts.
+   hosted check. Pull request branches older than [`.github/check.sh`](../check.sh) fail
+   `macos` until updated from `main`. Check the gate checkout log for the main SHA and the
+   job setup logs for read-only gate grants and no build grants (implicit metadata read may
+   appear). Use **Re-run failed jobs** on a failed macOS build to verify `stale` fails and
+   no VM starts.
 
 ## Disable and limits
 
