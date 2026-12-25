@@ -1,5 +1,5 @@
 // Runs from the trusted base or pushed main commit on a GitHub-hosted runner.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const REPO = "stibbons-ai/the-luggage";
@@ -116,7 +116,7 @@ function githubApi(token) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const env = process.env;
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
   const decision = await decide({ env, event, api: githubApi(env.GITHUB_TOKEN) });

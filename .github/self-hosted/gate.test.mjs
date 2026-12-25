@@ -1,7 +1,7 @@
 // Offline coverage for the gate decision, CLI and workflow boundaries.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -172,13 +172,13 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_EVENT_PATH = join(dir, "event.json");
   const GITHUB_OUTPUT = join(dir, "output");
-  function cli({ env, event }, status, log, output = "", response = event.pull_request) {
+  function cli({ env, event }, status, log, output = "", response = event.pull_request, script = "gate.mjs") {
     writeFileSync(GITHUB_EVENT_PATH, JSON.stringify(event));
     writeFileSync(GITHUB_OUTPUT, "");
     const stub = `globalThis.fetch = async (url) => new URL(url).pathname === '/repos/${REPO}/pulls/5' && ${response === null}
       ? new Response(null, {status: 500})
       : Response.json((${reply})(new URL(url).pathname, ${JSON.stringify(response)}, ${JSON.stringify(people)}, ${JSON.stringify(permissions)}));`;
-    const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, "gate.mjs"], {
+    const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, script], {
       cwd: new URL(".", import.meta.url),
       env: { ...env, GITHUB_EVENT_PATH, GITHUB_OUTPUT },
       encoding: "utf8",
@@ -189,6 +189,9 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
   }
   const env = { GITHUB_RUN_ATTEMPT: "2" };
   cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
+  const linkedGate = join(dir, "linked-gate.mjs");
+  symlinkSync(new URL("./gate.mjs", import.meta.url), linkedGate);
+  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`, undefined, linkedGate);
   cli(prEvent({ env }), 0, /approved/, `run=true\nsha=${HEAD}\nattempt=2\n`);
   for (const GITHUB_RUN_ATTEMPT of [undefined, "", "0", "2\nrun=true"]) {
     cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, /::error::.*attempt/);
@@ -202,7 +205,7 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
 });
 
 const workflow = (name) => readFileSync(new URL(`../workflows/${name}.yml`, import.meta.url), "utf8")
-  .replace(/[ \t]+#.*$/gm, "").replace(/^\s*#.*$/gm, "");
+  .replace(/^[ \t]*#.*(?:\n|$)/gm, "").replace(/[ \t]+#.*$/gm, "");
 const selfHosted = workflow("self-hosted");
 const ci = workflow("ci");
 const job = (source, name) => {
@@ -211,6 +214,7 @@ const job = (source, name) => {
   return body;
 };
 const triggers = (source) => source.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " ");
+const steps = (body) => body.split("\n    steps:\n")[1]?.trimEnd();
 const step = (body, id) => {
   const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n|\\n)*)`, "m"));
   assert.ok(match, `missing step ${id}`);
@@ -224,6 +228,7 @@ test("self-hosted has only the main push and trusted PR target triggers", () => 
   assert.equal(triggers(selfHosted),
     "push: branches: [main] pull_request_target: branches: [main] types: [opened, synchronize, reopened]");
   assert.deepEqual([...selfHosted.split("\njobs:\n")[1].matchAll(/^  (\w+): *$/gm)].map((m) => m[1]), ["gate", "macos", "stale"]);
+  assert.doesNotMatch(selfHosted, /^["']?env["']? *:/m);
 });
 
 test("hosted CI has only unrestricted pull requests and main pushes as triggers", () => {
@@ -235,16 +240,22 @@ test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
   assert.match(gate, /^    runs-on: ubuntu-latest$/m);
   assert.equal(gate.match(/^    permissions:\n((?:^      .*\n)+)/m)?.[1].trim().replace(/\s+/g, " "), "contents: read pull-requests: read");
   assert.equal(condition(gate), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && github.repository == 'stibbons-ai/the-luggage'");
-  assert.deepEqual([...gate.matchAll(/^ +(?:- )?uses: (.*)$/gm)].map((m) => m[1]),
-    ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"]);
-  assert.match(gate, /^ +ref: \$\{\{ github\.sha \}\}$/m);
-  assert.match(gate, /^ +persist-credentials: false$/m);
-  assert.match(gate, /^ +test "\$head" = "\$GITHUB_SHA"$/m);
-  assert.doesNotMatch(gate, /\bcontinue-on-error["']? *:/);
-  const decideStep = step(gate, "decide");
-  assert.doesNotMatch(decideStep, /^        ["']?if["']? *:/m);
-  assert.match(decideStep, /^        run: node \.github\/self-hosted\/gate\.mjs$/m);
-  assert.match(decideStep, /^ +SELF_HOSTED_MACOS_ENABLED: \$\{\{ vars\.SELF_HOSTED_MACOS_ENABLED \}\}$/m);
+  assert.doesNotMatch(gate, /^    ["']?continue-on-error["']? *:/m);
+  assert.equal(steps(gate), `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: \${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/self-hosted
+      - name: Verify trusted gate commit
+        run: |
+          head=$(git rev-parse HEAD)
+          echo "Gate HEAD $head; expected $GITHUB_SHA"
+          test "$head" = "$GITHUB_SHA"
+      - id: decide
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+          SELF_HOSTED_MACOS_ENABLED: \${{ vars.SELF_HOSTED_MACOS_ENABLED }}
+        run: node .github/self-hosted/gate.mjs`);
   for (const key of ["run", "sha", "attempt"]) assert.ok(gate.includes(`${key}: \${{ steps.decide.outputs.${key} }}`));
 });
 
@@ -254,13 +265,36 @@ test("macOS requires current approval, verified anonymous checkout and no runner
   assert.equal(condition(macos), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt");
   assert.match(macos, /^    runs-on: \[self-hosted, macos, arm64, stibbons-macos\]$/m);
   assert.match(macos, /^    permissions: \{\}$/m);
-  assert.doesNotMatch(macos, /(?:\buses:|\bcontinue-on-error:|\bsecrets\b|\bgithub\.token\b|\bGITHUB_TOKEN\b)/);
+  assert.doesNotMatch(macos.split("\n    steps:\n")[0], /(?:\bcontinue-on-error["']? *:|\bsecrets\b|\bgithub\.token\b|\bGITHUB_TOKEN\b)/);
   assert.match(macos, /^ +SHA: \$\{\{ needs\.gate\.outputs\.sha \}\}$/m);
-  assert.match(macos, /^ +HOME="\$PWD" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\/dev\/null GIT_TERMINAL_PROMPT=0 \\\n +git fetch -q --no-tags --depth=1 https:\/\/github\.com\/stibbons-ai\/the-luggage\.git "\$SHA"$/m);
-  assert.match(macos, /^ +git checkout -q --detach FETCH_HEAD$/m);
-  assert.match(macos, /^ +test "\$\(git rev-parse HEAD\)" = "\$SHA"$/m);
-  const fetch = macos.match(/^      - name: Fetch the approved commit without credentials\n        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
-  assert.ok(fetch);
+  assert.equal(macos.match(/^    concurrency:\n(?:^      .*\n)+/m)?.[0].trimEnd(), `    concurrency:
+      group: self-hosted-macos-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: \${{ github.event_name == 'pull_request_target' }}`);
+  assert.equal(steps(macos), `      - name: Fetch the approved commit without credentials
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          mkdir the-luggage
+          cd the-luggage
+          git init -q --template=
+          HOME="$PWD" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \\
+            git fetch -q --no-tags --depth=1 https://github.com/stibbons-ai/the-luggage.git "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+
+      - name: Ensure the pinned Rust toolchain is installed
+        working-directory: the-luggage
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Check workspace
+        working-directory: the-luggage
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked`);
+  const fetch = macos.match(/^      - name: Fetch the approved commit without credentials\n        run: \|\n((?:^ {10}.*\n)+)/m)[1];
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-checkout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", `git() { return 1; }\n${fetch}`], {
@@ -283,7 +317,10 @@ test("stale approval fails even though the macOS job was skipped", () => {
 test("hosted macOS skips only for covered events with the switch on", async (t) => {
   const check = job(ci, "check");
   assert.match(check, /^    runs-on: macos-26$/m);
+  assert.doesNotMatch(check, /^ +(?:- )?["']?continue-on-error["']? *:/m);
+  assert.doesNotMatch(steps(check), /^ +(?:- )?["']?if["']? *:/m);
   const route = job(ci, "self-hosted-gate");
+  assert.match(route, /^    timeout-minutes: 5$/m);
   const routeStep = step(route, "route");
   const shell = routeStep.match(/^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
   assert.ok(shell, "missing case-sensitive routing step");
