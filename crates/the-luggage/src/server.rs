@@ -816,11 +816,11 @@ mod tests {
             let (store, _) =
                 SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
             Connection::open(path).unwrap().execute_batch("
-            INSERT INTO jobs VALUES ('large', 'large', 0);
+            INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
             INSERT INTO revisions(source_id, original, hash) SELECT id, x'', zeroblob(32) FROM sources;
-            INSERT INTO job_revisions SELECT 'large', id FROM revisions;
+            INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
             let tools = Tools::new(store);

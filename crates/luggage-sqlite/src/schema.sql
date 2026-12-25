@@ -10,17 +10,22 @@ CREATE TABLE sources (
 CREATE TABLE revisions (
     id INTEGER PRIMARY KEY,
     source_id INTEGER NOT NULL REFERENCES sources(id),
-    original BLOB NOT NULL,
     hash BLOB NOT NULL CHECK (length(hash) = 32),
-    UNIQUE (source_id, hash)
+    original BLOB NOT NULL,
+    UNIQUE (source_id, hash),
+    UNIQUE (source_id, id)
 ) STRICT;
 CREATE TABLE jobs (
-    id TEXT NOT NULL PRIMARY KEY,
+    -- Sequence defines job order; acceptance time is informational only.
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
     request_id TEXT NOT NULL UNIQUE,
     accepted_at_unix_ms INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE job_revisions (
     job_id TEXT NOT NULL REFERENCES jobs(id),
-    revision_id INTEGER NOT NULL REFERENCES revisions(id),
-    PRIMARY KEY (job_id, revision_id)
+    source_id INTEGER NOT NULL,
+    revision_id INTEGER NOT NULL,
+    PRIMARY KEY (job_id, source_id),
+    FOREIGN KEY (source_id, revision_id) REFERENCES revisions(source_id, id)
 ) STRICT, WITHOUT ROWID;

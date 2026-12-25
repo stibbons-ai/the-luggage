@@ -114,7 +114,7 @@ impl IngestionStore for SqliteStore {
             return Ok(job);
         }
         tx.execute(
-            "INSERT INTO jobs VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+            "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
             params![job_id.as_str(), request_id.as_str()],
         )
         .map_err(before_commit)?;
@@ -123,7 +123,7 @@ impl IngestionStore for SqliteStore {
                 .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
                 .map_err(before_commit)?;
             let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash) SELECT id, ?2, ?3 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
-            let mut membership = tx.prepare("INSERT INTO job_revisions SELECT ?1, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
+            let mut membership = tx.prepare("INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT ?1, r.source_id, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
             for input in sources {
                 let key = input.key.as_str();
                 let hash = input.hash.as_bytes();
