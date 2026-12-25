@@ -47,9 +47,10 @@ jobs:
         env:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] ||
-             [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
-                "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+          if [[ "$GITHUB_REPOSITORY" == stibbons-ai/the-luggage &&
+                ( ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ||
+                  ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
+                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" ) ) ]]; then
             echo "covered=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

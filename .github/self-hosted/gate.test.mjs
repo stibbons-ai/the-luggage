@@ -121,11 +121,13 @@ test("the fresh API read must match PR number, open state, head, base and author
 test("author, sender, actor and retry initiator must each be trusted", async () => {
   for (const input of [
     prEvent({ pull: pr({ user: reader }), sender: admin }),
-    prEvent({ sender: reader, actor: admin }), prEvent({ actor: reader }),
+    prEvent({ sender: reader, actor: admin }),
+    prEvent({ sender: admin, actor: reader, triggering: admin }),
     prEvent({ triggering: reader }), prEvent({ pull: pr({ user: otherBot }) }),
     prEvent({ pull: pr({ user: { ...admin, type: undefined } }), sender: admin }),
     prEvent({ sender: { ...admin, id: undefined }, actor: admin }),
-    pushEvent({ actor: reader }), pushEvent({ triggering: otherBot }),
+    pushEvent({ actor: reader, triggering: admin, event: { sender: admin } }),
+    pushEvent({ triggering: otherBot }),
   ]) await refused(input);
 });
 
@@ -238,7 +240,9 @@ test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
   assert.match(gate, /^ +ref: \$\{\{ github\.sha \}\}$/m);
   assert.match(gate, /^ +persist-credentials: false$/m);
   assert.match(gate, /^ +test "\$head" = "\$GITHUB_SHA"$/m);
+  assert.doesNotMatch(gate, /\bcontinue-on-error["']? *:/);
   const decideStep = step(gate, "decide");
+  assert.doesNotMatch(decideStep, /^        ["']?if["']? *:/m);
   assert.match(decideStep, /^        run: node \.github\/self-hosted\/gate\.mjs$/m);
   assert.match(decideStep, /^ +SELF_HOSTED_MACOS_ENABLED: \$\{\{ vars\.SELF_HOSTED_MACOS_ENABLED \}\}$/m);
   for (const key of ["run", "sha", "attempt"]) assert.ok(gate.includes(`${key}: \${{ steps.decide.outputs.${key} }}`));
@@ -276,7 +280,7 @@ test("stale approval fails even though the macOS job was skipped", () => {
   assert.doesNotMatch(stale, /\bcontinue-on-error:/);
 });
 
-test("hosted macOS skips only for covered events with the switch on", (t) => {
+test("hosted macOS skips only for covered events with the switch on", async (t) => {
   const check = job(ci, "check");
   assert.match(check, /^    runs-on: macos-26$/m);
   const route = job(ci, "self-hosted-gate");
@@ -286,7 +290,8 @@ test("hosted macOS skips only for covered events with the switch on", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_OUTPUT = join(dir, "output");
-  for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected] of [
+  const renamed = "stibbons-ai/the-luggage-renamed";
+  for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected, GITHUB_REPOSITORY = REPO] of [
     ["push", MAIN, "", "", true],
     ["push", "refs/heads/MAIN", "", "", false],
     ["pull_request", "", "main", REPO, true],
@@ -295,14 +300,18 @@ test("hosted macOS skips only for covered events with the switch on", (t) => {
     ["pull_request", "", "main", fork.full_name, false],
     ["pull_request", "", "main", "", false],
     ["pull_request_target", "", "main", REPO, false],
+    ["push", MAIN, "", "", false, renamed],
+    ["pull_request", "", "main", renamed, false, renamed],
   ]) {
-    writeFileSync(GITHUB_OUTPUT, "");
-    const result = spawnSync("bash", ["-e", "-c", shell], {
-      env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY: REPO, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
-      encoding: "utf8",
+    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_REF || GITHUB_BASE_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
+      writeFileSync(GITHUB_OUTPUT, "");
+      const result = spawnSync("bash", ["-e", "-c", shell], {
+        env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), expected ? "covered=true\n" : "");
     });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), expected ? "covered=true\n" : "");
   }
   assert.match(route, /^    outputs:\n      covered: \$\{\{ steps\.route\.outputs\.covered \}\}$/m);
   assert.match(routeStep, /^ +HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \}\}$/m);
