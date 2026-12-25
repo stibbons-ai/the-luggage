@@ -10,6 +10,11 @@ permissions:
 
 jobs:
   check:
+    needs: self-hosted-gate
+    # Run hosted if routing is absent, even when the offline gate tests failed.
+    if: >-
+      !cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' ||
+      needs.self-hosted-gate.outputs.covered != 'true')
     runs-on: macos-26
     env:
       CARGO_BUILD_WARNINGS: deny
@@ -20,7 +25,37 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.22.3
       - run: cargo deny --locked check
+
+  self-hosted-gate:
+    runs-on: ubuntu-latest
+    outputs:
+      covered: ${{ steps.route.outputs.covered }}
+    steps:
+      # Ref names are case-sensitive; Actions expression string comparisons are not.
+      - id: route
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] ||
+             [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
+                "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            echo "covered=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/self-hosted
+            .github/workflows
+      - run: node --test .github/self-hosted/gate.test.mjs

@@ -1,0 +1,317 @@
+// Offline coverage for the gate decision, CLI and workflow boundaries.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { decide } from "./gate.mjs";
+
+const REPO = "stibbons-ai/the-luggage";
+const MAIN = "refs/heads/main";
+const HEAD = "a".repeat(40);
+const MAIN_SHA = "b".repeat(40);
+const repo = { id: 1, full_name: REPO };
+const fork = { id: 2, full_name: "mallory/the-luggage" };
+const admin = { login: "admin", id: 6, type: "User" };
+const reader = { login: "reader", id: 7, type: "User" };
+const writer = { login: "writer", id: 8, type: "User" };
+const igor = { login: "stibbons-igor-agent[bot]", id: 350647306, type: "Bot" };
+const dorfl = { login: "stibbons-dorfl-agent[bot]", id: 350647359, type: "Bot" };
+const otherBot = { login: "dependabot[bot]", id: 49699333, type: "Bot" };
+const people = [admin, reader, writer, igor, dorfl, otherBot];
+const permissions = { admin: "admin", reader: "read", writer: "write" };
+
+const pr = (over = {}) => ({
+  number: 5,
+  state: "open",
+  user: admin,
+  base: { ref: "main", repo },
+  head: { ref: "feature", sha: HEAD, repo },
+  ...over,
+});
+const baseEnv = (name, actor, triggering, env) => ({
+  GITHUB_REPOSITORY: REPO,
+  GITHUB_EVENT_NAME: name,
+  GITHUB_REF: MAIN,
+  GITHUB_SHA: MAIN_SHA,
+  GITHUB_ACTOR: actor.login,
+  GITHUB_ACTOR_ID: String(actor.id),
+  GITHUB_TRIGGERING_ACTOR: triggering.login,
+  SELF_HOSTED_MACOS_ENABLED: "true",
+  ...env,
+});
+const prEvent = ({ action = "synchronize", pull = pr(), sender = pull.user, actor = sender, triggering = actor, env } = {}) => ({
+  env: baseEnv("pull_request_target", actor, triggering, env),
+  event: { action, pull_request: pull, sender, repository: repo },
+});
+const pushEvent = ({ actor = admin, triggering = actor, event, env } = {}) => ({
+  env: baseEnv("push", actor, triggering, env),
+  event: { ref: MAIN, after: MAIN_SHA, deleted: false, sender: actor, repository: repo, ...event },
+});
+
+// Passed unchanged to the subprocess fetch stub; no network on either seam.
+function reply(path, current, users, grants) {
+  if (path === "/repos/stibbons-ai/the-luggage/pulls/5") return current;
+  const match = path.match(/^\/(users\/|repos\/stibbons-ai\/the-luggage\/collaborators\/)([^/]+)(\/permission)?$/);
+  const user = match && users.find((person) => person.login === decodeURIComponent(match[2]));
+  if (!user) throw new Error(`unexpected API path ${path}`);
+  return match[1] === "users/" ? user : { user, permission: grants[user.login] ?? "none" };
+}
+
+function run(input, { current = input.event.pull_request, api = (path) => reply(path, current, people, permissions) } = {}) {
+  return decide({ ...input, api });
+}
+
+const refused = async (input, options) => assert.equal((await run(input, options)).run, false);
+
+test("trusted PRs approve the head and trusted pushes approve the pushed SHA", async () => {
+  for (const action of ["opened", "synchronize", "reopened"]) {
+    assert.deepEqual(await run(prEvent({ action })), { run: true, sha: HEAD });
+  }
+  for (const author of [writer, igor, dorfl]) {
+    assert.deepEqual(await run(prEvent({ pull: pr({ user: author }), triggering: admin })), { run: true, sha: HEAD });
+    assert.deepEqual(await run(pushEvent({ actor: author })), { run: true, sha: MAIN_SHA });
+  }
+});
+
+test("only the macOS switch enables approval, matching Actions' case comparison", async () => {
+  for (const SELF_HOSTED_MACOS_ENABLED of ["false", "1", " true ", "", undefined]) {
+    const env = { SELF_HOSTED_MACOS_ENABLED };
+    await refused(prEvent({ env }));
+    await refused(pushEvent({ env }));
+  }
+  for (const SELF_HOSTED_MACOS_ENABLED of ["true", "True", "TRUE"]) {
+    const env = { SELF_HOSTED_MACOS_ENABLED };
+    assert.equal((await run(prEvent({ env }))).run, true);
+    assert.equal((await run(pushEvent({ env }))).run, true);
+  }
+});
+
+test("uncovered events, deleted pushes and malformed PR identities cannot reach approval", async () => {
+  const noApi = { api: () => assert.fail("must reject before an API read") };
+  for (const input of [
+    pushEvent({ env: { GITHUB_REPOSITORY: fork.full_name } }),
+    pushEvent({ event: { repository: fork } }),
+    pushEvent({ event: { deleted: true } }),
+    pushEvent({ event: { ref: "refs/tags/main" } }),
+    pushEvent({ event: { after: HEAD } }),
+    pushEvent({ env: { GITHUB_REF: "refs/heads/release" } }),
+    prEvent({ env: { GITHUB_EVENT_NAME: "pull_request" } }),
+    prEvent({ env: { GITHUB_EVENT_NAME: "workflow_dispatch" } }),
+    prEvent({ action: "edited" }),
+    prEvent({ pull: pr({ number: "5?per_page=1" }) }),
+    prEvent({ pull: pr({ base: { ref: "release", repo } }) }),
+    prEvent({ pull: pr({ state: "closed" }) }),
+    ...[fork, null, { ...repo, id: 2 }, { full_name: REPO }]
+      .map((headRepo) => prEvent({ pull: pr({ head: { ...pr().head, repo: headRepo } }) })),
+  ]) await refused(input, noApi);
+});
+
+test("the fresh API read must match PR number, open state, head, base and author", async () => {
+  for (const current of [
+    pr({ number: 6 }), pr({ state: "closed" }), pr({ user: reader }),
+    pr({ user: { ...admin, login: writer.login } }), pr({ user: { ...admin, type: "Bot" } }),
+    pr({ head: { ...pr().head, sha: MAIN_SHA } }), pr({ head: { ...pr().head, ref: "other" } }),
+    pr({ head: { ...pr().head, repo: fork } }), pr({ base: { ref: "release", repo } }),
+    pr({ base: { ref: "main", repo: { ...repo, id: 2 } }, head: { ...pr().head, repo: { ...repo, id: 2 } } }),
+  ]) await refused(prEvent(), { current });
+});
+
+test("author, sender, actor and retry initiator must each be trusted", async () => {
+  for (const input of [
+    prEvent({ pull: pr({ user: reader }), sender: admin }),
+    prEvent({ sender: reader, actor: admin }), prEvent({ actor: reader }),
+    prEvent({ triggering: reader }), prEvent({ pull: pr({ user: otherBot }) }),
+    prEvent({ pull: pr({ user: { ...admin, type: undefined } }), sender: admin }),
+    prEvent({ sender: { ...admin, id: undefined }, actor: admin }),
+    pushEvent({ actor: reader }), pushEvent({ triggering: otherBot }),
+  ]) await refused(input);
+});
+
+test("bot IDs, exact logins and account types are not interchangeable", async () => {
+  for (const user of [
+    { ...igor, id: dorfl.id }, { ...igor, login: "Stibbons-Igor-Agent[bot]" },
+    { ...igor, type: "User" }, { ...admin, type: "Organization" },
+  ]) await refused(prEvent({ pull: pr({ user }), sender: admin }));
+});
+
+test("identity and collaborator lookup must confirm the same account", async () => {
+  await refused(prEvent({ env: { GITHUB_ACTOR_ID: "42" } }));
+  for (const user of [{ ...admin, id: 1 }, { ...admin, login: reader.login }]) {
+    await refused(pushEvent(), { api: (path) => path.startsWith("/users/") ? admin : { permission: "admin", user } });
+  }
+  for (const login of ["../admin", "a b", "", "x".repeat(40), "admin%2F"]) {
+    await refused(pushEvent({ triggering: { login } }), {
+      api: (path) => {
+        assert.notEqual(path, `/users/${encodeURIComponent(login)}`);
+        return reply(path, null, people, permissions);
+      },
+    });
+  }
+});
+
+test("malformed SHAs and API errors fail closed", async () => {
+  for (const sha of ["main", `${HEAD}\n`, [HEAD], "0".repeat(40)]) {
+    await assert.rejects(run(pushEvent({ env: { GITHUB_SHA: sha }, event: { after: sha } })), /full SHA/);
+  }
+  const pull = pr({ head: { ...pr().head, sha: "HEAD" } });
+  await assert.rejects(run(prEvent({ pull })), /full SHA/);
+  for (const suffix of ["/pulls/5", "/permission", "/users/admin"]) {
+    await assert.rejects(run(prEvent(), { api: (path) => {
+      if (path.endsWith(suffix)) throw new Error("GitHub API 500");
+      return reply(path, pr(), people, permissions);
+    } }), /GitHub API 500/);
+  }
+});
+
+test("CLI publishes only current-attempt approvals and fails refusals that displace hosted", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-gate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const GITHUB_EVENT_PATH = join(dir, "event.json");
+  const GITHUB_OUTPUT = join(dir, "output");
+  function cli({ env, event }, status, log, output = "", response = event.pull_request) {
+    writeFileSync(GITHUB_EVENT_PATH, JSON.stringify(event));
+    writeFileSync(GITHUB_OUTPUT, "");
+    const stub = `globalThis.fetch = async (url) => new URL(url).pathname === '/repos/${REPO}/pulls/5' && ${response === null}
+      ? new Response(null, {status: 500})
+      : Response.json((${reply})(new URL(url).pathname, ${JSON.stringify(response)}, ${JSON.stringify(people)}, ${JSON.stringify(permissions)}));`;
+    const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, "gate.mjs"], {
+      cwd: new URL(".", import.meta.url),
+      env: { ...env, GITHUB_EVENT_PATH, GITHUB_OUTPUT },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, status, result.stderr);
+    assert.match(result.stdout + result.stderr, log);
+    assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), output);
+  }
+  const env = { GITHUB_RUN_ATTEMPT: "2" };
+  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
+  cli(prEvent({ env }), 0, /approved/, `run=true\nsha=${HEAD}\nattempt=2\n`);
+  for (const GITHUB_RUN_ATTEMPT of [undefined, "", "0", "2\nrun=true"]) {
+    cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, /::error::.*attempt/);
+  }
+  cli(pushEvent({ actor: otherBot }), 1, /::error::.*not trusted/);
+  cli(prEvent({ pull: pr({ user: reader }) }), 1, /::error::.*not trusted/);
+  cli(prEvent(), 1, /GitHub API 500/, "", null);
+  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0, /::notice::/);
+  cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0, /::notice::/);
+  cli(pushEvent({ env: { SELF_HOSTED_MACOS_ENABLED: "false" } }), 0, /::notice::/);
+});
+
+const workflow = (name) => readFileSync(new URL(`../workflows/${name}.yml`, import.meta.url), "utf8")
+  .replace(/[ \t]+#.*$/gm, "").replace(/^\s*#.*$/gm, "");
+const selfHosted = workflow("self-hosted");
+const ci = workflow("ci");
+const job = (source, name) => {
+  const body = source.match(new RegExp(`^  ${name}: *$\\n((?: {4}[^\\n]*\\n|\\n)*)`, "m"))?.[1];
+  assert.ok(body, `missing job ${name}`);
+  return body;
+};
+// Compare the whole job condition, not a substring that can be weakened with `|| ...`.
+const condition = (body) => body.match(/^    if: *(?:>-? *\n((?:^      .*\n)+)|([^\n]*))/m)
+  ?.slice(1).find((part) => part !== undefined).trim().replace(/\s+/g, " ");
+
+test("self-hosted has only the main push and trusted PR target triggers", () => {
+  assert.equal(selfHosted.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " "),
+    "push: branches: [main] pull_request_target: branches: [main] types: [opened, synchronize, reopened]");
+  assert.deepEqual([...selfHosted.split("\njobs:\n")[1].matchAll(/^  (\w+): *$/gm)].map((m) => m[1]), ["gate", "macos", "stale"]);
+});
+
+test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
+  const gate = job(selfHosted, "gate");
+  assert.match(gate, /^    runs-on: ubuntu-latest$/m);
+  assert.equal(gate.match(/^    permissions:\n((?:^      .*\n)+)/m)?.[1].trim().replace(/\s+/g, " "), "contents: read pull-requests: read");
+  assert.equal(condition(gate), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && github.repository == 'stibbons-ai/the-luggage'");
+  assert.deepEqual([...gate.matchAll(/^ +(?:- )?uses: (.*)$/gm)].map((m) => m[1]),
+    ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"]);
+  assert.match(gate, /^ +ref: \$\{\{ github\.sha \}\}$/m);
+  assert.match(gate, /^ +persist-credentials: false$/m);
+  assert.match(gate, /^ +test "\$head" = "\$GITHUB_SHA"$/m);
+  assert.match(gate, /^ +SELF_HOSTED_MACOS_ENABLED: \$\{\{ vars\.SELF_HOSTED_MACOS_ENABLED \}\}$/m);
+  assert.match(gate, /^ +run: node \.github\/self-hosted\/gate\.mjs$/m);
+  for (const key of ["run", "sha", "attempt"]) assert.ok(gate.includes(`${key}: \${{ steps.decide.outputs.${key} }}`));
+});
+
+test("macOS requires current approval, verified anonymous checkout and no runner grants", (t) => {
+  const macos = job(selfHosted, "macos");
+  assert.match(macos, /^    needs: gate$/m);
+  assert.equal(condition(macos), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt");
+  assert.match(macos, /^    runs-on: \[self-hosted, macos, arm64, stibbons-macos\]$/m);
+  assert.match(macos, /^    permissions: \{\}$/m);
+  assert.doesNotMatch(macos, /(?:\buses:|\bcontinue-on-error:|\bsecrets\b|\bgithub\.token\b|\bGITHUB_TOKEN\b)/);
+  assert.match(macos, /^ +SHA: \$\{\{ needs\.gate\.outputs\.sha \}\}$/m);
+  assert.match(macos, /^ +HOME="\$PWD" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\/dev\/null GIT_TERMINAL_PROMPT=0 \\\n +git fetch -q --no-tags --depth=1 https:\/\/github\.com\/stibbons-ai\/the-luggage\.git "\$SHA"$/m);
+  assert.match(macos, /^ +git checkout -q --detach FETCH_HEAD$/m);
+  assert.match(macos, /^ +test "\$\(git rev-parse HEAD\)" = "\$SHA"$/m);
+  const fetch = macos.match(/^      - name: Fetch the approved commit without credentials\n        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
+  assert.ok(fetch);
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-checkout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", `git() { return 1; }\n${fetch}`], {
+    cwd: dir,
+    env: { ...process.env, SHA: "main" },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(existsSync(join(dir, "the-luggage")), false, "malformed SHA must stop before checkout");
+});
+
+test("stale approval fails even though the macOS job was skipped", () => {
+  const stale = job(selfHosted, "stale");
+  assert.match(stale, /^    needs: \[gate, macos\]$/m);
+  assert.equal(condition(stale), "always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != github.run_attempt");
+  assert.match(stale, /^ +exit 1$/m);
+  assert.doesNotMatch(stale, /\bcontinue-on-error:/);
+});
+
+test("hosted macOS skips only for covered events with the switch on", (t) => {
+  const check = job(ci, "check");
+  assert.match(check, /^    runs-on: macos-26$/m);
+  const route = job(ci, "self-hosted-gate");
+  const shell = route.match(/^      - id: route\n(?:^ {8,10}.*\n)*?^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
+  assert.ok(shell, "missing case-sensitive routing step");
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const GITHUB_OUTPUT = join(dir, "output");
+  for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected] of [
+    ["push", MAIN, "", "", true],
+    ["push", "refs/heads/MAIN", "", "", false],
+    ["pull_request", "", "main", REPO, true],
+    ["pull_request", "", "MAIN", REPO, false],
+    ["pull_request", "", "release", REPO, false],
+    ["pull_request", "", "main", fork.full_name, false],
+    ["pull_request", "", "main", "", false],
+    ["pull_request_target", "", "main", REPO, false],
+  ]) {
+    writeFileSync(GITHUB_OUTPUT, "");
+    const result = spawnSync("bash", ["-e", "-c", shell], {
+      env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY: REPO, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), expected ? "covered=true\n" : "");
+  }
+  assert.match(route, /^    outputs:\n      covered: \$\{\{ steps\.route\.outputs\.covered \}\}$/m);
+  assert.match(route, /^ +HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \}\}$/m);
+  assert.match(check, /^    needs: self-hosted-gate$/m);
+  assert.equal(condition(check), "!cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' || needs.self-hosted-gate.outputs.covered != 'true')");
+});
+
+test("hosted and self-hosted macOS commands and Rust warning policy agree", () => {
+  const check = job(ci, "check");
+  const cargo = (body) => [...body.matchAll(/^ +(?:- run: )?(cargo .+)$/gm)].map((m) => m[1].trim().replace(/\s+/g, " "));
+  const macos = job(selfHosted, "macos");
+  assert.deepEqual(cargo(macos), cargo(check));
+  assert.deepEqual(cargo(check).map((cmd) => cmd.split(" ")[1]), ["fmt", "clippy", "test"]);
+  for (const body of [macos, check]) assert.match(body, /^ +CARGO_BUILD_WARNINGS: deny$/m);
+});
+
+test("dependency audit and gate tests always run on hosted Ubuntu", () => {
+  for (const [name, command] of [["cargo-deny", "cargo deny --locked check"], ["self-hosted-gate", "node --test .github/self-hosted/gate.test.mjs"]]) {
+    const body = job(ci, name);
+    assert.match(body, /^    runs-on: ubuntu-latest$/m);
+    assert.doesNotMatch(body, /^ +(?:- )?(?:if|needs|continue-on-error|name):/m);
+    assert.ok(body.split("\n").some((line) => line.trim() === `- run: ${command}`));
+  }
+});
