@@ -44,10 +44,11 @@ TLS and rustup manifest hashes.
 
 1. Merge with `SELF_HOSTED_MACOS_ENABLED` unset. `gate` and `macos` are skipped; all hosted
    checks run.
-2. Allow this public repository and only
-   `stibbons-ai/the-luggage/.github/workflows/self-hosted.yml@refs/heads/main` for it in the
-   runner group. Both runner controllers must expect the same repositories and workflows;
-   they reject any difference. Verify disposable VM policy and runner group restrictions.
+2. In the runner group, add this public repository and
+   `stibbons-ai/the-luggage/.github/workflows/self-hosted.yml@refs/heads/main`, its only allowed
+   workflow. Keep the existing entries of other repositories. Both runner controllers must expect
+   the same repositories and workflows; they reject any difference. Verify disposable VM policy
+   and runner group restrictions.
 3. After merge, add macOS demand targets for the `macos` job on `push` and
    `pull_request_target`. Include this repository in the runner GitHub App installation.
 4. Allow `pull_request_target` for this repository. Until allowed, PR runs of the workflow
