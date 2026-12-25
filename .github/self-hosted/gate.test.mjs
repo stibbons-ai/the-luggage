@@ -302,7 +302,7 @@ const job = (source, name) => {
 const triggers = (source) => source.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " ");
 const steps = (body) => body.split("\n    steps:\n")[1]?.trimEnd();
 const step = (body, id) => {
-  const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n|\\n)*)`, "m"));
+  const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n| *\\n)*)`, "m"));
   assert.ok(match, `missing step ${id}`);
   return match[1];
 };
@@ -447,15 +447,20 @@ test("stale approval fails even though the macOS job was skipped", () => {
 });
 
 const routeShell = (routeStep) => {
-  const match = routeStep.match(/^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)/m);
+  const match = routeStep.match(/^        run: \|\n((?:^ {10}[^\n]*\n|^ *\n)+)/m);
   assert.ok(match, "missing case-sensitive routing step");
   return match[1];
 };
 
-test("route extraction includes script lines after a blank line", () => {
-  const edited = ci.replace("\n          fi\n", '\n          fi\n\n          echo covered=true >> "$GITHUB_OUTPUT"\n');
-  const shell = routeShell(step(job(edited, "self-hosted-gate"), "route"));
-  assert.match(shell, /\n\n {10}echo covered=true >> "\$GITHUB_OUTPUT"\n$/);
+test("route extraction includes script lines after a blank line", async (t) => {
+  for (const width of [0, 4, 9]) {
+    await t.test(`${width} spaces`, () => {
+      const blank = " ".repeat(width);
+      const edited = ci.replace("\n          fi\n", `\n          fi\n${blank}\n          echo covered=true >> "$GITHUB_OUTPUT"\n`);
+      const shell = routeShell(step(job(edited, "self-hosted-gate"), "route"));
+      assert.match(shell, /\n *\n {10}echo covered=true >> "\$GITHUB_OUTPUT"\n$/);
+    });
+  }
 });
 
 test("hosted macOS skips only for covered events with the switch on", async (t) => {
