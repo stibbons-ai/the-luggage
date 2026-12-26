@@ -18,6 +18,7 @@ const reader = { login: "reader", id: 7, type: "User" };
 const writer = { login: "writer", id: 8, type: "User" };
 const igor = { login: "stibbons-igor-agent[bot]", id: 350647306, type: "Bot" };
 const dorfl = { login: "stibbons-dorfl-agent[bot]", id: 350647359, type: "Bot" };
+const renovate = { login: "renovate[bot]", id: 29139614, type: "Bot" };
 const otherBot = { login: "dependabot[bot]", id: 49699333, type: "Bot" };
 const people = [admin, reader, writer, igor, dorfl, otherBot];
 const permissions = { admin: "admin", reader: "read", writer: "write" };
@@ -53,6 +54,9 @@ const pushEvent = ({ actor = admin, triggering = actor, event, env } = {}) => ({
 // Passed unchanged to the subprocess fetch stub; no network on either seam.
 function reply(path, current, users, grants) {
   if (path === "/repos/stibbons-ai/the-luggage/pulls/5") return current;
+  if (path === `/repos/stibbons-ai/the-luggage/compare/${"b".repeat(40)}...${"a".repeat(40)}`) {
+    return { status: "ahead" };
+  }
   const match = path.match(/^\/(users\/|repos\/stibbons-ai\/the-luggage\/collaborators\/)([^/]+)(\/permission)?$/);
   const user = match && users.find((person) => person.login === decodeURIComponent(match[2]));
   if (!user) throw new Error(`unexpected API path ${path}`);
@@ -73,6 +77,15 @@ test("trusted PRs approve the head and trusted pushes approve the pushed SHA", a
   for (const author of [writer, igor, dorfl]) {
     assert.deepEqual(await run(prEvent({ pull: pr({ user: author }), triggering: admin })), { run: true, sha: HEAD });
     assert.deepEqual(await run(pushEvent({ actor: author })), { run: true, sha: MAIN_SHA });
+  }
+});
+
+test("self-hosted PRs must include the gate commit before running their own checks", async () => {
+  for (const status of ["identical", "ahead", "behind", "diverged", undefined]) {
+    const input = prEvent();
+    const api = (path) => path === `/repos/${REPO}/compare/${MAIN_SHA}...${HEAD}`
+      ? { status } : reply(path, input.event.pull_request, people, permissions);
+    assert.equal((await run(input, { api })).run, ["ahead", "identical"].includes(status));
   }
 });
 
@@ -256,6 +269,10 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
   cli(pushEvent({ actor: otherBot }), 1, "::error::self-hosted CI skipped: sender not trusted");
   cli(prEvent({ pull: pr({ user: reader }), sender: admin }), 1,
     "::error::self-hosted CI skipped: pull request author not trusted");
+  for (const sender of [renovate, admin]) {
+    cli(prEvent({ pull: pr({ user: renovate }), sender }), 0,
+      "::notice::self-hosted CI skipped: Renovate pull requests run hosted");
+  }
   cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0,
     "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
   cli(prEvent({ pull: pr({ head: { ...pr().head, repo: null } }) }), 0,
@@ -508,7 +525,7 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   assert.equal(shell, `          if [[ "$GITHUB_REPOSITORY" == stibbons-ai/the-luggage &&
                 ( ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ||
                   ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
-                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" ) ) ]]; then
+                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$PR_AUTHOR" != 'renovate[bot]' ) ) ]]; then
             echo "covered=true" >> "$GITHUB_OUTPUT"
           fi
 `);
@@ -517,7 +534,7 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   const GITHUB_OUTPUT = join(dir, "output");
   const renamed = "stibbons-ai/the-luggage-renamed";
   const mergeRef = "refs/pull/5/merge";
-  for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected, GITHUB_REPOSITORY = REPO] of [
+  for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected, GITHUB_REPOSITORY = REPO, PR_AUTHOR = admin.login] of [
     ["push", MAIN, "", "", true],
     ["push", "refs/heads/release", "", "", false],
     ["push", "refs/heads/main-next", "", "", false],
@@ -526,6 +543,8 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
     ["push", "refs/heads/MAIN", "", "", false],
     ["push", "refs/tags/main", "", "", false],
     ["pull_request", mergeRef, "main", REPO, true],
+    ["pull_request", mergeRef, "main", REPO, false, REPO, renovate.login],
+    ["pull_request", mergeRef, "main", REPO, true, REPO, otherBot.login],
     ["pull_request", mergeRef, "feature/main", REPO, false],
     ["pull_request", mergeRef, "Main", REPO, false],
     ["pull_request", mergeRef, "MAIN", REPO, false],
@@ -538,10 +557,10 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
     ["push", MAIN, "", "", false, renamed],
     ["pull_request", mergeRef, "main", renamed, false, renamed],
   ]) {
-    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_BASE_REF || GITHUB_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
+    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_BASE_REF || GITHUB_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"} by ${PR_AUTHOR}`, () => {
       writeFileSync(GITHUB_OUTPUT, "");
       const result = spawnSync("bash", ["-e", "-c", shell], {
-        env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
+        env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, PR_AUTHOR },
         encoding: "utf8",
       });
       assert.equal(result.status, 0, result.stderr);
@@ -550,7 +569,7 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
       if (GITHUB_EVENT_NAME !== "pull_request_target" && GITHUB_REPOSITORY === REPO) {
         const name = GITHUB_EVENT_NAME === "pull_request" ? "pull_request_target" : GITHUB_EVENT_NAME;
         const event = name === "pull_request_target" ? {
-          pull_request: { base: { ref: GITHUB_BASE_REF }, head: { repo: { full_name: HEAD_REPO } } },
+          pull_request: { user: { login: PR_AUTHOR }, base: { ref: GITHUB_BASE_REF }, head: { repo: { full_name: HEAD_REPO } } },
         } : {};
         for (const [switchValue, enabled] of [["true", true], ["TrUe", true], ["false", false]]) {
           const env = {
@@ -568,20 +587,22 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   }
   assert.match(route, /^    outputs:\n      covered: \$\{\{ steps\.route\.outputs\.covered \}\}$/m);
   assert.match(routeStep, /^ +HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \}\}$/m);
+  assert.match(routeStep, /^ +PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}$/m);
   assert.match(check, /^    needs: self-hosted-gate$/m);
   assert.equal(condition(check), "!cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' || needs.self-hosted-gate.outputs.covered != 'true')");
 });
 
-test("hosted macOS runs only the shared check script after checkout", () => {
+test("hosted macOS sets up Bun and runs only the shared check script after checkout", () => {
   const check = steps(job(ci, "check"));
-  assert.match(check, /^      - uses: actions\/checkout@\S+(?: #.*)?\n        with:\n          persist-credentials: false\n      - run: \.github\/check\.sh$/);
+  assert.match(check, /^      - uses: actions\/checkout@\S+(?: #.*)?\n        with:\n          persist-credentials: false\n      - uses: oven-sh\/setup-bun@[a-f0-9]{40}(?: #.*)?\n        with:\n          bun-version: \d+\.\d+\.\d+\n      - run: \.github\/check\.sh$/);
 });
 
 test("shared check script runs checks in order and stops at the first failure", async (t) => {
   const commands = [
-    ["fmt", "--all", "--", "--check"],
-    ["clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"],
-    ["test", "--workspace", "--all-features", "--locked"],
+    ["bun", ".github/dependency-policy.mjs"],
+    ["cargo", "fmt", "--all", "--", "--check"],
+    ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"],
+    ["cargo", "test", "--workspace", "--all-features", "--locked"],
   ];
   const dir = mkdtempSync(join(tmpdir(), "workspace-check-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -589,13 +610,14 @@ test("shared check script runs checks in order and stops at the first failure", 
   writeFileSync(join(dir, "cargo"), `#!/usr/bin/env bash
 {
   printf '%s' "$CARGO_BUILD_WARNINGS"
-  printf '\\t%s' "$@"
+  printf '\\t%s' "\${0##*/}" "$@"
   printf '\\n'
 } >> "$CARGO_LOG"
 if [[ "$1" == "$FAIL_COMMAND" ]]; then exit 7; fi
 `, { mode: 0o755 });
-  for (const failed of [-1, 0, 1, 2]) {
-    const failCommand = commands[failed]?.[0] ?? "";
+  symlinkSync("cargo", join(dir, "bun"));
+  for (const failed of [-1, ...commands.keys()]) {
+    const failCommand = commands[failed]?.[1] ?? "";
     await t.test(failCommand ? `${failCommand} fails` : "all checks pass", () => {
       writeFileSync(log, "");
       const result = spawnSync(".github/check.sh", [], {

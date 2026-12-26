@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - run: .github/check.sh
 
   cargo-deny:
@@ -28,6 +31,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun test ./.github/dependency-policy.test.mjs
+      - run: bun .github/dependency-policy.mjs "$BASE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.22.3
@@ -43,11 +54,12 @@ jobs:
       - id: route
         env:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           if [[ "$GITHUB_REPOSITORY" == stibbons-ai/the-luggage &&
                 ( ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ||
                   ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
-                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" ) ) ]]; then
+                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$PR_AUTHOR" != 'renovate[bot]' ) ) ]]; then
             echo "covered=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
