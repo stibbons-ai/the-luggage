@@ -112,7 +112,24 @@ fn job_sequence_increases_when_acceptance_times_stall_or_decrease() {
     )
     .unwrap();
 
-    let jobs = ["first", "second", "last"].map(|id| submit(&app, id, &[("a", b"abc")]).unwrap());
+    db.execute_batch(
+        "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('seed', 'seed', 0)",
+    )
+    .unwrap();
+    let high = 1_i64 << 62;
+    assert_eq!(
+        db.execute(
+            "UPDATE sqlite_sequence SET seq=?1 WHERE name='jobs'",
+            [high]
+        )
+        .unwrap(),
+        1
+    );
+    let accept = |id| submit(&app, id, &[("a", b"abc")]).unwrap();
+    let first = accept("first");
+    let sequence = job_sequence(&db, &first);
+    assert!(sequence > high, "sequence {sequence} did not exceed {high}");
+    let jobs = [first, accept("second"), accept("last")];
     assert_eq!(
         jobs.each_ref().map(|job| job.accepted_at_unix_ms),
         [100, 100, 99]
@@ -150,15 +167,17 @@ fn job_sequence_is_not_reused_after_deleting_the_newest_job() {
 }
 
 #[test]
-fn replay_leaves_the_job_row_and_count_unchanged() {
+fn replay_leaves_the_job_row_and_table_counts_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let app = Ingestion::new(open(&path));
     let db = Connection::open(&path).unwrap();
     let job = submit(&app, "req", &[("a", b"abc"), ("b", b"def")]).unwrap();
-    let snapshot = || -> (i64, String, String, i64, i64) {
+    let snapshot = || -> (i64, String, String, i64, [i64; 4]) {
         db.query_row(
-            "SELECT sequence, id, request_id, accepted_at_unix_ms, (SELECT count(*) FROM jobs)
+            "SELECT sequence, id, request_id, accepted_at_unix_ms,
+                    (SELECT count(*) FROM jobs), (SELECT count(*) FROM sources),
+                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions)
              FROM jobs WHERE id=?1",
             [job.job_id.as_str()],
             |row| {
@@ -167,7 +186,7 @@ fn replay_leaves_the_job_row_and_count_unchanged() {
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    row.get(4)?,
+                    [row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?],
                 ))
             },
         )
@@ -230,6 +249,47 @@ fn job_refuses_a_second_revision_of_the_same_source() {
 #[test]
 fn job_refuses_a_revision_belonging_to_another_source() {
     assert_rejects_job_membership("b", rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY);
+}
+
+#[test]
+fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
+    use rusqlite::ffi::{
+        SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_UNIQUE,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
+    let other = submit(&app, "other", &[("b", b"def")]).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    for (sql, params, expected) in [
+        (
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, source_id, NULL FROM job_revisions WHERE job_id=?2",
+            [job.job_id.as_str(), other.job_id.as_str()],
+            SQLITE_CONSTRAINT_NOTNULL,
+        ),
+        (
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, source_id, revision_id FROM job_revisions WHERE job_id=?2",
+            ["unused-job", other.job_id.as_str()],
+            SQLITE_CONSTRAINT_FOREIGNKEY,
+        ),
+        (
+            "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES (?1, ?2, 0)",
+            ["unused-job", "req"],
+            SQLITE_CONSTRAINT_UNIQUE,
+        ),
+    ] {
+        let error = db.execute(sql, params).expect_err(sql);
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code.get(),
+            expected,
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -404,6 +464,40 @@ fn malformed_stored_jobs_never_produce_a_receipt() {
             app.job(job.job_id).unwrap_err().cause,
             "storage_corrupt",
             "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_mismatched_entry_invalidates_the_entire_receipt() {
+    let single: &[(&str, &[u8])] = &[("a", b"abc")];
+    let multiple: &[(&str, &[u8])] = &[("a", b"abc"), ("b", b"def")];
+    for sources in [single, multiple] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let app = Ingestion::new(open(&path));
+        let job = submit(&app, "req", sources).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE job_revisions SET source_id=(SELECT id FROM sources WHERE key='other')
+                 WHERE job_id=?1 AND source_id=(SELECT id FROM sources WHERE key='a')",
+                [job.job_id.as_str()],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            app.job(job.job_id).unwrap_err().cause,
+            "storage_corrupt",
+            "{sources:?}"
+        );
+        assert_eq!(
+            submit(&app, "req", sources).unwrap_err().cause,
+            "storage_corrupt",
+            "{sources:?}"
         );
     }
 }

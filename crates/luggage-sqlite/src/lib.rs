@@ -44,15 +44,15 @@ impl SqliteStore {
             .optional()
             .map_err(sql_error)?
             .ok_or_else(|| stage(StoreFailure::NotFound))?;
-        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original) FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(sql_error)?;
+        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original), j.source_id=r.source_id FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(sql_error)?;
         let mut rows = statement.query([job_id.as_str()]).map_err(sql_error)?;
-        let mut sources: Vec<SourceReceipt> = Vec::new();
+        let mut sources = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error)? {
-            let key = row.get(0).map_err(sql_error)?;
-            let key = SourceKey::new(key).ok_or_else(corrupt)?;
-            if sources.last().is_some_and(|source| source.key == key) {
+            if !row.get::<_, bool>(3).map_err(sql_error)? {
                 return Err(corrupt());
             }
+            let key = row.get(0).map_err(sql_error)?;
+            let key = SourceKey::new(key).ok_or_else(corrupt)?;
             let hash = row.get::<_, [u8; 32]>(1).map_err(|_| corrupt())?;
             let bytes: i64 = row.get(2).map_err(sql_error)?;
             sources.push(SourceReceipt {
