@@ -290,6 +290,36 @@ fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
             "{sql}"
         );
     }
+    let error = db
+        .execute(
+            "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES (NULL, 'fresh', 0)",
+            [],
+        )
+        .expect_err("NULL job ID");
+    assert_eq!(
+        error.sqlite_error().unwrap().extended_code.get(),
+        SQLITE_CONSTRAINT_NOTNULL
+    );
+}
+
+#[test]
+fn identical_content_keeps_each_jobs_own_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Ingestion::new(open(&dir.path().join("vault.sqlite")));
+    let first = submit(&app, "first", &[("a", b"same"), ("b", b"same")]).unwrap();
+    assert_eq!(
+        first
+            .sources
+            .iter()
+            .map(|source| source.key.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(app.job(first.job_id.clone()).unwrap(), first);
+
+    let second = submit(&app, "second", &[("c", b"same")]).unwrap();
+    assert_eq!(second.sources.len(), 1);
+    assert_eq!(second.sources[0].key.as_str(), "c");
 }
 
 #[test]
@@ -355,6 +385,32 @@ fn later_source_failure_rolls_back_every_original_and_job() {
         error.diagnostic_code,
         Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER)
     );
+    assert_empty_ingestion_tables(&db);
+    db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    assert!(submit(&app, "req", &[("a", b"abc")]).is_ok());
+}
+
+#[test]
+fn receipt_failure_rolls_back_every_original_and_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER remove_entry AFTER INSERT ON job_revisions BEGIN
+             DELETE FROM job_revisions WHERE job_id = new.job_id AND source_id = new.source_id;
+         END;",
+    )
+    .unwrap();
+    let error = submit(&app, "req", &[("a", b"abc")]).unwrap_err();
+    assert_eq!(
+        (error.cause, error.effect),
+        ("storage_corrupt", EffectStatus::NotApplied)
+    );
+    assert_empty_ingestion_tables(&db);
+}
+
+fn assert_empty_ingestion_tables(db: &Connection) {
     for sql in [
         "SELECT count(*) FROM sources",
         "SELECT count(*) FROM revisions",
@@ -367,8 +423,6 @@ fn later_source_failure_rolls_back_every_original_and_job() {
             "{sql}"
         );
     }
-    db.execute_batch("DROP TRIGGER fail_second").unwrap();
-    assert!(submit(&app, "req", &[("a", b"abc")]).is_ok());
 }
 
 #[test]
