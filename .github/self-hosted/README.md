@@ -24,10 +24,12 @@ run attempt only when:
   `stibbons-dorfl-agent[bot]` (id 350647359), matched by `Bot` type, numeric ID and exact login.
   Author association and login suffixes grant nothing.
 
-API errors fail the gate. Refusing a covered event fails `gate` because the hosted macOS
-check was skipped; there is no automatic hosted fallback. A fork refusal is only a notice.
-`macos` also checks the switch and requires approval from the current attempt. If a partial
-re-run would reuse prior approval, `macos` skips and `stale` fails. Use **Re-run all jobs**.
+API errors fail the gate. A 403 without `retry-after` and with quota left
+(`x-ratelimit-remaining` above 0) can be a secondary rate limit or a missing permission.
+Refusing a covered event fails `gate` because the hosted macOS check was skipped; there is no
+automatic hosted fallback. A fork refusal is only a notice. `macos` also checks the switch
+and requires approval from the current attempt. If a partial re-run would reuse prior
+approval, `macos` skips and `stale` fails. Use **Re-run all jobs**.
 
 `macos` has `permissions: {}` and uses no secrets, caches or actions. It fetches the approved
 SHA anonymously from the public repository, checks it out detached and verifies `HEAD`

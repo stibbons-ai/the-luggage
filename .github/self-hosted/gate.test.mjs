@@ -63,7 +63,8 @@ function run(input, { current = input.event.pull_request, api = (path) => reply(
   return decide({ ...input, api });
 }
 
-const refused = async (input, options) => assert.equal((await run(input, options)).run, false);
+const refused = async (input, reason, options) =>
+  assert.deepEqual(await run(input, options), { run: false, reason });
 
 test("trusted PRs approve the head and trusted pushes approve the pushed SHA", async () => {
   for (const action of ["opened", "synchronize", "reopened"]) {
@@ -78,8 +79,8 @@ test("trusted PRs approve the head and trusted pushes approve the pushed SHA", a
 test("only the macOS switch enables approval, matching Actions' case comparison", async () => {
   for (const SELF_HOSTED_MACOS_ENABLED of ["false", "1", " true ", "", undefined]) {
     const env = { SELF_HOSTED_MACOS_ENABLED };
-    await refused(prEvent({ env }));
-    await refused(pushEvent({ env }));
+    await refused(prEvent({ env }), "SELF_HOSTED_MACOS_ENABLED is not 'true'");
+    await refused(pushEvent({ env }), "SELF_HOSTED_MACOS_ENABLED is not 'true'");
   }
   for (const SELF_HOSTED_MACOS_ENABLED of ["true", "True", "TRUE"]) {
     const env = { SELF_HOSTED_MACOS_ENABLED };
@@ -90,22 +91,23 @@ test("only the macOS switch enables approval, matching Actions' case comparison"
 
 test("uncovered events, deleted pushes and malformed PR identities cannot reach approval", async () => {
   const noApi = { api: () => assert.fail("must reject before an API read") };
-  for (const input of [
-    pushEvent({ env: { GITHUB_REPOSITORY: fork.full_name } }),
-    pushEvent({ event: { repository: fork } }),
-    pushEvent({ event: { deleted: true } }),
-    pushEvent({ event: { ref: "refs/tags/main" } }),
-    pushEvent({ event: { after: HEAD } }),
-    pushEvent({ env: { GITHUB_REF: "refs/heads/release" } }),
-    prEvent({ env: { GITHUB_EVENT_NAME: "pull_request" } }),
-    prEvent({ env: { GITHUB_EVENT_NAME: "workflow_dispatch" } }),
-    prEvent({ action: "edited" }),
-    prEvent({ pull: pr({ number: "5?per_page=1" }) }),
-    prEvent({ pull: pr({ base: { ref: "release", repo } }) }),
-    prEvent({ pull: pr({ state: "closed" }) }),
+  const invalidPr = "pull request is not an open same-repository branch into main";
+  for (const [input, reason] of [
+    [pushEvent({ env: { GITHUB_REPOSITORY: fork.full_name } }), "not stibbons-ai/the-luggage"],
+    [pushEvent({ event: { repository: fork } }), "not stibbons-ai/the-luggage"],
+    [pushEvent({ event: { deleted: true } }), "push is not a commit on main"],
+    [pushEvent({ event: { ref: "refs/tags/main" } }), "push is not a commit on main"],
+    [pushEvent({ event: { after: HEAD } }), "push is not a commit on main"],
+    [pushEvent({ env: { GITHUB_REF: "refs/heads/release" } }), "ref is not main"],
+    [prEvent({ env: { GITHUB_EVENT_NAME: "pull_request" } }), "event not handled"],
+    [prEvent({ env: { GITHUB_EVENT_NAME: "workflow_dispatch" } }), "event not handled"],
+    [prEvent({ action: "edited" }), "pull request action not handled"],
+    [prEvent({ pull: pr({ number: "5?per_page=1" }) }), invalidPr],
+    [prEvent({ pull: pr({ base: { ref: "release", repo } }) }), invalidPr],
+    [prEvent({ pull: pr({ state: "closed" }) }), invalidPr],
     ...[fork, null, { ...repo, id: 2 }, { full_name: REPO }]
-      .map((headRepo) => prEvent({ pull: pr({ head: { ...pr().head, repo: headRepo } }) })),
-  ]) await refused(input, noApi);
+      .map((headRepo) => [prEvent({ pull: pr({ head: { ...pr().head, repo: headRepo } }) }), invalidPr]),
+  ]) await refused(input, reason, noApi);
 });
 
 test("the fresh API read must match PR number, open state, head, base and author", async () => {
@@ -115,7 +117,7 @@ test("the fresh API read must match PR number, open state, head, base and author
     pr({ head: { ...pr().head, sha: MAIN_SHA } }), pr({ head: { ...pr().head, ref: "other" } }),
     pr({ head: { ...pr().head, repo: fork } }), pr({ base: { ref: "release", repo } }),
     pr({ base: { ref: "main", repo: { ...repo, id: 2 } }, head: { ...pr().head, repo: { ...repo, id: 2 } } }),
-  ]) await refused(prEvent(), { current });
+  ]) await refused(prEvent(), "pull request changed since the event", { current });
 });
 
 test("author, sender, actor and retry initiator must each be trusted", async () => {
@@ -129,34 +131,35 @@ test("author, sender, actor and retry initiator must each be trusted", async () 
     [prEvent({ sender: { ...admin, id: undefined }, actor: admin }), "sender not trusted"],
     [pushEvent({ actor: reader, triggering: admin, event: { sender: admin } }), "actor not trusted"],
     [pushEvent({ triggering: otherBot }), "triggering actor not trusted"],
-  ]) assert.deepEqual(await run(input), { run: false, reason });
+  ]) await refused(input, reason);
 });
 
 test("bot IDs, exact logins and account types are not interchangeable", async () => {
   for (const user of [
     { ...igor, id: dorfl.id }, { ...igor, login: "Stibbons-Igor-Agent[bot]" },
     { ...igor, type: "User" }, { ...admin, type: "Organization" },
-  ]) await refused(prEvent({ pull: pr({ user }), sender: admin }));
+  ]) await refused(prEvent({ pull: pr({ user }), sender: admin }), "pull request author not trusted");
 });
 
 test("identity and collaborator lookup must confirm the same account", async () => {
   for (const GITHUB_ACTOR_ID of ["42", "06", "", undefined]) {
-    assert.deepEqual(await run(prEvent({ env: { GITHUB_ACTOR_ID } })),
-      { run: false, reason: "actor ID mismatch" });
+    await refused(prEvent({ env: { GITHUB_ACTOR_ID } }), "actor ID mismatch");
   }
   for (const user of [null, writer]) {
-    assert.deepEqual(await run(pushEvent(), {
+    await refused(pushEvent(), "actor not trusted", {
       api: (path) => path === "/users/admin" ? user : assert.fail(`unexpected API call ${path}`),
-    }), { run: false, reason: "actor not trusted" });
+    });
   }
   for (const user of [{ ...admin, id: 1 }, { ...admin, login: reader.login }]) {
-    await refused(pushEvent(), { api: (path) => path.startsWith("/users/") ? admin : { permission: "admin", user } });
+    await refused(pushEvent(), "sender not trusted", {
+      api: (path) => path.startsWith("/users/") ? admin : { permission: "admin", user },
+    });
   }
-  assert.deepEqual(await run(pushEvent(), {
+  await refused(pushEvent(), "sender not trusted", {
     api: (path) => path === `/repos/${REPO}/collaborators/admin/permission` ? null : reply(path, null, people, permissions),
-  }), { run: false, reason: "sender not trusted" });
+  });
   for (const login of ["../admin", "a b", "", "x".repeat(40), "admin%2F"]) {
-    await refused(pushEvent({ triggering: { login } }), {
+    await refused(pushEvent({ triggering: { login } }), "triggering actor not trusted", {
       api: (path) => {
         assert.notEqual(path, `/users/${encodeURIComponent(login)}`);
         return reply(path, null, people, permissions);
@@ -254,6 +257,8 @@ test("CLI publishes only current-attempt approvals and fails refusals that displ
   cli(prEvent({ pull: pr({ user: reader }), sender: admin }), 1,
     "::error::self-hosted CI skipped: pull request author not trusted");
   cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: null } }) }), 0,
     "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
   cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0,
     "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
@@ -500,6 +505,13 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   assert.match(route, /^    timeout-minutes: 5$/m);
   const routeStep = step(route, "route");
   const shell = routeShell(routeStep);
+  assert.equal(shell, `          if [[ "$GITHUB_REPOSITORY" == stibbons-ai/the-luggage &&
+                ( ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ||
+                  ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
+                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" ) ) ]]; then
+            echo "covered=true" >> "$GITHUB_OUTPUT"
+          fi
+`);
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_OUTPUT = join(dir, "output");
