@@ -13,6 +13,8 @@ When scoping issues, implementing changes or reviewing Rust, apply these decisio
 ## Build and verification
 
 - Use Edition 2024. Target Rust 1.100.1 as the initial minimum, subject to dependency compatibility.
+- In every workspace, including spikes, add or change dependencies only with `cargo add`; remove them with `cargo remove`. Never hand-edit `Cargo.toml`.
+- For each registry dependency added or changed, use the latest stable release as the full `major.minor.patch` minimum (`cargo add crate@X.Y.Z`, not an exact `=X.Y.Z` pin). Verify the resolved version in `Cargo.lock`. If Cargo cannot meet these rules, stop and request approval with the reason.
 - Require GitHub Actions for macOS builds, formatting, Clippy with warnings denied, unit, contract and integration tests, dependency audit and the MCP schema budget.
 - Check transitive licenses for MIT compatibility in CI. Require explicit review of exceptions and generate third-party notices.
 - Evaluate German-to-English and English-to-German retrieval with a multilingual embedding model. V1 needs no translation, language detection or language-specific classifiers. Keep the CLI and documentation in English.
