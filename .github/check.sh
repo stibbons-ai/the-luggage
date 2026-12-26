@@ -4,7 +4,7 @@ set -euo pipefail
 export CARGO_BUILD_WARNINGS=deny
 
 printf '%s\n' '::group::Dependency policy'
-# Disposable arm64 macOS VMs do not run setup actions.
+# Both hosted and disposable macOS runners use arm64.
 if ! command -v bun >/dev/null; then
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT

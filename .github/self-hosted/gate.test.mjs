@@ -1,7 +1,7 @@
 // Offline coverage for the gate decision, CLI and workflow boundaries.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -592,9 +592,46 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   assert.equal(condition(check), "!cancelled() && (vars.SELF_HOSTED_MACOS_ENABLED != 'true' || needs.self-hosted-gate.outputs.covered != 'true')");
 });
 
-test("hosted macOS sets up Bun and runs only the shared check script after checkout", () => {
+test("hosted macOS runs only the shared check script after checkout", () => {
   const check = steps(job(ci, "check"));
-  assert.match(check, /^      - uses: actions\/checkout@\S+(?: #.*)?\n        with:\n          persist-credentials: false\n      - uses: oven-sh\/setup-bun@[a-f0-9]{40}(?: #.*)?\n        with:\n          bun-version: \d+\.\d+\.\d+\n      - run: \.github\/check\.sh$/);
+  assert.match(check, /^      - uses: actions\/checkout@\S+(?: #.*)?\n        with:\n          persist-credentials: false\n      - run: \.github\/check\.sh$/);
+});
+
+test("Bun bootstrap verifies before extracting and always cleans up", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bootstrap-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const tool of ["bash", "rm", "mkdir", "ln"]) symlinkSync(`/bin/${tool}`, join(dir, tool));
+  // macOS mktemp can ignore TMPDIR in a system shell.
+  writeFileSync(join(dir, "mktemp"), `#!/bin/bash
+mkdir "$TMPDIR/download" && echo "$TMPDIR/download"
+`, { mode: 0o755 });
+  const log = join(dir, "calls");
+  writeFileSync(join(dir, "stub"), `#!/bin/bash
+tool=\${0##*/}
+echo "$tool" >> "$LOG"
+if [[ $tool == shasum ]]; then
+  read -r hash file
+  [[ $hash =~ ^[0-9a-f]{64}$ && $file == "$TMPDIR/"*/bun.zip ]] || exit 8
+fi
+if [[ $tool == "$FAIL" ]]; then exit 7; fi
+if [[ $tool == unzip ]]; then
+  mkdir "$4/bun-darwin-aarch64"
+  ln -s "$TMPDIR/stub" "$4/bun-darwin-aarch64/bun"
+fi
+`, { mode: 0o755 });
+  for (const tool of ["curl", "shasum", "unzip", "cargo"]) symlinkSync("stub", join(dir, tool));
+  const order = ["curl", "shasum", "unzip", "bun", "cargo", "cargo", "cargo"];
+  for (const fail of ["curl", "shasum", ""]) {
+    writeFileSync(log, "");
+    const result = spawnSync(".github/check.sh", [], {
+      cwd: new URL("../../", import.meta.url),
+      env: { PATH: dir, TMPDIR: dir, LOG: log, FAIL: fail }, encoding: "utf8",
+    });
+    assert.equal(result.status, fail ? 7 : 0, result.stderr);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"),
+      fail ? order.slice(0, order.indexOf(fail) + 1) : order);
+    assert.deepEqual(readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()), []);
+  }
 });
 
 test("shared check script runs checks in order and stops at the first failure", async (t) => {
@@ -641,6 +678,9 @@ if [[ "$1" == "$FAIL_COMMAND" ]]; then exit 7; fi
 });
 
 test("dependency audit and gate tests always run on hosted Ubuntu", () => {
+  const audit = steps(job(ci, "cargo-deny"));
+  assert.match(audit, /^          fetch-depth: 0$/m);
+  assert.match(audit, /^      - run: bun test \.\/\.github\/dependency-policy\.test\.mjs\n      - run: bun \.github\/dependency-policy\.mjs "\$BASE"\n        env:\n          BASE: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.before \}\}$/m);
   for (const [name, command] of [["cargo-deny", "cargo deny --locked check"], ["self-hosted-gate", "node --test .github/self-hosted/gate.test.mjs"]]) {
     const body = job(ci, name);
     assert.match(body, /^    runs-on: ubuntu-latest$/m);
