@@ -271,13 +271,16 @@ test("CLI API failures emit one safe error and publish nothing", async (t) => {
   const cli = cliRunner(t, mkdtempSync(join(tmpdir(), "self-hosted-gate-api-")));
   const path = `/repos/${REPO}/collaborators/admin/permission`;
   const requestId = "AC5B:C723E:29B989:485015:6B2EF950";
+  const jsonBody = JSON.stringify({ message: `private-body-with-${GITHUB_TOKEN}` });
   for (const [name, failure, log] of [
     ["primary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-github-request-id": requestId } },
       `403 for collaborator permission (x-ratelimit-remaining=0, x-github-request-id=${requestId})`],
-    ["secondary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "12", "retry-after": "15" } },
-      "403 for collaborator permission (x-ratelimit-remaining=12, retry-after=15)"],
-    ["permission denied", { status: 403, headers: { "x-ratelimit-remaining": "12" } },
-      "403 for collaborator permission (x-ratelimit-remaining=12)"],
+    ["secondary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "12", "retry-after": "3600" } },
+      "403 for collaborator permission (x-ratelimit-remaining=12, retry-after=3600)"],
+    ["permission denied", { status: 403, headers: { "x-ratelimit-remaining": "4999" } },
+      "403 for collaborator permission (x-ratelimit-remaining=4999)"],
+    ["not found with JSON", { status: 404, body: jsonBody }, "404 for collaborator permission"],
+    ["too many requests with JSON", { status: 429, body: jsonBody }, "429 for collaborator permission"],
     ["absent headers", { path: `/repos/${REPO}/pulls/5`, status: 500 }, "500 for pull request"],
     ["malformed headers", { status: 403, headers: {
       "x-ratelimit-remaining": "0::error::x", "retry-after": "1.5", "x-github-request-id": "bad id::error::x",
@@ -290,6 +293,7 @@ test("CLI API failures emit one safe error and publish nothing", async (t) => {
       ["workflow command", "::error::x"],
       ["login", "deadbeef"],
       ["non-hex letters", "xyz:abc"],
+      ["bad tail", "abc:def:xyz"],
       ["overlong ID", `${"A".repeat(63)}:B`],
     ].map(([name, value]) => [`request ID rejects ${name}`,
       { status: 403, headers: { "x-github-request-id": value } }, "403 for collaborator permission"]),
@@ -314,9 +318,9 @@ const selfHosted = workflow("self-hosted");
 const ci = workflow("ci");
 // End at the next job or workflow key, not at an intervening comment.
 const jobPattern = (name) =>
-  new RegExp(`^(  ${name}: *\\n)([\\s\\S]*?)(?=^(?:[^ \\t\\n#]| {2}[^ \\t\\n#])|$(?![\\s\\S]))`, "m");
+  new RegExp(`^  ${name}: *\\n([\\s\\S]*?)(?=^(?:[^ \\t\\n#]| {2}[^ \\t\\n#])|$(?![\\s\\S]))`, "m");
 const job = (source, name) => {
-  const body = source.match(jobPattern(name))?.[2];
+  const body = source.match(jobPattern(name))?.[1];
   assert.ok(body, `missing job ${name}`);
   return body;
 };
@@ -505,9 +509,13 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
     ["push", MAIN, "", "", true],
     ["push", "refs/heads/release", "", "", false],
     ["push", "refs/heads/main-next", "", "", false],
+    ["push", "refs/heads/feature/main", "", "", false],
+    ["push", "refs/heads/Main", "", "", false],
     ["push", "refs/heads/MAIN", "", "", false],
     ["push", "refs/tags/main", "", "", false],
     ["pull_request", mergeRef, "main", REPO, true],
+    ["pull_request", mergeRef, "feature/main", REPO, false],
+    ["pull_request", mergeRef, "Main", REPO, false],
     ["pull_request", mergeRef, "MAIN", REPO, false],
     ["pull_request", mergeRef, "release", REPO, false],
     ["pull_request", mergeRef, "main-next", REPO, false],
