@@ -7,6 +7,13 @@
   "minimumReleaseAge": "7 days",
   "minimumReleaseAgePackageManagerSync": true,
   "rangeStrategy": "bump",
+  "packageRules": [
+    {
+      "matchFileNames": ["spikes/4-workflow-engine/spike/Cargo.toml"],
+      "matchPackageNames": ["durare", "qdrant-client"],
+      "enabled": false
+    }
+  ],
   "separateMajorMinor": false,
   "vulnerabilityAlerts": { "enabled": false },
   "automerge": false

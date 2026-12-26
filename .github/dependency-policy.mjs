@@ -1,7 +1,7 @@
 // Audit tracked Cargo.lock files before builds. Pass a base SHA to check changed minima too.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const cratesIO = "registry+https://github.com/rust-lang/crates.io-index";
@@ -25,6 +25,7 @@ export function audit(name, locked, changed, releases, cutoff) {
   for (const { vers, pubtime, yanked } of releases) {
     const published = Date.parse(pubtime);
     if (!Number.isFinite(published)) throw new Error(`${name} ${vers}: invalid pubtime`);
+    if (yanked && missing.has(vers)) console.warn(`${name} ${vers}: yanked locked release`);
     if (published > cutoff) {
       if (rollout.has(`${name}@${vers}`)) missing.delete(vers);
       continue;
@@ -93,8 +94,7 @@ const paths = (...args) => git(...args).split("\0").slice(0, -1);
 const tracked = file => paths("ls-files", "-z", "--", file, `**/${file}`);
 const toml = path => Bun.TOML.parse(readFileSync(path, "utf8"));
 
-function changedRequirements(base) {
-  const current = new Map(tracked("Cargo.toml").map(p => [p, toml(p)]));
+function changedRequirements(base, current) {
   const previous = new Map();
   for (const path of paths("ls-tree", "-rz", "--name-only", base)) {
     if (/(^|\/)Cargo\.toml$/.test(path)) previous.set(path, Bun.TOML.parse(git("show", `${base}:${path}`)));
@@ -106,30 +106,69 @@ function changedRequirements(base) {
   return requirements(current, previous, renames);
 }
 
+function checkLocks(manifests, locks) {
+  for (const [path, manifest] of manifests) {
+    // Let Cargo resolve exclusions, implicit members and explicit workspace paths.
+    const root = manifest.workspace ? path : relative(".", execFileSync("cargo",
+      ["locate-project", "--workspace", "--frozen", "--message-format", "plain", "--manifest-path", path],
+      { encoding: "utf8" }).trimEnd());
+    const lock = join(dirname(root), "Cargo.lock");
+    if (!locks.has(lock)) throw new Error(`${path}: missing tracked ${lock}`);
+  }
+}
+
+async function fetchReleases(name) {
+  const url = `https://index.crates.io/${sparsePath(name)}`;
+  for (let attempt = 0; ; attempt++) {
+    let response, body;
+    try {
+      response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+      if (response.ok) body = await response.text();
+      else {
+        await response.body?.cancel();
+        throw new Error(`crates.io index HTTP ${response.status}`);
+      }
+    } catch (cause) {
+      if (attempt || (response && !response.ok && response.status !== 429 && response.status < 500)) throw cause;
+      await Bun.sleep(500);
+      continue;
+    }
+    return body.trim().split("\n").map(line => JSON.parse(line));
+  }
+}
+
 async function main(base) {
+  if (base === "") throw new Error("Cannot check changed dependencies with an empty base");
   const age = toml(".cargo/config.toml").registry["global-min-publish-age"];
   const days = /^([1-9]\d*) days$/.exec(age)?.[1];
   if (!days) throw new Error(`Invalid Cargo cooldown: ${age}`);
   const cutoff = Date.now() - Number(days) * 86_400_000;
   const locked = new Map();
-  for (const path of tracked("Cargo.lock")) {
+  const manifests = new Map(tracked("Cargo.toml").map(p => [p, toml(p)]));
+  const locks = new Set(tracked("Cargo.lock"));
+  checkLocks(manifests, locks);
+  for (const path of locks) {
+    console.log(`Auditing ${path}`);
     for (const { name, version, source } of toml(path).package) {
       if (source !== cratesIO) continue;
       if (!locked.has(name)) locked.set(name, new Set());
       locked.get(name).add(version);
     }
   }
-  const changed = base ? changedRequirements(base) : new Map();
+  const changed = base ? changedRequirements(base, manifests) : new Map();
   const names = new Set([...locked.keys(), ...changed.keys()]);
   console.log(`Checking ${names.size} crates; published by ${new Date(cutoff).toISOString()}`);
   const queue = names.values();
   async function worker() {
     for (const name of queue) {
-      const response = await fetch(`https://index.crates.io/${sparsePath(name)}`, { signal: AbortSignal.timeout(20_000) });
-      if (!response.ok) throw new Error(`${name}: crates.io index HTTP ${response.status}`);
-      const releases = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
-      for (const error of audit(name, locked.get(name), changed.get(name) ?? [], releases, cutoff)) {
-        console.error(error);
+      try {
+        const releases = await fetchReleases(name);
+        for (const error of audit(name, locked.get(name), changed.get(name) ?? [], releases, cutoff)) {
+          console.error(error);
+          process.exitCode = 1;
+        }
+      } catch (cause) {
+        console.error(new Error(`${name}: ${cause.message}`, { cause }));
         process.exitCode = 1;
       }
     }

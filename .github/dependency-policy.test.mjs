@@ -1,4 +1,8 @@
 import { expect, test } from 'bun:test';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { audit, requirements, sparsePath } from './dependency-policy.mjs';
 
 const cutoff = Date.parse('2026-12-19T00:00:00Z');
@@ -110,4 +114,81 @@ test('sparse index paths normalize case and reject traversal', () => {
   expect(sparsePath('Syn')).toBe('3/s/syn');
   expect(sparsePath('serde')).toBe('se/rd/serde');
   expect(() => sparsePath('../bad')).toThrow();
+});
+
+test('CLI checks tracked roots, renames, minima and sparse index failures offline', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'cargo-policy-'));
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const write = (path, text) => writeFileSync(join(cwd, path), text);
+  const run = (status, ...args) => {
+    const result = spawnSync(process.execPath, ['--preload', './index.mjs',
+      join(import.meta.dir, 'dependency-policy.mjs'), ...args], { cwd, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(status);
+    return result;
+  };
+  const lock = (name, version) => `[[package]]
+name = "${name}"
+version = "${version}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`;
+  try {
+    git('init', '-q');
+    for (const dir of ['.cargo', 'old', 'standalone', 'standalone/src']) mkdirSync(join(cwd, dir));
+    write('.cargo/config.toml', '[registry]\nglobal-min-publish-age = "7 days"');
+    write('Cargo.toml', '[workspace]\nmembers = []\nexclude = ["standalone"]');
+    write('Cargo.lock', lock('demo', '1.0.0'));
+    write('standalone/Cargo.toml', '[package]\nname = "standalone"\nversion = "1.0.0"');
+    write('standalone/src/lib.rs', '');
+    write('old/Cargo.toml', '[workspace]\n[workspace.dependencies]\nlegacy = "1"');
+    write('old/Cargo.lock', lock('tokio', '1.55.0'));
+    write('index.mjs', `
+      const attempts = new Map();
+      globalThis.fetch = async url => {
+        const name = url.split('/').pop();
+        const n = (attempts.get(name) ?? 0) + 1;
+        attempts.set(name, n);
+        console.log(name, n);
+        if (name === 'invalid') return new Response('bad json');
+        if (name === 'absent') return new Response('', { status: 404 });
+        if (name === 'busy') return new Response('', { status: 429 });
+        if (name === 'broken') throw new Error('connection lost');
+        if (name === 'timeout') throw new DOMException('request timed out', 'TimeoutError');
+        if (name === 'body') return { ok: true, text: async () => { throw new Error('read failed'); } };
+        if (name === 'flaky' && n === 1) return new Response('', { status: 503 });
+        const recent = name === 'young' || name === 'tokio';
+        return Response.json({ vers: name === 'tokio' ? '1.55.0' : '1.0.0',
+          pubtime: recent ? new Date().toISOString() : '2000-01-01T00:00:00Z',
+          yanked: name === 'demo' || name === 'tokio' });
+      };
+    `);
+    git('add', '-f', '.');
+    const base = git('write-tree');
+    expect(run(1, '').stderr).toContain('empty base');
+    write('standalone/Cargo.lock', lock('flaky', '1.0.0'));
+    expect(run(1).stderr).toContain('standalone/Cargo.toml');
+    git('add', '-f', 'standalone/Cargo.lock');
+    renameSync(join(cwd, 'old'), join(cwd, 'new'));
+    git('add', '-Af', '.');
+    const ok = run(0, base);
+    expect(ok.stdout).toContain('new/Cargo.lock');
+    expect(ok.stdout).toContain('flaky 2');
+    expect(ok.stderr).toContain('demo 1.0.0: yanked');
+    expect(ok.stderr).toContain('tokio 1.55.0: yanked');
+    write('Cargo.toml', '[workspace]\nexclude = ["standalone"]\n[workspace.dependencies]\nchanged = "0.9.0"');
+    write('new/Cargo.lock', ['young', 'absent', 'busy', 'invalid', 'broken', 'timeout', 'body']
+      .map(n => lock(n, '1.0.0')).join(''));
+    const failed = run(1, base);
+    for (const message of ['changed 0.9.0: expected 1.0.0', 'young 1.0.0: locked release too recent',
+      'absent: crates.io index HTTP 404', 'busy: crates.io index HTTP 429', 'invalid:', 'broken: connection lost',
+      'timeout: request timed out', 'body: read failed']) {
+      expect(failed.stderr).toContain(message);
+    }
+    expect(failed.stdout).not.toContain('absent 2');
+    for (const name of ['busy', 'broken', 'timeout', 'body']) {
+      expect(failed.stdout).toContain(`${name} 2`);
+      expect(failed.stdout).not.toContain(`${name} 3`);
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
