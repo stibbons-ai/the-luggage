@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { decide } from "./gate.mjs";
+import { decide, replacesHosted } from "./gate.mjs";
 
 const REPO = "stibbons-ai/the-luggage";
 const MAIN = "refs/heads/main";
@@ -63,7 +63,8 @@ function run(input, { current = input.event.pull_request, api = (path) => reply(
   return decide({ ...input, api });
 }
 
-const refused = async (input, options) => assert.equal((await run(input, options)).run, false);
+const refused = async (input, reason, options) =>
+  assert.deepEqual(await run(input, options), { run: false, reason });
 
 test("trusted PRs approve the head and trusted pushes approve the pushed SHA", async () => {
   for (const action of ["opened", "synchronize", "reopened"]) {
@@ -78,8 +79,8 @@ test("trusted PRs approve the head and trusted pushes approve the pushed SHA", a
 test("only the macOS switch enables approval, matching Actions' case comparison", async () => {
   for (const SELF_HOSTED_MACOS_ENABLED of ["false", "1", " true ", "", undefined]) {
     const env = { SELF_HOSTED_MACOS_ENABLED };
-    await refused(prEvent({ env }));
-    await refused(pushEvent({ env }));
+    await refused(prEvent({ env }), "SELF_HOSTED_MACOS_ENABLED is not 'true'");
+    await refused(pushEvent({ env }), "SELF_HOSTED_MACOS_ENABLED is not 'true'");
   }
   for (const SELF_HOSTED_MACOS_ENABLED of ["true", "True", "TRUE"]) {
     const env = { SELF_HOSTED_MACOS_ENABLED };
@@ -90,22 +91,23 @@ test("only the macOS switch enables approval, matching Actions' case comparison"
 
 test("uncovered events, deleted pushes and malformed PR identities cannot reach approval", async () => {
   const noApi = { api: () => assert.fail("must reject before an API read") };
-  for (const input of [
-    pushEvent({ env: { GITHUB_REPOSITORY: fork.full_name } }),
-    pushEvent({ event: { repository: fork } }),
-    pushEvent({ event: { deleted: true } }),
-    pushEvent({ event: { ref: "refs/tags/main" } }),
-    pushEvent({ event: { after: HEAD } }),
-    pushEvent({ env: { GITHUB_REF: "refs/heads/release" } }),
-    prEvent({ env: { GITHUB_EVENT_NAME: "pull_request" } }),
-    prEvent({ env: { GITHUB_EVENT_NAME: "workflow_dispatch" } }),
-    prEvent({ action: "edited" }),
-    prEvent({ pull: pr({ number: "5?per_page=1" }) }),
-    prEvent({ pull: pr({ base: { ref: "release", repo } }) }),
-    prEvent({ pull: pr({ state: "closed" }) }),
+  const invalidPr = "pull request is not an open same-repository branch into main";
+  for (const [input, reason] of [
+    [pushEvent({ env: { GITHUB_REPOSITORY: fork.full_name } }), "not stibbons-ai/the-luggage"],
+    [pushEvent({ event: { repository: fork } }), "not stibbons-ai/the-luggage"],
+    [pushEvent({ event: { deleted: true } }), "push is not a commit on main"],
+    [pushEvent({ event: { ref: "refs/tags/main" } }), "push is not a commit on main"],
+    [pushEvent({ event: { after: HEAD } }), "push is not a commit on main"],
+    [pushEvent({ env: { GITHUB_REF: "refs/heads/release" } }), "ref is not main"],
+    [prEvent({ env: { GITHUB_EVENT_NAME: "pull_request" } }), "event not handled"],
+    [prEvent({ env: { GITHUB_EVENT_NAME: "workflow_dispatch" } }), "event not handled"],
+    [prEvent({ action: "edited" }), "pull request action not handled"],
+    [prEvent({ pull: pr({ number: "5?per_page=1" }) }), invalidPr],
+    [prEvent({ pull: pr({ base: { ref: "release", repo } }) }), invalidPr],
+    [prEvent({ pull: pr({ state: "closed" }) }), invalidPr],
     ...[fork, null, { ...repo, id: 2 }, { full_name: REPO }]
-      .map((headRepo) => prEvent({ pull: pr({ head: { ...pr().head, repo: headRepo } }) })),
-  ]) await refused(input, noApi);
+      .map((headRepo) => [prEvent({ pull: pr({ head: { ...pr().head, repo: headRepo } }) }), invalidPr]),
+  ]) await refused(input, reason, noApi);
 });
 
 test("the fresh API read must match PR number, open state, head, base and author", async () => {
@@ -115,36 +117,49 @@ test("the fresh API read must match PR number, open state, head, base and author
     pr({ head: { ...pr().head, sha: MAIN_SHA } }), pr({ head: { ...pr().head, ref: "other" } }),
     pr({ head: { ...pr().head, repo: fork } }), pr({ base: { ref: "release", repo } }),
     pr({ base: { ref: "main", repo: { ...repo, id: 2 } }, head: { ...pr().head, repo: { ...repo, id: 2 } } }),
-  ]) await refused(prEvent(), { current });
+  ]) await refused(prEvent(), "pull request changed since the event", { current });
 });
 
 test("author, sender, actor and retry initiator must each be trusted", async () => {
-  for (const input of [
-    prEvent({ pull: pr({ user: reader }), sender: admin }),
-    prEvent({ sender: reader, actor: admin }),
-    prEvent({ sender: admin, actor: reader, triggering: admin }),
-    prEvent({ triggering: reader }), prEvent({ pull: pr({ user: otherBot }) }),
-    prEvent({ pull: pr({ user: { ...admin, type: undefined } }), sender: admin }),
-    prEvent({ sender: { ...admin, id: undefined }, actor: admin }),
-    pushEvent({ actor: reader, triggering: admin, event: { sender: admin } }),
-    pushEvent({ triggering: otherBot }),
-  ]) await refused(input);
+  for (const [input, reason] of [
+    [prEvent({ pull: pr({ user: reader }), sender: admin }), "pull request author not trusted"],
+    [prEvent({ sender: reader, actor: admin }), "sender not trusted"],
+    [prEvent({ sender: admin, actor: reader, triggering: admin }), "actor not trusted"],
+    [prEvent({ triggering: reader }), "triggering actor not trusted"],
+    [prEvent({ pull: pr({ user: otherBot }) }), "sender not trusted"],
+    [prEvent({ pull: pr({ user: { ...admin, type: undefined } }), sender: admin }), "pull request author not trusted"],
+    [prEvent({ sender: { ...admin, id: undefined }, actor: admin }), "sender not trusted"],
+    [pushEvent({ actor: reader, triggering: admin, event: { sender: admin } }), "actor not trusted"],
+    [pushEvent({ triggering: otherBot }), "triggering actor not trusted"],
+  ]) await refused(input, reason);
 });
 
 test("bot IDs, exact logins and account types are not interchangeable", async () => {
   for (const user of [
     { ...igor, id: dorfl.id }, { ...igor, login: "Stibbons-Igor-Agent[bot]" },
     { ...igor, type: "User" }, { ...admin, type: "Organization" },
-  ]) await refused(prEvent({ pull: pr({ user }), sender: admin }));
+  ]) await refused(prEvent({ pull: pr({ user }), sender: admin }), "pull request author not trusted");
 });
 
 test("identity and collaborator lookup must confirm the same account", async () => {
-  await refused(prEvent({ env: { GITHUB_ACTOR_ID: "42" } }));
-  for (const user of [{ ...admin, id: 1 }, { ...admin, login: reader.login }]) {
-    await refused(pushEvent(), { api: (path) => path.startsWith("/users/") ? admin : { permission: "admin", user } });
+  for (const GITHUB_ACTOR_ID of ["42", "06", "", undefined]) {
+    await refused(prEvent({ env: { GITHUB_ACTOR_ID } }), "actor ID mismatch");
   }
+  for (const user of [null, writer]) {
+    await refused(pushEvent(), "actor not trusted", {
+      api: (path) => path === "/users/admin" ? user : assert.fail(`unexpected API call ${path}`),
+    });
+  }
+  for (const user of [{ ...admin, id: 1 }, { ...admin, login: reader.login }]) {
+    await refused(pushEvent(), "sender not trusted", {
+      api: (path) => path.startsWith("/users/") ? admin : { permission: "admin", user },
+    });
+  }
+  await refused(pushEvent(), "sender not trusted", {
+    api: (path) => path === `/repos/${REPO}/collaborators/admin/permission` ? null : reply(path, null, people, permissions),
+  });
   for (const login of ["../admin", "a b", "", "x".repeat(40), "admin%2F"]) {
-    await refused(pushEvent({ triggering: { login } }), {
+    await refused(pushEvent({ triggering: { login } }), "triggering actor not trusted", {
       api: (path) => {
         assert.notEqual(path, `/users/${encodeURIComponent(login)}`);
         return reply(path, null, people, permissions);
@@ -167,56 +182,157 @@ test("malformed SHAs and API errors fail closed", async () => {
   }
 });
 
-test("CLI publishes only current-attempt approvals and fails refusals that displace hosted", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "self-hosted-gate-"));
+const GITHUB_TOKEN = "synthetic-gate-test-token";
+
+function cliRunner(t, dir) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_EVENT_PATH = join(dir, "event.json");
   const GITHUB_OUTPUT = join(dir, "output");
-  function cli({ env, event }, status, log, output = "", response = event.pull_request, script = "gate.mjs") {
+  return ({ env, event }, status, log, { output = "", failure, script = "gate.mjs", stderr } = {}) => {
     writeFileSync(GITHUB_EVENT_PATH, JSON.stringify(event));
     writeFileSync(GITHUB_OUTPUT, "");
-    const stub = `globalThis.fetch = async (url) => new URL(url).pathname === '/repos/${REPO}/pulls/5' && ${response === null}
-      ? new Response(null, {status: 500})
-      : Response.json((${reply})(new URL(url).pathname, ${JSON.stringify(response)}, ${JSON.stringify(people)}, ${JSON.stringify(permissions)}));`;
+    const stub = `const failure = ${JSON.stringify(failure)};
+      if (failure?.delayedStdout) {
+        const stdout = process.stdout;
+        const write = stdout._write;
+        stdout._write = (chunk, encoding, callback) =>
+          setTimeout(() => write.call(stdout, chunk, encoding, callback), 20);
+      }
+      if (failure?.stalledBody && failure.status === 200) {
+        const timeout = AbortSignal.timeout;
+        AbortSignal.timeout = () => timeout(20);
+      }
+      globalThis.fetch = async (url, options) => {
+        const {origin, pathname} = new URL(url);
+        if (origin !== "https://api.github.com" ||
+            new Headers(options.headers).get("authorization") !== ${JSON.stringify(`Bearer ${GITHUB_TOKEN}`)}) {
+          throw new Error("unexpected API origin or authorization");
+        }
+        if (pathname === failure?.path) {
+          if (failure.error) throw new DOMException(failure.body, failure.error);
+          const body = failure.stalledBody ? new ReadableStream({
+            start(controller) {
+              // AbortSignal.timeout alone does not keep the process alive.
+              const keepAlive = setInterval(() => {}, 1_000);
+              options.signal?.addEventListener("abort", () => {
+                clearInterval(keepAlive);
+                controller.error(options.signal.reason);
+              }, {once: true});
+            },
+          }) : failure.body;
+          return new Response(body, {status: failure.status, headers: failure.headers});
+        }
+        return Response.json((${reply})(pathname, ${JSON.stringify(event.pull_request)}, ${JSON.stringify(people)}, ${JSON.stringify(permissions)}));
+      };`;
     const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, script], {
       cwd: new URL(".", import.meta.url),
-      env: { ...env, GITHUB_EVENT_PATH, GITHUB_OUTPUT },
+      env: { ...env, GITHUB_EVENT_PATH, GITHUB_OUTPUT, GITHUB_TOKEN },
       encoding: "utf8",
+      timeout: 5_000,
     });
-    assert.equal(result.status, status, result.stderr);
-    assert.match(result.stdout + result.stderr, log);
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr || result.stdout);
+    if (stderr) assert.match(result.stderr, stderr);
+    else assert.equal(result.stderr, "");
+    assert.equal(result.stdout, log ? `${log}\n` : "");
     assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), output);
-  }
+  };
+}
+
+test("CLI publishes only current-attempt approvals and fails refusals that displace hosted", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-gate-"));
+  const cli = cliRunner(t, dir);
   const env = { GITHUB_RUN_ATTEMPT: "2" };
-  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
+  const pushApproval = `self-hosted CI run approved for ${MAIN_SHA}`;
+  const pushOutput = `run=true\nsha=${MAIN_SHA}\nattempt=2\n`;
+  cli(pushEvent({ env }), 0, pushApproval, { output: pushOutput });
   const linkedGate = join(dir, "linked-gate.mjs");
   symlinkSync(new URL("./gate.mjs", import.meta.url), linkedGate);
-  cli(pushEvent({ env }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`, undefined, linkedGate);
-  cli(prEvent({ env }), 0, /approved/, `run=true\nsha=${HEAD}\nattempt=2\n`);
+  cli(pushEvent({ env }), 0, pushApproval, { output: pushOutput, script: linkedGate });
+  cli(prEvent({ env }), 0, `self-hosted CI run approved for ${HEAD}`, { output: `run=true\nsha=${HEAD}\nattempt=2\n` });
   for (const GITHUB_RUN_ATTEMPT of [undefined, "", "0", "2\nrun=true"]) {
-    cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, /::error::.*attempt/);
+    cli(pushEvent({ env: { GITHUB_RUN_ATTEMPT } }), 1, "::error::self-hosted CI skipped: invalid run attempt");
   }
-  cli(pushEvent({ actor: otherBot }), 1, /::error::.*not trusted/);
-  cli(prEvent({ pull: pr({ user: reader }) }), 1, /::error::.*not trusted/);
-  cli(prEvent(), 1, /GitHub API 500/, "", null);
-  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0, /::notice::/);
-  cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0, /::notice::/);
-  cli(pushEvent({ env: { SELF_HOSTED_MACOS_ENABLED: "false" } }), 0, /::notice::/);
+  cli(pushEvent({ actor: otherBot }), 1, "::error::self-hosted CI skipped: sender not trusted");
+  cli(prEvent({ pull: pr({ user: reader }), sender: admin }), 1,
+    "::error::self-hosted CI skipped: pull request author not trusted");
+  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: fork } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(prEvent({ pull: pr({ head: { ...pr().head, repo: null } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(prEvent({ pull: pr({ base: { ref: "release", repo } }) }), 0,
+    "::notice::self-hosted CI skipped: pull request is not an open same-repository branch into main");
+  cli(pushEvent({ env: { SELF_HOSTED_MACOS_ENABLED: "false" } }), 0,
+    "::notice::self-hosted CI skipped: SELF_HOSTED_MACOS_ENABLED is not 'true'");
 });
 
-const workflow = (name) => readFileSync(new URL(`../workflows/${name}.yml`, import.meta.url), "utf8")
-  .replace(/^[ \t]*#.*(?:\n|$)/gm, "").replace(/[ \t]+#.*$/gm, "");
+test("CLI fails closed on a malformed commit SHA", (t) => {
+  const cli = cliRunner(t, mkdtempSync(join(tmpdir(), "self-hosted-gate-")));
+  cli(pushEvent({ env: { GITHUB_SHA: "HEAD" }, event: { after: "HEAD" } }), 1, "",
+    { stderr: /commit is not a full SHA/ });
+});
+
+test("CLI API failures emit one safe error and publish nothing", async (t) => {
+  const cli = cliRunner(t, mkdtempSync(join(tmpdir(), "self-hosted-gate-api-")));
+  const path = `/repos/${REPO}/collaborators/admin/permission`;
+  const requestId = "AC5B:C723E:29B989:485015:6B2EF950";
+  const jsonBody = JSON.stringify({ message: `private-body-with-${GITHUB_TOKEN}` });
+  for (const [name, failure, log] of [
+    ["primary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-github-request-id": requestId } },
+      `403 for collaborator permission (x-ratelimit-remaining=0, x-github-request-id=${requestId})`],
+    ["secondary rate limit", { status: 403, headers: { "x-ratelimit-remaining": "12", "retry-after": "3600" } },
+      "403 for collaborator permission (x-ratelimit-remaining=12, retry-after=3600)"],
+    ["permission denied", { status: 403, headers: { "x-ratelimit-remaining": "4999" } },
+      "403 for collaborator permission (x-ratelimit-remaining=4999)"],
+    ["not found with JSON", { status: 404, body: jsonBody }, "404 for collaborator permission"],
+    ["too many requests with JSON", { status: 429, body: jsonBody }, "429 for collaborator permission"],
+    ["absent headers", { path: `/repos/${REPO}/pulls/5`, status: 500 }, "500 for pull request"],
+    ["malformed headers", { status: 403, headers: {
+      "x-ratelimit-remaining": "0::error::x", "retry-after": "1.5", "x-github-request-id": "bad id::error::x",
+    } }, "403 for collaborator permission"],
+    ["overlong rate-limit headers", { status: 403, headers: {
+      "x-ratelimit-remaining": "1".repeat(11), "retry-after": "1".repeat(11),
+    } }, "403 for collaborator permission"],
+    ...[
+      ["token", GITHUB_TOKEN],
+      ["workflow command", "::error::x"],
+      ["login", "deadbeef"],
+      ["non-hex letters", "xyz:abc"],
+      ["bad tail", "abc:def:xyz"],
+      ["overlong ID", `${"A".repeat(63)}:B`],
+    ].map(([name, value]) => [`request ID rejects ${name}`,
+      { status: 403, headers: { "x-github-request-id": value } }, "403 for collaborator permission"]),
+    ["invalid JSON", { path: "/users/admin", status: 200, headers: { "x-github-request-id": requestId } },
+      `200 for user: could not read JSON (x-github-request-id=${requestId})`],
+    ["network error", { path: "/users/admin", error: "NetworkError" }, "request failed for user"],
+    ["stalled response body", { status: 200, stalledBody: true }, "200 for collaborator permission: could not read JSON"],
+    ["stalled error response body", { status: 403, stalledBody: true }, "403 for collaborator permission"],
+    ["stalled error response body with delayed stdout", { status: 403, stalledBody: true, delayedStdout: true },
+      "403 for collaborator permission"],
+  ]) {
+    await t.test(name, () => {
+      cli(prEvent(), 1, `::error::GitHub API ${log}`, {
+        failure: { path, body: `private-body-with-${GITHUB_TOKEN}`, ...failure },
+      });
+    });
+  }
+});
+
+const workflow = (name) => readFileSync(new URL(`../workflows/${name}.yml`, import.meta.url), "utf8");
 const selfHosted = workflow("self-hosted");
 const ci = workflow("ci");
+// End at the next job or workflow key, not at an intervening comment.
+const jobPattern = (name) =>
+  new RegExp(`^  ${name}: *\\n([\\s\\S]*?)(?=^(?:[^ \\t\\n#]| {2}[^ \\t\\n#])|$(?![\\s\\S]))`, "m");
 const job = (source, name) => {
-  const body = source.match(new RegExp(`^  ${name}: *$\\n((?: {4}[^\\n]*\\n|\\n)*)`, "m"))?.[1];
+  const body = source.match(jobPattern(name))?.[1];
   assert.ok(body, `missing job ${name}`);
   return body;
 };
 const triggers = (source) => source.match(/^on:\s*\n([\s\S]+?)^permissions:/m)?.[1].trim().replace(/\s+/g, " ");
 const steps = (body) => body.split("\n    steps:\n")[1]?.trimEnd();
 const step = (body, id) => {
-  const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n|\\n)*)`, "m"));
+  const match = body.match(new RegExp(`^      - id: ${id}\\n((?: {8}[^\\n]*\\n| *\\n)*)`, "m"));
   assert.ok(match, `missing step ${id}`);
   return match[1];
 };
@@ -224,24 +340,41 @@ const step = (body, id) => {
 const condition = (body) => body.match(/^    if: *(?:>-? *\n((?:^      .*\n)+)|([^\n]*))/m)
   ?.slice(1).find((part) => part !== undefined).trim().replace(/\s+/g, " ");
 
-test("self-hosted has only the main push and trusted PR target triggers", () => {
-  assert.equal(triggers(selfHosted),
-    "push: branches: [main] pull_request_target: branches: [main] types: [opened, synchronize, reopened]");
-  assert.deepEqual([...selfHosted.split("\njobs:\n")[1].matchAll(/^  (\w+): *$/gm)].map((m) => m[1]), ["gate", "macos", "stale"]);
-  assert.doesNotMatch(selfHosted, /^["']?env["']? *:/m);
-});
-
 test("hosted CI has only unrestricted pull requests and main pushes as triggers", () => {
   assert.equal(triggers(ci), "pull_request: push: branches: [main]");
 });
 
-test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
-  const gate = job(selfHosted, "gate");
-  assert.match(gate, /^    runs-on: ubuntu-latest$/m);
-  assert.equal(gate.match(/^    permissions:\n((?:^      .*\n)+)/m)?.[1].trim().replace(/\s+/g, " "), "contents: read pull-requests: read");
-  assert.equal(condition(gate), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && github.repository == 'stibbons-ai/the-luggage'");
-  assert.doesNotMatch(gate, /^    ["']?continue-on-error["']? *:/m);
-  assert.equal(steps(gate), `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+function assertPinnedWorkflow(source) {
+  // Pin the entire workflow, including shell literals.
+  assert.equal(source, `# The runner group admits only this file on main. Never add pull_request, workflow_dispatch,
+# workflow_call, inputs, secrets, caches or a PR checkout to the trusted gate.
+name: Self-hosted
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  gate:
+    if: >-
+      vars.SELF_HOSTED_MACOS_ENABLED == 'true' && github.repository == 'stibbons-ai/the-luggage'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: \${{ steps.decide.outputs.run }}
+      sha: \${{ steps.decide.outputs.sha }}
+      attempt: \${{ steps.decide.outputs.attempt }}
+    steps:
+      # github.sha is the trusted base commit (PR target) or the pushed main commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: \${{ github.sha }}
           persist-credentials: false
@@ -255,22 +388,26 @@ test("gate uses a trusted SHA and only read scopes on a hosted runner", () => {
         env:
           GITHUB_TOKEN: \${{ github.token }}
           SELF_HOSTED_MACOS_ENABLED: \${{ vars.SELF_HOSTED_MACOS_ENABLED }}
-        run: node .github/self-hosted/gate.mjs`);
-  for (const key of ["run", "sha", "attempt"]) assert.ok(gate.includes(`${key}: \${{ steps.decide.outputs.${key} }}`));
-});
+        run: node .github/self-hosted/gate.mjs
 
-test("macOS requires current approval, verified anonymous checkout and no runner grants", (t) => {
-  const macos = job(selfHosted, "macos");
-  assert.match(macos, /^    needs: gate$/m);
-  assert.equal(condition(macos), "vars.SELF_HOSTED_MACOS_ENABLED == 'true' && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt");
-  assert.match(macos, /^    runs-on: \[self-hosted, macos, arm64, stibbons-macos\]$/m);
-  assert.match(macos, /^    permissions: \{\}$/m);
-  assert.doesNotMatch(macos.split("\n    steps:\n")[0], /(?:\bcontinue-on-error["']? *:|\bsecrets\b|\bgithub\.token\b|\bGITHUB_TOKEN\b)/);
-  assert.match(macos, /^ +SHA: \$\{\{ needs\.gate\.outputs\.sha \}\}$/m);
-  assert.equal(macos.match(/^    concurrency:\n(?:^      .*\n)+/m)?.[0].trimEnd(), `    concurrency:
+  macos:
+    needs: gate
+    if: >-
+      vars.SELF_HOSTED_MACOS_ENABLED == 'true' && needs.gate.outputs.run == 'true' &&
+      needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt
+    concurrency:
       group: self-hosted-macos-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: \${{ github.event_name == 'pull_request_target' }}`);
-  assert.equal(steps(macos), `      - name: Fetch the approved commit without credentials
+      cancel-in-progress: \${{ github.event_name == 'pull_request_target' }}
+    runs-on: [self-hosted, macos, arm64, stibbons-macos]
+    timeout-minutes: 60
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SHA: \${{ needs.gate.outputs.sha }}
+    steps:
+      - name: Fetch the approved commit without credentials
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           mkdir the-luggage
@@ -290,7 +427,46 @@ test("macOS requires current approval, verified anonymous checkout and no runner
 
       - name: Check workspace
         working-directory: the-luggage
-        run: .github/check.sh`);
+        run: .github/check.sh
+
+  stale:
+    needs: [gate, macos]
+    if: always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != github.run_attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::stale self-hosted approval, use Re-run all jobs"
+          exit 1
+`);
+}
+
+test("self-hosted pins the entire workflow", () => {
+  assertPinnedWorkflow(selfHosted);
+});
+
+test("self-hosted rejects changes to the pinned trust boundary", async (t) => {
+  for (const [name, before, after] of [
+    ["macOS shell without errexit", "        shell: bash", "        shell: bash {0}"],
+    ["gate job secret", "    timeout-minutes: 5", "    timeout-minutes: 5\n    env:\n      TOKEN: ${{ secrets.EXTRA }}"],
+    ["macOS container", "    timeout-minutes: 60", "    timeout-minutes: 60\n  # build environment\n    container: alpine"],
+    ["macOS BASH_ENV", "      SHA:", "      BASH_ENV: /tmp/startup\n      SHA:"],
+    ["stale job on self-hosted runner", "    runs-on: ubuntu-latest\n    timeout-minutes: 1",
+      "    runs-on: [self-hosted, macos, arm64, stibbons-macos]\n    timeout-minutes: 1"],
+    ["workflow defaults", "\njobs:", "\ndefaults:\n  run:\n    shell: bash {0}\n\njobs:"],
+    ["quoted shell text after #", 'echo "Gate HEAD $head;', 'echo "Gate HEAD $head; #'],
+  ]) {
+    await t.test(name, () => {
+      const changed = selfHosted.replace(before, after);
+      assert.notEqual(changed, selfHosted);
+      assert.throws(() => assertPinnedWorkflow(changed), { code: "ERR_ASSERTION" });
+    });
+  }
+});
+
+test("macOS stops before checkout on a malformed approved SHA", (t) => {
+  const macos = job(selfHosted, "macos");
   const fetch = macos.match(/^      - name: Fetch the approved commit without credentials\n        run: \|\n((?:^ {10}.*\n)+)/m)[1];
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-checkout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -303,12 +479,21 @@ test("macOS requires current approval, verified anonymous checkout and no runner
   assert.equal(existsSync(join(dir, "the-luggage")), false, "malformed SHA must stop before checkout");
 });
 
-test("stale approval fails even though the macOS job was skipped", () => {
-  const stale = job(selfHosted, "stale");
-  assert.match(stale, /^    needs: \[gate, macos\]$/m);
-  assert.equal(condition(stale), "always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != github.run_attempt");
-  assert.match(stale, /^ +exit 1$/m);
-  assert.doesNotMatch(stale, /\bcontinue-on-error:/);
+const routeShell = (routeStep) => {
+  const match = routeStep.match(/^        run: \|\n((?:^ {10}[^\n]*\n|^ *\n)+)/m);
+  assert.ok(match, "missing case-sensitive routing step");
+  return match[1];
+};
+
+test("route extraction includes script lines after a blank line", async (t) => {
+  for (const width of [0, 4, 9]) {
+    await t.test(`${width} spaces`, () => {
+      const blank = " ".repeat(width);
+      const edited = ci.replace("\n          fi\n", `\n          fi\n${blank}\n          echo covered=true >> "$GITHUB_OUTPUT"\n`);
+      const shell = routeShell(step(job(edited, "self-hosted-gate"), "route"));
+      assert.match(shell, /\n *\n {10}echo covered=true >> "\$GITHUB_OUTPUT"\n$/);
+    });
+  }
 });
 
 test("hosted macOS skips only for covered events with the switch on", async (t) => {
@@ -319,32 +504,66 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
   const route = job(ci, "self-hosted-gate");
   assert.match(route, /^    timeout-minutes: 5$/m);
   const routeStep = step(route, "route");
-  const shell = routeStep.match(/^        run: \|\n((?:^ {10}.*\n)+)/m)?.[1];
-  assert.ok(shell, "missing case-sensitive routing step");
+  const shell = routeShell(routeStep);
+  assert.equal(shell, `          if [[ "$GITHUB_REPOSITORY" == stibbons-ai/the-luggage &&
+                ( ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ||
+                  ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main &&
+                    "$HEAD_REPO" == "$GITHUB_REPOSITORY" ) ) ]]; then
+            echo "covered=true" >> "$GITHUB_OUTPUT"
+          fi
+`);
   const dir = mkdtempSync(join(tmpdir(), "self-hosted-route-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_OUTPUT = join(dir, "output");
   const renamed = "stibbons-ai/the-luggage-renamed";
+  const mergeRef = "refs/pull/5/merge";
   for (const [GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO, expected, GITHUB_REPOSITORY = REPO] of [
     ["push", MAIN, "", "", true],
+    ["push", "refs/heads/release", "", "", false],
+    ["push", "refs/heads/main-next", "", "", false],
+    ["push", "refs/heads/feature/main", "", "", false],
+    ["push", "refs/heads/Main", "", "", false],
     ["push", "refs/heads/MAIN", "", "", false],
-    ["pull_request", "", "main", REPO, true],
-    ["pull_request", "", "MAIN", REPO, false],
-    ["pull_request", "", "release", REPO, false],
-    ["pull_request", "", "main", fork.full_name, false],
-    ["pull_request", "", "main", "", false],
-    ["pull_request_target", "", "main", REPO, false],
+    ["push", "refs/tags/main", "", "", false],
+    ["pull_request", mergeRef, "main", REPO, true],
+    ["pull_request", mergeRef, "feature/main", REPO, false],
+    ["pull_request", mergeRef, "Main", REPO, false],
+    ["pull_request", mergeRef, "MAIN", REPO, false],
+    ["pull_request", mergeRef, "release", REPO, false],
+    ["pull_request", mergeRef, "main-next", REPO, false],
+    ["pull_request", mergeRef, "main", fork.full_name, false],
+    ["pull_request", mergeRef, "main", "stibbons-ai/The-Luggage", false],
+    ["pull_request", mergeRef, "main", "", false],
+    ["pull_request_target", MAIN, "main", REPO, false],
     ["push", MAIN, "", "", false, renamed],
-    ["pull_request", "", "main", renamed, false, renamed],
+    ["pull_request", mergeRef, "main", renamed, false, renamed],
   ]) {
-    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_REF || GITHUB_BASE_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
+    await t.test(`${GITHUB_EVENT_NAME} ${GITHUB_BASE_REF || GITHUB_REF} in ${GITHUB_REPOSITORY} from ${HEAD_REPO || "-"}`, () => {
       writeFileSync(GITHUB_OUTPUT, "");
       const result = spawnSync("bash", ["-e", "-c", shell], {
         env: { ...process.env, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, HEAD_REPO },
         encoding: "utf8",
       });
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(readFileSync(GITHUB_OUTPUT, "utf8"), expected ? "covered=true\n" : "");
+      const output = readFileSync(GITHUB_OUTPUT, "utf8");
+      // A raw PR target is not a CI event. Renamed repositories never start the gate job.
+      if (GITHUB_EVENT_NAME !== "pull_request_target" && GITHUB_REPOSITORY === REPO) {
+        const name = GITHUB_EVENT_NAME === "pull_request" ? "pull_request_target" : GITHUB_EVENT_NAME;
+        const event = name === "pull_request_target" ? {
+          pull_request: { base: { ref: GITHUB_BASE_REF }, head: { repo: { full_name: HEAD_REPO } } },
+        } : {};
+        for (const [switchValue, enabled] of [["true", true], ["TrUe", true], ["false", false]]) {
+          const env = {
+            GITHUB_EVENT_NAME: name,
+            GITHUB_REF: name === "pull_request_target" ? MAIN : GITHUB_REF,
+            GITHUB_REPOSITORY,
+            SELF_HOSTED_MACOS_ENABLED: switchValue,
+          };
+          assert.equal(replacesHosted({ env, event }), enabled && output === "covered=true\n",
+            `gate and route disagree with switch ${switchValue}`);
+        }
+      }
+      assert.equal(output, expected ? "covered=true\n" : "");
     });
   }
   assert.match(route, /^    outputs:\n      covered: \$\{\{ steps\.route\.outputs\.covered \}\}$/m);
@@ -355,7 +574,7 @@ test("hosted macOS skips only for covered events with the switch on", async (t) 
 
 test("hosted macOS runs only the shared check script after checkout", () => {
   const check = steps(job(ci, "check"));
-  assert.match(check, /^      - uses: actions\/checkout@\S+\n        with:\n          persist-credentials: false\n      - run: \.github\/check\.sh$/);
+  assert.match(check, /^      - uses: actions\/checkout@\S+(?: #.*)?\n        with:\n          persist-credentials: false\n      - run: \.github\/check\.sh$/);
 });
 
 test("shared check script runs checks in order and stops at the first failure", async (t) => {
