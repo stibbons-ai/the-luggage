@@ -44,7 +44,15 @@ impl SqliteStore {
             .optional()
             .map_err(sql_error)?
             .ok_or_else(|| stage(StoreFailure::NotFound))?;
-        let mut statement = db.prepare("SELECT s.key, r.hash, length(r.original), j.source_id=r.source_id FROM job_revisions j JOIN revisions r ON r.id=j.revision_id JOIN sources s ON s.id=r.source_id WHERE j.job_id=?1 ORDER BY s.key").map_err(sql_error)?;
+        let mut statement = db
+            .prepare(
+                "SELECT s.key, r.hash, length(r.original), j.source_id IS r.source_id AND s.id IS NOT NULL
+                 FROM job_revisions j
+                 LEFT JOIN revisions r ON r.id=j.revision_id
+                 LEFT JOIN sources s ON s.id=r.source_id
+                 WHERE j.job_id=?1 ORDER BY s.key",
+            )
+            .map_err(sql_error)?;
         let mut rows = statement.query([job_id.as_str()]).map_err(sql_error)?;
         let mut sources = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error)? {

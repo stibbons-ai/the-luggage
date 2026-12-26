@@ -469,37 +469,43 @@ fn malformed_stored_jobs_never_produce_a_receipt() {
 }
 
 #[test]
-fn a_mismatched_entry_invalidates_the_entire_receipt() {
+fn a_broken_entry_invalidates_the_entire_receipt() {
     let single: &[(&str, &[u8])] = &[("a", b"abc")];
     let multiple: &[(&str, &[u8])] = &[("a", b"abc"), ("b", b"def")];
-    for sources in [single, multiple] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vault");
-        let app = Ingestion::new(open(&path));
-        let job = submit(&app, "req", sources).unwrap();
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
-            .unwrap();
-        assert_eq!(
-            db.execute(
-                "UPDATE job_revisions SET source_id=(SELECT id FROM sources WHERE key='other')
-                 WHERE job_id=?1 AND source_id=(SELECT id FROM sources WHERE key='a')",
-                [job.job_id.as_str()],
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            app.job(job.job_id).unwrap_err().cause,
-            "storage_corrupt",
-            "{sources:?}"
-        );
-        assert_eq!(
-            submit(&app, "req", sources).unwrap_err().cause,
-            "storage_corrupt",
-            "{sources:?}"
-        );
+    let mut failures = Vec::new();
+    for sql in [
+        "UPDATE job_revisions SET source_id=(SELECT id FROM sources WHERE key='other')
+         WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "UPDATE revisions SET source_id=999 WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM revisions WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM sources WHERE key='a'",
+    ] {
+        for sources in [single, multiple] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault");
+            let app = Ingestion::new(open(&path));
+            let job = submit(&app, "req", sources).unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
+                .unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+            for (operation, result) in [
+                ("lookup", app.job(job.job_id)),
+                ("replay", submit(&app, "req", sources)),
+            ] {
+                let outcome = result
+                    .map(|job| job.sources.len())
+                    .map_err(|error| error.cause);
+                if outcome != Err("storage_corrupt") {
+                    failures.push(format!(
+                        "{sql}: {operation} of {} sources returned {outcome:?}",
+                        sources.len()
+                    ));
+                }
+            }
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
