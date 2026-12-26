@@ -1,5 +1,7 @@
 # Validate source-revision workflows before selecting Durare
 
+Status: Proposed amendment in [ADR 0031](0031-use-durare-for-source-revision-workflows.md).
+
 Use one independently recoverable workflow per source revision, grouped by ingestion job, so dispatch order does not determine source identity. Verify completion against the expected revisions. Validate the cost of this granularity in a Luggage-specific spike. Durare is the preferred candidate, not an adopted dependency.
 
 Select the embedding model at vault creation. Record its identity, dimensions and relevant configuration to prevent mixing incompatible vector spaces. Keep embedding generation and vector storage behind separate traits but within one recovery step. Only checkpoint the outcome, not the vectors. A retry can recompute them and safely repeat the same logical write.
