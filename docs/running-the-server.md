@@ -20,6 +20,8 @@ path = "/Users/me/.config/luggage/vault.sqlite"
 
 The vault directory must already exist. A mistyped path to an absent file can create a new, empty vault (`vault_created`); the server refuses foreign files and incompatible vaults. Do not move or delete vault files while the server is running: it can keep accepting submissions into the removed file. If the vault file is missing but its `-wal`, `-shm` or `-journal` file is still there, the server refuses to start with `orphaned_vault_sidecars` and leaves those files alone: restore the vault file next to them, because they can hold accepted originals.
 
+If startup reports `unsupported_vault_schema` for an older vault, keep the vault file and any matching `-wal`, `-shm` or `-journal` files together. With the server stopped, move them together out of the configured location, then restart to create a new vault. To recover originals, open a copy of the saved files with SQLite: `sources.key` is the source key, and `revisions.original` holds the original bytes (`revisions.source_id` matches `sources.id`). Ingest the recovered content again to get new job IDs.
+
 Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. `localhost`, `127.0.0.1` and `::1` remain allowed for the local CLI; any other loopback address, such as `127.0.0.2`, needs its own entry. Requests with an `Origin` header are refused.
 
 Save `$HOME/.config/luggage/client.toml`:
