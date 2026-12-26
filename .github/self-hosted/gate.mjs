@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 
 const REPO = "stibbons-ai/the-luggage";
 const MAIN = "refs/heads/main";
+const RENOVATE = "renovate[bot]";
 const PR_ACTIONS = new Set(["opened", "synchronize", "reopened"]);
 // GitHub App bot users, by numeric id. The collaborator API reports bots as "none".
 const BOTS = new Map([
@@ -24,7 +25,7 @@ export function replacesHosted({ env, event }) {
   return enabled(env) && (
     (env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === MAIN) ||
     (env.GITHUB_EVENT_NAME === "pull_request_target" && pr?.base?.ref === "main" &&
-      pr.head?.repo?.full_name === env.GITHUB_REPOSITORY)
+      pr.head?.repo?.full_name === env.GITHUB_REPOSITORY && pr.user?.login !== RENOVATE)
   );
 }
 
@@ -49,6 +50,7 @@ export async function decide({ env, event, api }) {
     const pr = event.pull_request;
     if (!PR_ACTIONS.has(event.action)) return reject("pull request action not handled");
     if (!openOnMain(pr, repo.id)) return reject("pull request is not an open same-repository branch into main");
+    if (pr.user?.login === RENOVATE) return reject("Renovate pull requests run hosted");
     // The event may be stale (re-run, later push, retarget, close).
     const now = await api(`/repos/${REPO}/pulls/${pr.number}`, "pull request");
     if (!openOnMain(now, repo.id) || now.number !== pr.number || now.head.sha !== pr.head.sha ||
@@ -71,6 +73,14 @@ export async function decide({ env, event, api }) {
     [await lookupUser(env.GITHUB_TRIGGERING_ACTOR, api), "triggering actor not trusted"]);
   for (const [person, reason] of people) {
     if (!(await trusted(person, api))) return reject(reason);
+  }
+  // The VM runs the head's own check script, not the merge commit's.
+  if (env.GITHUB_EVENT_NAME === "pull_request_target") {
+    if (!SHA.test(env.GITHUB_SHA ?? "")) throw new Error("invalid base SHA");
+    const comparison = await api(`/repos/${REPO}/compare/${env.GITHUB_SHA}...${sha}`, "base comparison");
+    if (comparison?.status !== "ahead" && comparison?.status !== "identical") {
+      return reject("update the pull request branch from main before self-hosted CI");
+    }
   }
   return { run: true, sha };
 }

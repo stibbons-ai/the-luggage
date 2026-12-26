@@ -3,8 +3,9 @@
 [`self-hosted.yml`](../workflows/self-hosted.yml) uses one disposable arm64 macOS VM per `macos`
 job, with labels `self-hosted, macos, arm64, stibbons-macos`. When the repository variable
 `SELF_HOSTED_MACOS_ENABLED` is `true` (case-insensitive), it replaces the hosted `check` in
-[`ci.yml`](../workflows/ci.yml) for pushes to `main` and same-repository PRs into `main`. Fork PRs
-and PRs into other branches stay hosted. `cargo-deny` and `self-hosted-gate` always run on
+[`ci.yml`](../workflows/ci.yml) for pushes to `main` and same-repository PRs into `main` except
+those authored by `renovate[bot]`. Renovate PRs, fork PRs and PRs into other branches stay
+hosted. `cargo-deny` and `self-hosted-gate` always run on
 hosted Ubuntu. Routing uses a case-sensitive branch match in `self-hosted-gate` so a branch
 like `MAIN` still runs hosted. `deny.toml` does not filter the dependency graph by target OS.
 
@@ -18,6 +19,8 @@ run attempt only when:
 - The switch is on in `stibbons-ai/the-luggage`, for a non-deletion push to `main` or an
   `opened`, `synchronize` or `reopened` PR into `main` from the same repository. The PR must
   still be open and its head, base branch and author must match a fresh API read.
+  The PR head must include the event's `main` commit: update older branches before running
+  self-hosted CI so the VM does not run a pre-policy check script.
 - The PR author (if any), sender, `github.actor` and `github.triggering_actor` (re-runs) are
   all trusted. This means a user with collaborator permission `admin` or `write` (maintain
   maps to write), or GitHub App bot `stibbons-igor-agent[bot]` (id 350647306) or
@@ -27,14 +30,16 @@ run attempt only when:
 API errors fail the gate. A 403 without `retry-after` and with quota left
 (`x-ratelimit-remaining` above 0) can be a secondary rate limit or a missing permission.
 Refusing a covered event fails `gate` because the hosted macOS check was skipped; there is no
-automatic hosted fallback. A fork refusal is only a notice. `macos` also checks the switch
+automatic hosted fallback. Fork and Renovate PR refusals are notices. `macos` checks the switch
 and requires approval from the current attempt. If a partial re-run would reuse prior
 approval, `macos` skips and `stale` fails. Use **Re-run all jobs**.
 
 `macos` has `permissions: {}` and uses no secrets, caches or actions. It fetches the approved
 SHA anonymously from the public repository, checks it out detached and verifies `HEAD`
 before running [`.github/check.sh`](../check.sh), the same script as hosted `check`. The VM
-needs Bash, Git, the macOS Command Line Tools and rustup 1.24.0 or later (except 1.28.0) in
+needs Bash, Git, curl, shasum and unzip (the check downloads and verifies Bun 1.4.5
+in a temporary directory if Bun is absent),
+the macOS Command Line Tools and rustup 1.24.0 or later (except 1.28.0) in
 `~/.cargo/bin`, with no toolchain overrides. Rustup 1.28.0 can report the pinned toolchain as
 active without installing missing components such as Clippy. Rustup reads the checked out
 `rust-toolchain.toml` for the pinned channel, profile and components; the job uses
