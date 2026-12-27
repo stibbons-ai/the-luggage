@@ -11,7 +11,7 @@ use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultNa
 use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(750);
 
 pub(crate) fn open(

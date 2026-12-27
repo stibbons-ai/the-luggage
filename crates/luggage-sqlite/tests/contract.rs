@@ -89,6 +89,239 @@ fn replay_and_revision_contract_survive_reopen() {
     );
 }
 
+fn job_sequence(db: &Connection, job: &AcceptedJob) -> i64 {
+    db.query_row(
+        "SELECT sequence FROM jobs WHERE id=?1",
+        [job.job_id.as_str()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn job_sequence_increases_when_acceptance_times_stall_or_decrease() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER set_time AFTER INSERT ON jobs BEGIN
+            UPDATE jobs SET accepted_at_unix_ms =
+                CASE new.request_id WHEN 'last' THEN 99 ELSE 100 END WHERE id=new.id;
+        END;",
+    )
+    .unwrap();
+
+    db.execute_batch(
+        "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('seed', 'seed', 0)",
+    )
+    .unwrap();
+    let high = 1_i64 << 62;
+    assert_eq!(
+        db.execute(
+            "UPDATE sqlite_sequence SET seq=?1 WHERE name='jobs'",
+            [high]
+        )
+        .unwrap(),
+        1
+    );
+    let accept = |id| submit(&app, id, &[("a", b"abc")]).unwrap();
+    let first = accept("first");
+    let sequence = job_sequence(&db, &first);
+    assert!(sequence > high, "sequence {sequence} did not exceed {high}");
+    let jobs = [first, accept("second"), accept("last")];
+    assert_eq!(
+        jobs.each_ref().map(|job| job.accepted_at_unix_ms),
+        [100, 100, 99]
+    );
+    let [first, second, last] = jobs.each_ref().map(|job| job_sequence(&db, job));
+    assert!(first < second && second < last, "{first}, {second}, {last}");
+}
+
+#[test]
+fn job_sequence_is_not_reused_after_deleting_the_newest_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    submit(&app, "first", &[("a", b"abc")]).unwrap();
+    let newest = submit(&app, "newest", &[("a", b"abc")]).unwrap();
+    drop(app);
+    let db = Connection::open(&path).unwrap();
+    let deleted = job_sequence(&db, &newest);
+    for sql in [
+        "DELETE FROM job_revisions WHERE job_id=?1",
+        "DELETE FROM jobs WHERE id=?1",
+    ] {
+        assert_eq!(db.execute(sql, [newest.job_id.as_str()]).unwrap(), 1);
+    }
+    drop(db);
+
+    let app = Ingestion::new(open(&path));
+    let next = submit(&app, "next", &[("a", b"abc")]).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let sequence = job_sequence(&db, &next);
+    assert!(
+        sequence > deleted,
+        "{sequence} reused or preceded {deleted}"
+    );
+}
+
+#[test]
+fn replay_leaves_the_job_row_and_table_counts_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    let job = submit(&app, "req", &[("a", b"abc"), ("b", b"def")]).unwrap();
+    let snapshot = || -> (i64, String, String, i64, [i64; 4]) {
+        db.query_row(
+            "SELECT sequence, id, request_id, accepted_at_unix_ms,
+                    (SELECT count(*) FROM jobs), (SELECT count(*) FROM sources),
+                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions)
+             FROM jobs WHERE id=?1",
+            [job.job_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    [row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?],
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = snapshot();
+    assert_eq!(
+        submit(&app, "req", &[("b", b"def"), ("a", b"abc")]).unwrap(),
+        job
+    );
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn revision_hash_precedes_original_in_the_vault_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let _store = open(&path);
+    let db = Connection::open(&path).unwrap();
+    let columns = db
+        .prepare("SELECT name FROM pragma_table_info('revisions') ORDER BY cid")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(columns, ["id", "source_id", "hash", "original"]);
+}
+
+fn assert_rejects_job_membership(source_key: &str, expected_code: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let job = submit(&app, "first", &[("a", b"original")]).unwrap();
+    let other = submit(&app, "second", &[("a", b"revised"), ("b", b"another")]).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let error = db
+        .execute(
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, named.id, j.revision_id FROM job_revisions j
+             JOIN sources owner ON owner.id=j.source_id
+             JOIN sources named ON named.key=?2
+             WHERE j.job_id=?3 AND owner.key='a'",
+            [job.job_id.as_str(), source_key, other.job_id.as_str()],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error().unwrap().extended_code.get(),
+        expected_code
+    );
+    assert_eq!(app.job(job.job_id.clone()).unwrap(), job);
+}
+
+#[test]
+fn job_refuses_a_second_revision_of_the_same_source() {
+    assert_rejects_job_membership("a", rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY);
+}
+
+#[test]
+fn job_refuses_a_revision_belonging_to_another_source() {
+    assert_rejects_job_membership("b", rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY);
+}
+
+#[test]
+fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
+    use rusqlite::ffi::{
+        SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_UNIQUE,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let app = Ingestion::new(open(&path));
+    let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
+    let other = submit(&app, "other", &[("b", b"def")]).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    for (sql, params, expected) in [
+        (
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, source_id, NULL FROM job_revisions WHERE job_id=?2",
+            [job.job_id.as_str(), other.job_id.as_str()],
+            SQLITE_CONSTRAINT_NOTNULL,
+        ),
+        (
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, source_id, revision_id FROM job_revisions WHERE job_id=?2",
+            ["unused-job", other.job_id.as_str()],
+            SQLITE_CONSTRAINT_FOREIGNKEY,
+        ),
+        (
+            "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES (?1, ?2, 0)",
+            ["unused-job", "req"],
+            SQLITE_CONSTRAINT_UNIQUE,
+        ),
+    ] {
+        let error = db.execute(sql, params).expect_err(sql);
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code.get(),
+            expected,
+            "{sql}"
+        );
+    }
+    let error = db
+        .execute(
+            "INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES (NULL, 'fresh', 0)",
+            [],
+        )
+        .expect_err("NULL job ID");
+    assert_eq!(
+        error.sqlite_error().unwrap().extended_code.get(),
+        SQLITE_CONSTRAINT_NOTNULL
+    );
+}
+
+#[test]
+fn identical_content_keeps_each_jobs_own_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Ingestion::new(open(&dir.path().join("vault.sqlite")));
+    let first = submit(&app, "first", &[("a", b"same"), ("b", b"same")]).unwrap();
+    assert_eq!(
+        first
+            .sources
+            .iter()
+            .map(|source| source.key.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(app.job(first.job_id.clone()).unwrap(), first);
+
+    let second = submit(&app, "second", &[("c", b"same")]).unwrap();
+    assert_eq!(second.sources.len(), 1);
+    assert_eq!(second.sources[0].key.as_str(), "c");
+}
+
 #[test]
 fn replay_orders_reused_older_sources_by_key() {
     fn contract<S: IngestionStore>(app: &Ingestion<S>) {
@@ -152,6 +385,32 @@ fn later_source_failure_rolls_back_every_original_and_job() {
         error.diagnostic_code,
         Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER)
     );
+    assert_empty_ingestion_tables(&db);
+    db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    assert!(submit(&app, "req", &[("a", b"abc")]).is_ok());
+}
+
+#[test]
+fn receipt_failure_rolls_back_every_original_and_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let app = Ingestion::new(open(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER remove_entry AFTER INSERT ON job_revisions BEGIN
+             DELETE FROM job_revisions WHERE job_id = new.job_id AND source_id = new.source_id;
+         END;",
+    )
+    .unwrap();
+    let error = submit(&app, "req", &[("a", b"abc")]).unwrap_err();
+    assert_eq!(
+        (error.cause, error.effect),
+        ("storage_corrupt", EffectStatus::NotApplied)
+    );
+    assert_empty_ingestion_tables(&db);
+}
+
+fn assert_empty_ingestion_tables(db: &Connection) {
     for sql in [
         "SELECT count(*) FROM sources",
         "SELECT count(*) FROM revisions",
@@ -164,8 +423,6 @@ fn later_source_failure_rolls_back_every_original_and_job() {
             "{sql}"
         );
     }
-    db.execute_batch("DROP TRIGGER fail_second").unwrap();
-    assert!(submit(&app, "req", &[("a", b"abc")]).is_ok());
 }
 
 #[test]
@@ -266,6 +523,46 @@ fn malformed_stored_jobs_never_produce_a_receipt() {
 }
 
 #[test]
+fn a_broken_entry_invalidates_the_entire_receipt() {
+    let single: &[(&str, &[u8])] = &[("a", b"abc")];
+    let multiple: &[(&str, &[u8])] = &[("a", b"abc"), ("b", b"def")];
+    let mut failures = Vec::new();
+    for sql in [
+        "UPDATE job_revisions SET source_id=(SELECT id FROM sources WHERE key='other')
+         WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "UPDATE revisions SET source_id=999 WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM revisions WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM sources WHERE key='a'",
+    ] {
+        for sources in [single, multiple] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault");
+            let app = Ingestion::new(open(&path));
+            let job = submit(&app, "req", sources).unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
+                .unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+            for (operation, result) in [
+                ("lookup", app.job(job.job_id)),
+                ("replay", submit(&app, "req", sources)),
+            ] {
+                let outcome = result
+                    .map(|job| job.sources.len())
+                    .map_err(|error| error.cause);
+                if outcome != Err("storage_corrupt") {
+                    failures.push(format!(
+                        "{sql}: {operation} of {} sources returned {outcome:?}",
+                        sources.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn orphan_sidecars_are_preserved_without_creating_a_vault() {
     for suffixes in [&["-wal"][..], &["-wal", "-shm"][..], &["-journal"][..]] {
         let dir = tempfile::tempdir().unwrap();
@@ -321,6 +618,53 @@ fn leave_pending_wal(path: &Path) -> Connection {
     )
     .unwrap();
     db
+}
+
+#[test]
+fn refuses_a_version_one_vault_without_rewriting() {
+    for pending in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let wal = dir.path().join("vault-wal");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("fixtures/schema-v1.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA application_id=0x4c554747;
+             PRAGMA user_version=1;
+             INSERT INTO vault VALUES (1, 'work', 'sqlite');
+             INSERT INTO sources(key) VALUES ('a');
+             INSERT INTO revisions(source_id, original, hash) VALUES (
+                 1, x'616263', x'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+             );
+             INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('old', 'req', 0);
+             INSERT INTO job_revisions(job_id, revision_id) VALUES ('old', 1);
+             PRAGMA journal_mode=WAL;",
+        )
+        .unwrap();
+        drop(db);
+        let pending_bytes = pending.then(|| {
+            leave_pending_wal(&path)
+                .execute_batch("UPDATE jobs SET accepted_at_unix_ms=1")
+                .unwrap();
+            fs::remove_file(dir.path().join("vault-shm")).unwrap();
+            fs::read(&wal).unwrap()
+        });
+        let main = fs::read(&path).unwrap();
+
+        let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+            .err()
+            .expect("version 1 must be refused");
+        assert_eq!(error.cause, "unsupported_vault_schema");
+        assert_eq!(fs::read(path).unwrap(), main);
+        if let Some(bytes) = pending_bytes {
+            assert_eq!(fs::read(wal).unwrap(), bytes);
+        }
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1 + usize::from(pending)
+        );
+    }
 }
 
 #[test]
@@ -490,7 +834,7 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
     drop(app);
     leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=1")
+        .execute_batch("PRAGMA user_version=2")
         .unwrap();
     let pending = fs::read(&wal).unwrap();
     assert!(!pending.is_empty());

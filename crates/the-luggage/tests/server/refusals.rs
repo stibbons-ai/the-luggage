@@ -411,9 +411,13 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     let first = ingest("read-first", "private-text");
     let second = ingest("read-second", "private-revised");
     let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
+        .unwrap();
     assert_eq!(
         db.execute(
-            "INSERT INTO job_revisions SELECT ?1, revision_id FROM job_revisions WHERE job_id=?2",
+            "INSERT INTO job_revisions(job_id, source_id, revision_id)
+             SELECT ?1, s.id, j.revision_id FROM job_revisions j
+             JOIN sources s ON s.key='other' WHERE j.job_id=?2",
             [&second, &first],
         )
         .unwrap(),
