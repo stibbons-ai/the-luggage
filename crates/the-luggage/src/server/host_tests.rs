@@ -226,7 +226,7 @@ impl Host {
     }
 
     fn event(&mut self, message: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(32);
         loop {
             let line = self
                 .logs

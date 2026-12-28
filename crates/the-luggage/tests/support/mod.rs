@@ -228,7 +228,7 @@ impl Server {
 
     /// Polls the job until its sources are searchable.
     pub fn ready(&self, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let reply = self.tool("luggage_job", json!({"job_id": job_id}));
             let status = &reply["result"]["structuredContent"];

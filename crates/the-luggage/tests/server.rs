@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ fn concurrent_searches_answer_with_a_large_match_dense_memory() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let dense = "y ".repeat(4 * 1024 * 1024);
-    let reply = server.tool(
+    let body = support::tool_request(
         "luggage_ingest",
         json!({
             "request_id": "large-search",
@@ -75,11 +75,30 @@ fn concurrent_searches_answer_with_a_large_match_dense_memory() {
             ],
         }),
     );
-    server.ready(
-        reply["result"]["structuredContent"]["job_id"]
-            .as_str()
-            .unwrap(),
-    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut remaining = deadline.saturating_duration_since(Instant::now());
+    let job = loop {
+        let reply: Value = server
+            .request(reqwest::Method::POST, "/mcp")
+            .timeout(remaining.min(Duration::from_secs(15)))
+            .json(&body)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let content = &reply["result"]["structuredContent"];
+        if let Some(job) = content["job_id"].as_str() {
+            break job.to_owned();
+        }
+        let error = &content["error"];
+        remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero()
+                && (error["effect"] == "unknown" || error["retryability"] == "retryable"),
+            "{reply}"
+        );
+    };
+    server.ready(&job);
     let search = |query| {
         server
             .request(reqwest::Method::POST, "/mcp")

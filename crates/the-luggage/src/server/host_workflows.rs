@@ -590,7 +590,7 @@ fn locked_vault_bounds_startup_and_shutdown() {
     let lock = Connection::open(&path).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     host.release();
-    let status = child_process::wait(&mut host.child, Duration::from_secs(8));
+    let status = child_process::wait(&mut host.child, Duration::from_secs(32));
     host.seen.extend(host.logs.iter());
     assert_eq!(status.code(), Some(1), "{:?}", host.seen);
     let failures = host

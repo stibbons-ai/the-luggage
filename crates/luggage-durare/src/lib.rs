@@ -492,7 +492,8 @@ async fn open_pool(
                 .create_if_missing(false)
                 .pragma("fullfsync", "ON")
                 .foreign_keys(true)
-                // Allow longer recovery claims while leaving room in the host test's 8 s wait.
+                // Tolerate longer writer stalls than SQLx's 5 s default while a locked
+                // startup still fails visibly, well within STARTUP_DEADLINE.
                 .busy_timeout(Duration::from_secs(7)),
         )
         .await
