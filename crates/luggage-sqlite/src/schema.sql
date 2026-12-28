@@ -5,15 +5,22 @@ CREATE TABLE vault (
 ) STRICT;
 CREATE TABLE sources (
     id INTEGER PRIMARY KEY,
-    key TEXT NOT NULL UNIQUE
+    key TEXT NOT NULL UNIQUE,
+    active_revision_id INTEGER,
+    FOREIGN KEY (id, active_revision_id) REFERENCES revisions(source_id, id)
 ) STRICT;
 CREATE TABLE revisions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id INTEGER NOT NULL REFERENCES sources(id),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
-    original BLOB NOT NULL,
+    lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)
+) STRICT;
+CREATE INDEX pending_revisions ON revisions(source_id, id) WHERE lexical='pending';
+CREATE TABLE originals (
+    revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
+    original BLOB NOT NULL
 ) STRICT;
 CREATE TABLE jobs (
     -- Sequence defines job order; acceptance time is informational only.
@@ -29,3 +36,18 @@ CREATE TABLE job_revisions (
     PRIMARY KEY (job_id, source_id),
     FOREIGN KEY (source_id, revision_id) REFERENCES revisions(source_id, id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX job_revisions_source_revision ON job_revisions(source_id, revision_id);
+CREATE TABLE memories (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES revisions(id),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    heading TEXT,
+    body TEXT NOT NULL,
+    UNIQUE (revision_id, position)
+) STRICT;
+CREATE VIRTUAL TABLE memory_fts USING fts5(
+    body, content='memories', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER memory_insert AFTER INSERT ON memories BEGIN
+    INSERT INTO memory_fts(rowid, body) VALUES (new.id, new.body);
+END;

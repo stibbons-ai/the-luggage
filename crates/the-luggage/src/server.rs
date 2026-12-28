@@ -3,7 +3,7 @@ mod egress;
 mod host_tests;
 pub(crate) mod logging;
 
-use std::{error::Error, future::IntoFuture, sync::Arc, time::Duration};
+use std::{error::Error, future::IntoFuture, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -14,7 +14,7 @@ use axum::{
 };
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use luggage_application::IngestionStore;
+use luggage_application::{ExtractionStore, IngestionStore, SearchStore, WorkflowStart};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
@@ -41,6 +41,7 @@ use crate::{
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const SMALL_BODY: usize = 64 * 1024;
+const SMALL_BODY_CAPACITY: u32 = 3 * tools::OPERATION_CAPACITY as u32;
 const BODY_WAIT: Duration = Duration::from_secs(1);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
@@ -55,21 +56,34 @@ struct Http<S> {
     body_deadline: Duration,
 }
 
-pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
+pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    // Engine threads can write after the store drops; the kernel releases the lock at process exit.
+    std::mem::forget(store.lock()?);
     if created {
         tracing::info!("vault_created");
     }
-    host(config.listen, config.allowed_hosts, token, store)
+    let (path, identity) = store.location();
+    let vault = (path.to_owned(), identity);
+    host(
+        config.listen,
+        config.allowed_hosts,
+        token,
+        store,
+        vault,
+        abandoned,
+    )
 }
 
-fn host<S: IngestionStore + Send + Sync + 'static>(
+fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: S,
+    vault: (PathBuf, (u64, u64)),
+    abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     install_panic_hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -77,7 +91,7 @@ fn host<S: IngestionStore + Send + Sync + 'static>(
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(listen, hosts, token, store));
+    let result = runtime.block_on(run(listen, hosts, token, Arc::new(store), vault, abandoned));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -99,11 +113,13 @@ fn startup(cause: &'static str) -> DomainError {
     wire::failure(ErrorCode::Internal, "serve", cause)
 }
 
-async fn run<S: IngestionStore + Send + Sync + 'static>(
+async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
-    store: S,
+    store: Arc<S>,
+    vault: (PathBuf, (u64, u64)),
+    abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
     let mut interrupt =
@@ -114,28 +130,58 @@ async fn run<S: IngestionStore + Send + Sync + 'static>(
     let address = listener
         .local_addr()
         .map_err(|_| startup("listen_failed"))?;
+    let launch = luggage_durare::Workflows::launch(
+        vault,
+        store.clone(),
+        luggage_markdown::Markdown,
+        abandoned.clone(),
+        |error| wire::log_failure(Uuid::new_v4(), error),
+    );
+    let workflows = tokio::select! {
+        biased;
+        _ = abandoned.cancelled() => return Err(startup("workflow_abandoned")),
+        _ = term.recv() => return Ok(()),
+        _ = interrupt.recv() => return Ok(()),
+        result = launch => result?,
+    };
     let stop = CancellationToken::new();
-    let tools = Tools::new(store);
+    let scheduler = workflows.start_port();
+    let tools = Tools::new(store, move |job| scheduler.start(job));
     let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
     tokio::pin!(serving);
     tracing::info!(listen = %address, "server_ready");
-    tokio::select! {
-        result = &mut serving => return result.map_err(|_| startup("server_failed")),
-        _ = term.recv() => (),
-        _ = interrupt.recv() => (),
-    }
+    let ended = tokio::select! {
+        biased;
+        _ = abandoned.cancelled() => None,
+        result = &mut serving => Some(result),
+        _ = term.recv() => None,
+        _ = interrupt.recv() => None,
+    };
     stop.cancel();
     #[cfg(test)]
     tracing::info!("test_shutdown_started");
-    match timeout(SHUTDOWN_DEADLINE, finish(serving, &tools)).await {
-        Ok(result) => result.map_err(|_| startup("server_failed")),
-        Err(_) => {
-            tracing::warn!("shutdown_deadline");
-            Ok(())
-        }
+    let (result, ()) = tokio::join!(
+        async {
+            if let Some(result) = ended {
+                return result.map_err(|_| startup("server_failed"));
+            }
+            match timeout(SHUTDOWN_DEADLINE, finish(serving, &tools)).await {
+                Ok(result) => result.map_err(|_| startup("server_failed")),
+                Err(_) => {
+                    tracing::warn!("shutdown_deadline");
+                    Ok(())
+                }
+            }
+        },
+        workflows.shutdown()
+    );
+    if abandoned.is_cancelled() {
+        Err(startup("workflow_abandoned"))
+    } else {
+        result
     }
 }
 
@@ -149,7 +195,7 @@ pub(crate) async fn finish<S: IngestionStore, T>(
     result
 }
 
-fn http<S: IngestionStore + Send + Sync + 'static>(
+fn http<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     token: [u8; 32],
     tools: &Tools<S>,
     stop: CancellationToken,
@@ -175,17 +221,17 @@ fn http<S: IngestionStore + Send + Sync + 'static>(
         mcp,
         stop,
         body_deadline,
-        // A full submission queue must leave room for every status call.
-        small: Arc::new(Semaphore::new(2 * tools::OPERATION_CAPACITY)),
+        // Each operation queue must fit without consuming another's body permits.
+        small: Arc::new(Semaphore::new(SMALL_BODY_CAPACITY as usize)),
         large: Arc::new(Semaphore::new(2)),
     })
 }
 
-fn router<S: IngestionStore + Send + Sync + 'static>(state: Arc<Http<S>>) -> Router {
+fn router<S: IngestionStore + SearchStore + Send + Sync + 'static>(state: Arc<Http<S>>) -> Router {
     Router::new().fallback(dispatch::<S>).with_state(state)
 }
 
-async fn dispatch<S: IngestionStore + Send + Sync + 'static>(
+async fn dispatch<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     State(state): State<Arc<Http<S>>>,
     request: Request,
 ) -> Response {
@@ -205,7 +251,7 @@ async fn dispatch<S: IngestionStore + Send + Sync + 'static>(
 }
 
 /// Errors here mean the request body was not read to completion.
-async fn receive<S: IngestionStore + Send + Sync + 'static>(
+async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     state: &Http<S>,
     mut request: Request,
 ) -> Result<Response, Response> {
@@ -295,7 +341,7 @@ async fn receive<S: IngestionStore + Send + Sync + 'static>(
     }
 }
 
-async fn admitted<S: IngestionStore + Send + Sync + 'static>(
+async fn admitted<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     state: &Http<S>,
     mut parts: Parts,
     correlation: Uuid,
@@ -462,6 +508,7 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
                     .and_then(|id| JobId::new(id.to_owned()));
                 return error;
             }
+            "search" => return wire::failure(ErrorCode::Internal, "search", cause),
             _ => (),
         }
     }
@@ -596,6 +643,16 @@ mod tests {
                 None,
             ),
             (
+                call(
+                    "luggage_search",
+                    json!({"query": "private", "mode": "lexical"}),
+                ),
+                "search",
+                "not_applied",
+                None,
+                None,
+            ),
+            (
                 call("unknown", json!({"job_id": "job", "request_id": "request"})),
                 "http",
                 "not_applied",
@@ -655,7 +712,7 @@ mod tests {
             VaultName::new("work".into()).unwrap(),
         )
         .unwrap();
-        let tools = Tools::new(store);
+        let tools = Tools::new(store, |_| {});
         let token = "upload-timeout";
         let app = router(http(
             Sha256::digest(token).into(),
@@ -730,7 +787,7 @@ mod tests {
         let stop = CancellationToken::new();
         let state = http(
             Sha256::digest("token").into(),
-            &Tools::new(store),
+            &Tools::new(store, |_| {}),
             stop.clone(),
             None,
             Duration::from_millis(10),
@@ -748,7 +805,11 @@ mod tests {
                 .body(body_payload)
                 .unwrap()
         };
-        let _held = state.small.acquire_many(15).await.unwrap();
+        let _held = state
+            .small
+            .acquire_many(SMALL_BODY_CAPACITY - 1)
+            .await
+            .unwrap();
         for outcome in ["released", "body_pool_full", "server_stopping"] {
             let last = state.small.acquire().await.unwrap();
             let body_payload = if outcome == "released" {
@@ -819,11 +880,12 @@ mod tests {
             INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
-            INSERT INTO revisions(source_id, original, hash) SELECT id, x'', zeroblob(32) FROM sources;
+            INSERT INTO revisions(source_id, hash) SELECT id, zeroblob(32) FROM sources;
+            INSERT INTO originals(revision_id, original) SELECT id, x'' FROM revisions;
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
-            let tools = Tools::new(store);
+            let tools = Tools::new(store, |_| {});
             let token = "stalled-receipt-test";
             let state = http(
                 Sha256::digest(token).into(),
@@ -880,8 +942,13 @@ mod tests {
     #[tokio::test]
     async fn stalled_receipts_hold_only_their_pool() {
         let peer = ReceiptPeer::start(Duration::from_secs(120)).await;
-        // Exercise the last slot with a real stalled receipt, without rendering sixteen large receipts.
-        let _other_requests = peer.state.small.acquire_many(15).await.unwrap();
+        // Exercise the last slot with one real stalled receipt.
+        let _other_requests = peer
+            .state
+            .small
+            .acquire_many(SMALL_BODY_CAPACITY - 1)
+            .await
+            .unwrap();
         let stalled = peer.query("large", 0).await;
         assert_eq!(stalled.status(), 200);
         assert_eq!(peer.query("absent", 0).await.status(), 503);
@@ -893,10 +960,13 @@ mod tests {
         let peer = ReceiptPeer::start(Duration::from_secs(2)).await;
         let stalled = peer.query("large", 0).await;
         assert_eq!(stalled.status(), 200);
-        let _all = timeout(Duration::from_secs(30), peer.state.small.acquire_many(16))
-            .await
-            .expect("write deadline did not release stalled receipt")
-            .unwrap();
+        let _all = timeout(
+            Duration::from_secs(30),
+            peer.state.small.acquire_many(SMALL_BODY_CAPACITY),
+        )
+        .await
+        .expect("write deadline did not release stalled receipt")
+        .unwrap();
         assert!(stalled.bytes().await.is_err(), "receipt was not cut off");
     }
 }

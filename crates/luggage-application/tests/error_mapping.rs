@@ -102,12 +102,14 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         ),
     ] {
         let request = RequestId::new("request-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure))
-            .submit(
-                request.clone(),
-                vec![(SourceKey::new("s".into()).unwrap(), "é".as_bytes().to_vec())],
-            )
-            .unwrap_err();
+        let error = Ingestion::new(FailingStore(failure), |_: &JobId| {
+            panic!("unaccepted job started")
+        })
+        .submit(
+            request.clone(),
+            vec![(SourceKey::new("s".into()).unwrap(), "é".as_bytes().to_vec())],
+        )
+        .unwrap_err();
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation, "ingest");
         assert_eq!(error.cause, cause);
@@ -116,9 +118,11 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.request_id, Some(request));
         assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         let job = JobId::new("job-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure))
-            .job(job.clone())
-            .unwrap_err();
+        let error = Ingestion::new(FailingStore(failure), |_: &JobId| {
+            panic!("unaccepted job started")
+        })
+        .job(job.clone())
+        .unwrap_err();
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation, "job");
         assert_eq!(error.cause, cause);
@@ -136,10 +140,18 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
 
 #[test]
 fn invalid_source_sets_never_reach_the_store() {
-    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other));
+    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), |_: &JobId| {
+        panic!("invalid job started")
+    });
     let key = SourceKey::new("same".into()).unwrap();
     for (sources, cause) in [
         (vec![], "empty_sources"),
+        (
+            (0..=luggage_application::MAX_JOB_SOURCES)
+                .map(|i| (SourceKey::new(i.to_string()).unwrap(), vec![]))
+                .collect(),
+            "too_many_sources",
+        ),
         (
             vec![(key.clone(), vec![]), (key, vec![1])],
             "duplicate_source",
@@ -150,6 +162,7 @@ fn invalid_source_sets_never_reach_the_store() {
             .unwrap_err();
         assert_eq!(error.code.as_str(), "invalid_request");
         assert_eq!(error.cause, cause);
+        assert_eq!(error.retryability, Retryability::Permanent);
         assert_eq!(error.effect, EffectStatus::NotApplied);
     }
 }

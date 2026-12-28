@@ -69,7 +69,7 @@ impl Fixture {
             }
         });
         let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(32);
         let address = loop {
             let line = match logs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => line,
@@ -113,6 +113,20 @@ pub fn job_at(url: &str, id: &str, json: bool) -> Output {
 }
 
 pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
+    client(url, "job", id, json, token)
+}
+
+pub fn search(port: u16, query: &str, token: &str) -> Output {
+    client(
+        &format!("http://127.0.0.1:{port}/mcp"),
+        "search",
+        query,
+        true,
+        token,
+    )
+}
+
+fn client(url: &str, operation: &str, input: &str, json: bool, token: &str) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.toml");
     fs::write(
@@ -122,7 +136,7 @@ pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
     .unwrap();
     let mut command = Command::new(BINARY);
     command
-        .args(["job", id, "--config"])
+        .args([operation, input, "--config"])
         .arg(config)
         .env("LUGGAGE_TEST_TOKEN", token);
     if json {
@@ -210,6 +224,21 @@ impl Server {
         )
         .json()
         .unwrap()
+    }
+
+    /// Polls the job until its sources are searchable.
+    pub fn ready(&self, job_id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let reply = self.tool("luggage_job", json!({"job_id": job_id}));
+            let status = &reply["result"]["structuredContent"];
+            match status["lexical"].as_str() {
+                Some("ready") => return status.clone(),
+                Some("pending") => assert!(Instant::now() < deadline, "{reply}"),
+                _ => panic!("{reply}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn signal_term(&self) {

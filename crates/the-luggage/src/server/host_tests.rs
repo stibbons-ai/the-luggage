@@ -10,7 +10,7 @@ use std::{
 };
 
 use luggage_application::{PreparedSource, StoreError};
-use luggage_domain::{AcceptedJob, VaultName};
+use luggage_domain::{AcceptedJob, Memory, RevisionId, SearchQuery, SearchResult, VaultName};
 use rusqlite::Connection;
 
 use super::*;
@@ -18,13 +18,34 @@ use super::*;
 #[path = "../../tests/support/run.rs"]
 mod child_process;
 
+#[path = "host_workflows.rs"]
+mod workflows;
+
 const CHILD_VAULT: &str = "LUGGAGE_HOST_TEST_VAULT";
+const CHILD_CLEAN: &str = "LUGGAGE_HOST_TEST_CLEAN";
+const CHILD_DIAGNOSTIC: &str = "LUGGAGE_HOST_TEST_DIAGNOSTIC";
 const TOKEN: &str = "test-host-token";
 const MARKER: &str = "private-panic-payload";
 
 enum Fault {
+    Clean,
     Panic,
     Stall,
+    Committed,
+    ExtractionHold,
+    ExtractionCommitted,
+    SearchHold,
+    SearchInterrupts(std::sync::atomic::AtomicUsize),
+    EngineDiagnostic,
+    Startup,
+    Reconcile,
+    ReconciliationPanic,
+    ExtractionFailures(std::sync::Barrier, std::sync::atomic::AtomicBool),
+}
+
+fn hold(message: &'static str) {
+    tracing::info!("{message}");
+    std::io::stdin().read_exact(&mut [0]).unwrap();
 }
 
 struct FaultStore(SqliteStore, Fault);
@@ -39,13 +60,20 @@ impl IngestionStore for FaultStore {
         if request.as_str() == "fault" {
             match self.1 {
                 Fault::Panic => panic!("{MARKER}"),
-                Fault::Stall => {
-                    tracing::info!("test_store_entered");
-                    std::io::stdin().read_exact(&mut [0]).unwrap();
+                Fault::Stall => hold("test_store_entered"),
+                Fault::EngineDiagnostic => {
+                    hold("test_diagnostic_entered");
+                    let message = std::env::var(CHILD_DIAGNOSTIC).unwrap();
+                    tracing::error!(target: "durare::engine", details = MARKER, "{message}");
                 }
+                _ => (),
             }
         }
-        self.0.submit(request, job, sources)
+        let accepted = self.0.submit(request, job, sources)?;
+        if matches!(self.1, Fault::Committed) {
+            hold("test_vault_committed");
+        }
+        Ok(accepted)
     }
 
     fn job(&self, job: &JobId) -> Result<AcceptedJob, StoreError> {
@@ -54,6 +82,83 @@ impl IngestionStore for FaultStore {
             std::io::stdin().read_exact(&mut [0]).unwrap();
         }
         self.0.job(job)
+    }
+}
+
+impl ExtractionStore for FaultStore {
+    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+        if matches!(self.1, Fault::Reconcile) {
+            hold("test_reconciliation_entered");
+        }
+        self.0.unfinished_jobs()
+    }
+
+    fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
+        self.0.job_revisions(job)
+    }
+
+    fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
+        if matches!(self.1, Fault::ReconciliationPanic) {
+            panic!("{MARKER}");
+        }
+        self.0.revision_is_pending(id)
+    }
+
+    fn pending_original(&self, id: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
+        if matches!(self.1, Fault::ExtractionHold) && id.get() == 2 {
+            hold("test_extraction_entered");
+        }
+        if let Fault::ExtractionFailures(barrier, _) = &self.1 {
+            barrier.wait();
+            return Ok(Some(vec![0xff]));
+        }
+        self.0.pending_original(id)
+    }
+
+    fn complete_revision(&self, id: RevisionId, memories: &[Memory<'_>]) -> Result<(), StoreError> {
+        self.0.complete_revision(id, memories)?;
+        if matches!(self.1, Fault::ExtractionCommitted) && id.get() == 1 {
+            hold("test_extraction_committed");
+        }
+        Ok(())
+    }
+
+    fn fail_revision(&self, id: RevisionId) -> Result<(), StoreError> {
+        if let Fault::ExtractionFailures(_, failed) = &self.1
+            && id.get() == 1
+            && !failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(StoreError::extract(luggage_application::StoreFailure::Full));
+        }
+        self.0.fail_revision(id)
+    }
+}
+
+impl SearchStore for FaultStore {
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
+        if matches!(self.1, Fault::SearchHold) {
+            hold("test_search_entered");
+        }
+        let deadline = match &self.1 {
+            Fault::SearchInterrupts(remaining)
+                if remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |count| count.checked_sub(1),
+                    )
+                    .is_ok() =>
+            {
+                let now = Instant::now();
+                assert!(
+                    deadline <= now + Duration::from_secs(10),
+                    "search deadline exceeds the tool's 10 s budget"
+                );
+                now
+            }
+            _ => deadline,
+        };
+        self.0.search(query, deadline)
     }
 }
 
@@ -69,28 +174,51 @@ impl Host {
     // Re-exec the current test: the child owns the global hook and signal handlers.
     fn start(case: &str, path: &Path, fault: Fault) -> Option<Self> {
         if let Some(path) = std::env::var_os(CHILD_VAULT) {
-            let _log = logging::init();
+            let abandoned = CancellationToken::new();
+            let _log = logging::init(abandoned.clone());
+            let path = PathBuf::from(path);
             let (store, _) =
-                SqliteStore::open(&PathBuf::from(path), VaultName::new("work".into()).unwrap())
-                    .unwrap();
-            host(
+                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let fault = if std::env::var_os(CHILD_CLEAN).is_some() {
+                Fault::Clean
+            } else {
+                fault
+            };
+            if matches!(fault, Fault::Startup) {
+                hold("test_vault_verified");
+            }
+            let (path, identity) = store.location();
+            let vault = (path.to_owned(), identity);
+            if let Err(error) = host(
                 "127.0.0.1:0".parse().unwrap(),
                 None,
                 Sha256::digest(TOKEN).into(),
                 FaultStore(store, fault),
-            )
-            .unwrap();
+                vault,
+                abandoned,
+            ) {
+                wire::log_failure(Uuid::new_v4(), &error);
+                drop(_log);
+                std::process::exit(1);
+            }
             return None;
         }
+        let mut host = Self::spawn(case, path, |_| ());
+        host.await_ready();
+        Some(host)
+    }
+
+    fn spawn(case: &str, path: &Path, configure: impl FnOnce(&mut Command)) -> Self {
         let stdout = tempfile::NamedTempFile::new().unwrap();
-        let mut child = child_process::spawn(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", case, "--nocapture"])
-                .env(CHILD_VAULT, path)
-                .stdin(Stdio::piped())
-                .stdout(stdout.reopen().unwrap())
-                .stderr(Stdio::piped()),
-        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", case, "--nocapture"])
+            .env(CHILD_VAULT, path)
+            .stdin(Stdio::piped())
+            .stdout(stdout.reopen().unwrap())
+            .stderr(Stdio::piped());
+        configure(&mut command);
+        let mut child = child_process::spawn(&mut command);
         let stderr = child.stderr.take().unwrap();
         let (send, logs) = mpsc::channel();
         thread::spawn(move || {
@@ -100,31 +228,40 @@ impl Host {
                 }
             }
         });
-        let mut host = Self {
+        Self {
             child,
             address: "127.0.0.1:0".parse().unwrap(),
             logs,
             seen: Vec::new(),
             stdout,
-        };
-        host.address = host.event("server_ready")["listen"]
+        }
+    }
+
+    fn await_ready(&mut self) {
+        self.address = self.event("server_ready")["listen"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        Some(host)
     }
 
     fn event(&mut self, message: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.event_matching(&[message])
+    }
+
+    fn event_matching(&mut self, messages: &[&str]) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(32);
         loop {
             let line = self
                 .logs
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("missing {message}: {error}; {:?}", self.seen));
+                .unwrap_or_else(|error| panic!("missing {messages:?}: {error}; {:?}", self.seen));
             let fields = serde_json::from_str::<Value>(&line).unwrap_or_default()["fields"].take();
             self.seen.push(line);
-            if fields["message"] == message {
+            if fields["message"]
+                .as_str()
+                .is_some_and(|message| messages.contains(&message))
+            {
                 return fields;
             }
         }
@@ -253,6 +390,30 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
     for absent in ["request_id", "job_id", "job_id_sha256"] {
         assert!(failures[0].get(absent).is_none(), "{stderr}");
     }
+}
+
+#[test]
+fn held_search_leaves_status_and_ingestion_responsive() {
+    let case = "server::host_tests::held_search_leaves_status_and_ingestion_responsive";
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(case, &dir.path().join("vault"), Fault::SearchHold) else {
+        return;
+    };
+    let accepted = receipt(host.submit("seed"));
+    let job = &accepted["job_id"];
+    let search = host.tool(
+        "luggage_search",
+        json!({"query": "original", "mode": "lexical"}),
+    );
+    host.event("test_search_entered");
+    assert_eq!(
+        receipt(host.tool("luggage_job", json!({"job_id": job})))["state"],
+        "accepted"
+    );
+    assert_eq!(receipt(host.submit("overlap"))["state"], "accepted");
+    host.release();
+    assert!(receipt(search)["hits"].is_array());
+    host.terminate(Duration::from_secs(3));
 }
 
 #[test]
@@ -398,7 +559,7 @@ fn disconnect_cancels_waiter_but_preserves_dispatched_write() {
     let db = Connection::open(path).unwrap();
     let (id, original): (String, Vec<u8>) = db
         .query_row(
-            "SELECT request_id, original FROM jobs CROSS JOIN revisions",
+            "SELECT request_id, original FROM jobs CROSS JOIN originals",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

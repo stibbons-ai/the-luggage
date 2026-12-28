@@ -25,12 +25,12 @@ struct ClientFile {
 }
 
 impl ClientConfig {
-    pub fn load(path: Option<PathBuf>) -> Result<Self, DomainError> {
-        let file: ClientFile = read_config(path, "client.toml", "job")?;
+    pub fn load(path: Option<PathBuf>, operation: &'static str) -> Result<Self, DomainError> {
+        let file: ClientFile = read_config(path, "client.toml", operation)?;
         let url = file
             .url
             .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}/mcp"));
-        let invalid = || config_error("job", "invalid_loopback_url");
+        let invalid = || config_error(operation, "invalid_loopback_url");
         let url = reqwest::Url::parse(&url).map_err(|_| invalid())?;
         let loopback = url.host_str().is_some_and(|host| {
             host == "localhost"
@@ -47,7 +47,11 @@ impl ClientConfig {
         {
             return Err(invalid());
         }
-        let token = load_token(file.token_file.as_deref(), file.token_env.as_deref(), "job")?;
+        let token = load_token(
+            file.token_file.as_deref(),
+            file.token_env.as_deref(),
+            operation,
+        )?;
         Ok(Self { url, token })
     }
 }
@@ -206,7 +210,7 @@ mod tests {
         assert_eq!(config.token, "secret-file-value");
         let client_path = dir.path().join("client.toml");
         fs::write(&client_path, &token_file).unwrap();
-        let client = ClientConfig::load(Some(client_path)).ok().unwrap();
+        let client = ClientConfig::load(Some(client_path), "job").ok().unwrap();
         assert_eq!(client.url.as_str(), "http://127.0.0.1:7414/mcp");
         let inline = parse("token='never-echo-inline-secret'").err().unwrap();
         assert_eq!(inline.cause, "invalid_config");

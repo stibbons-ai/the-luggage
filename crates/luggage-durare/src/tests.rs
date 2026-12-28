@@ -1,0 +1,1019 @@
+use std::fs;
+
+use luggage_application::{Ingestion, IngestionStore, SearchStore, StoreFailure};
+use luggage_domain::{LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName};
+use luggage_markdown::Markdown;
+use luggage_sqlite::SqliteStore;
+
+use super::*;
+
+fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
+    let (path, identity) = store.location();
+    (path.to_owned(), identity)
+}
+
+#[tokio::test]
+async fn pool_rejects_replaced_vault_on_new_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 2).await.unwrap();
+    let mut held = pool.acquire().await.unwrap();
+    let mut later = pool.acquire().await.unwrap();
+    for connection in [&mut held, &mut later] {
+        for (pragma, expected) in [
+            ("synchronous", 2),
+            ("fullfsync", 1),
+            ("foreign_keys", 1),
+            ("busy_timeout", 7000),
+        ] {
+            let actual: i64 = sqlx::query_scalar(&format!("PRAGMA {pragma}"))
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+    later.close().await.unwrap();
+
+    let wal = dir.path().join("vault-wal");
+    for suffix in ["", "-wal", "-shm"] {
+        fs::rename(
+            dir.path().join(format!("vault{suffix}")),
+            dir.path().join(format!("displaced{suffix}")),
+        )
+        .unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    let mut replacement = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&scratch)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE sentinel(x)")
+        .execute(&mut replacement)
+        .await
+        .unwrap();
+    // Copy before SQLite checkpoints on close; the copies have no open handles.
+    fs::copy(&scratch, &path).unwrap();
+    assert!(fs::copy(dir.path().join("scratch-wal"), &wal).unwrap() > 0);
+    replacement.close().await.unwrap();
+    let main_before = fs::read(&path).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+
+    assert!(matches!(
+        pool.acquire().await,
+        Err(sqlx::Error::PoolTimedOut)
+    ));
+    assert!(
+        fs::read(&path).unwrap() == main_before,
+        "replacement main file changed"
+    );
+    assert!(
+        fs::read(&wal).expect("replacement WAL disappeared") == wal_before,
+        "replacement WAL changed"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn only_two_revisions_extract_at_once() {
+    struct Held {
+        entered: tokio::sync::mpsc::UnboundedSender<u8>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl luggage_application::MemoryExtractor for Held {
+        fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+            self.entered.send(original.as_bytes()[0]).unwrap();
+            let _ = self.release.lock().unwrap().recv();
+            Markdown.extract(original)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (release, permits) = std::sync::mpsc::channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Held {
+            entered,
+            release: Mutex::new(permits),
+        },
+        CancellationToken::new(),
+        |_| (),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("bounded".into()).unwrap(),
+            ["a", "b", "c"]
+                .map(|key| (SourceKey::new(key.into()).unwrap(), key.as_bytes().to_vec()))
+                .into(),
+        )
+        .unwrap();
+
+    let mut seen = [0; 3];
+    for arrival in &mut seen[..2] {
+        *arrival = timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let premature = timeout(Duration::from_secs(1), arrivals.recv()).await;
+    assert!(
+        premature.is_err(),
+        "third extraction entered before release: {premature:?}"
+    );
+    release.send(()).unwrap();
+    seen[2] = timeout(Duration::from_secs(5), arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, *b"abc");
+    drop(release);
+    assert_eq!(readiness(&store, &job.job_id).await, LexicalState::Ready);
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopped_native_dispatch_signals_abandonment() {
+    let run = scripted(b"text", vec![], vec![], vec![]).await;
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    run.workflows.start.0.engine.deactivate();
+    timeout(Duration::from_secs(1), run.abandoned.cancelled())
+        .await
+        .unwrap();
+    run.workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn panicked_start_signals_abandonment() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let vault = location(&store);
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(vault, Arc::new(store), Markdown, abandoned.clone(), |_| {
+        panic!("start callback panic")
+    })
+    .await
+    .unwrap();
+    let mut db = sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_start BEFORE INSERT ON workflow_status
+        BEGIN SELECT RAISE(ABORT, 'start rejected'); END",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    workflows
+        .start_port()
+        .start(&JobId::new("panic".into()).unwrap());
+    timeout(Duration::from_secs(2), abandoned.cancelled())
+        .await
+        .unwrap();
+    workflows.shutdown().await;
+}
+
+async fn readiness(store: &SqliteStore, id: &JobId) -> LexicalState {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let lexical = store.job(id).unwrap().lexical();
+            if lexical != LexicalState::Pending {
+                return lexical;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("accepted work remained pending")
+}
+
+async fn seed_engine(pool: &SqlitePool) -> (DurableEngine, Arc<SqliteProvider>) {
+    let provider = Arc::new(SqliteProvider::from_pool(pool.clone()));
+    let mut builder = DurableEngine::builder(provider.clone());
+    builder
+        .app_version(VERSION)
+        .executor_id(EXECUTOR)
+        .register(JOBS, |_, _: String| async { Ok(()) })
+        .register(REVISIONS, |_, _: i64| async { Ok(()) });
+    for name in [JOBS, REVISIONS] {
+        builder.register_queue(WorkflowQueue::new(name));
+    }
+    (builder.build().await.unwrap(), provider)
+}
+
+async fn recovered(parent_state: Option<&str>, revision_state: Option<&str>) {
+    seeded_recovery(parent_state, revision_state, None, None).await;
+}
+
+async fn seeded_recovery(
+    parent_state: Option<&str>,
+    revision_state: Option<&str>,
+    mutate: Option<&str>,
+    reject: Option<(&str, bool)>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = Arc::new(store);
+    let job = Ingestion::new(store.clone(), |_: &JobId| ())
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(
+                SourceKey::new("note".into()).unwrap(),
+                b"# Title\nDurable needle\n".to_vec(),
+            )],
+        )
+        .unwrap()
+        .job_id;
+    let revision = store.job_revisions(&job).unwrap()[0];
+    if parent_state.is_some() || revision_state.is_some() {
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        let (seed, provider) = seed_engine(&pool).await;
+        for (state, queue, options) in [
+            (parent_state, JOBS, job_options(&job)),
+            (revision_state, REVISIONS, revision_options(revision)),
+        ] {
+            if let Some(state) = state {
+                let id = options.workflow_id.clone().unwrap();
+                // The seeded row is queued but no fixture runner is launched.
+                if queue == JOBS {
+                    seed.start::<_, ()>(queue, job.as_str(), options)
+                        .await
+                        .unwrap();
+                } else {
+                    seed.start::<_, ()>(queue, revision.get(), options)
+                        .await
+                        .unwrap();
+                }
+                // Terminal transitions normally require a claim; seed state without a runner.
+                assert_eq!(
+                    sqlx::query("UPDATE workflow_status SET status=? WHERE workflow_uuid=?")
+                        .bind(state)
+                        .bind(&id)
+                        .execute(&pool)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                    1
+                );
+                assert_eq!(
+                    provider
+                        .get_workflow_status(&id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    state
+                );
+            }
+        }
+        if let Some(sql) = mutate {
+            assert_eq!(
+                sqlx::query(sql)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+        }
+        pool.close().await;
+    }
+    let abandoned = CancellationToken::new();
+    let launch = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        abandoned.clone(),
+        |e| panic!("{e}"),
+    )
+    .await;
+    if let Some((cause, child)) = reject {
+        let error = launch.err().expect("incompatible row launched");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.job_id.as_ref(), Some(&job));
+        assert_eq!(error.revision_id, child.then_some(revision));
+        return;
+    }
+    let workflows = launch.unwrap();
+    assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
+    let found = store
+        .search(
+            &SearchQuery::new("needle".into()).unwrap(),
+            std::time::Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].excerpt, "# Title\nDurable needle\n");
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let parent = job_options(&job).workflow_id.unwrap();
+    let child = revision_options(revision).workflow_id.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let checkpoints: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM operation_outputs o
+                 JOIN workflow_status w ON w.workflow_uuid=o.workflow_uuid AND w.status='SUCCESS'
+                 WHERE (o.workflow_uuid=? AND o.child_workflow_id=?) OR
+                       (o.workflow_uuid=? AND o.function_name='extract-revision')",
+            )
+            .bind(&parent)
+            .bind(&child)
+            .bind(&child)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if checkpoints == 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent fan-out and extraction did not reach native SUCCESS with checkpoints");
+    pool.close().await;
+    workflows.shutdown().await;
+    assert!(!abandoned.is_cancelled());
+}
+
+#[tokio::test]
+async fn starts_job_missing_after_acceptance() {
+    recovered(None, None).await;
+}
+
+#[tokio::test]
+async fn replaces_error_job() {
+    recovered(Some(STATUS_ERROR), None).await;
+}
+
+#[tokio::test]
+async fn replaces_error_revision() {
+    recovered(None, Some(STATUS_ERROR)).await;
+}
+
+#[tokio::test]
+async fn resumes_parked_revision() {
+    recovered(None, Some(STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED)).await;
+}
+
+#[tokio::test]
+async fn replaces_successful_job_with_missing_pending_child() {
+    recovered(Some(STATUS_SUCCESS), None).await;
+}
+
+#[tokio::test]
+async fn replaces_successful_child_with_pending_vault_effect() {
+    recovered(Some(STATUS_SUCCESS), Some(STATUS_SUCCESS)).await;
+}
+
+#[tokio::test]
+async fn restarts_missing_child_despite_parent_start_checkpoint() {
+    let run = scripted(b"needle", vec![], vec![], vec![]).await;
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    let (path, identity) = location(&run.store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM operation_outputs o
+             JOIN workflow_status parent ON parent.workflow_uuid=o.workflow_uuid
+             JOIN workflow_status child ON child.workflow_uuid=o.child_workflow_id
+             WHERE parent.status='SUCCESS' AND child.status='SUCCESS')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent did not checkpoint the child start");
+    run.workflows.shutdown().await;
+    // Lose the child after repair deleted it but before repair could restart it.
+    for sql in [
+        "UPDATE workflow_status SET status='CANCELLED' WHERE name='jobs'",
+        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%'",
+        "DELETE FROM workflow_status WHERE name='extraction'",
+        "UPDATE sources SET active_revision_id=NULL",
+        "INSERT INTO memory_fts(memory_fts, rowid, body) SELECT 'delete', id, body FROM memories",
+        "DELETE FROM memories",
+        "UPDATE revisions SET lexical='pending'",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let next = Workflows::launch(
+        location(&run.store),
+        run.store.clone(),
+        Markdown,
+        run.abandoned.clone(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    let found = run
+        .store
+        .search(
+            &SearchQuery::new("needle".into()).unwrap(),
+            std::time::Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].excerpt, "needle");
+    next.shutdown().await;
+    assert!(!run.abandoned.is_cancelled());
+}
+
+#[tokio::test]
+async fn resumes_cancelled_revision() {
+    recovered(None, Some(STATUS_CANCELLED)).await;
+}
+
+#[tokio::test]
+async fn resumes_revision_between_native_resume_and_enqueue() {
+    for sql in [
+        "UPDATE workflow_status SET executor_id='', queue_name=NULL WHERE name='extraction'",
+        "UPDATE workflow_status SET executor_id='local', queue_name=NULL WHERE name='extraction'",
+    ] {
+        seeded_recovery(None, Some(STATUS_PENDING), Some(sql), None).await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_incompatible_workflow_name_or_version() {
+    for sql in [
+        "UPDATE workflow_status SET name='other' WHERE name='jobs'",
+        "UPDATE workflow_status SET application_version='other' WHERE name='jobs'",
+    ] {
+        seeded_recovery(
+            Some(STATUS_ENQUEUED),
+            None,
+            Some(sql),
+            Some(("workflow_identity_incompatible", false)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_incompatible_revision_workflow_state() {
+    seeded_recovery(
+        None,
+        Some(STATUS_ENQUEUED),
+        Some("UPDATE workflow_status SET status='INCOMPATIBLE' WHERE name='extraction'"),
+        Some(("workflow_state_incompatible", true)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn full_disk_does_not_leave_future_commits_in_a_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (path, identity) = location(&store);
+    drop(store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    sqlx::query("CREATE TABLE original(id INTEGER PRIMARY KEY, body BLOB)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query(&format!("PRAGMA max_page_count={pages}"))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    {
+        use sqlx::Connection;
+        let mut tx = connection.begin().await.unwrap();
+        let full = sqlx::query("INSERT INTO original VALUES (1, zeroblob(1048576))")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            full.as_database_error().unwrap().code().as_deref(),
+            Some("13")
+        );
+        assert!(tx.rollback().await.is_err(), "SQLite already rolled back");
+    }
+    drop(connection);
+    for id in [1, 1, 2] {
+        let mut tx = pool.begin().await.unwrap();
+        if sqlx::query("INSERT INTO original VALUES (?, NULL)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+    }
+    pool.close().await;
+    let reopened = open_pool(&path, identity, 1).await.unwrap();
+    let saved: Vec<i64> = sqlx::query_scalar("SELECT id FROM original ORDER BY id")
+        .fetch_all(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(saved, [1, 2]);
+}
+
+/// Fails store calls in the scripted order, then behaves like the real vault.
+struct Faulty {
+    inner: Arc<SqliteStore>,
+    revisions: Mutex<Vec<StoreFailure>>,
+    complete: Mutex<Vec<StoreFailure>>,
+    fail: Mutex<Vec<StoreFailure>>,
+    scans: std::sync::atomic::AtomicUsize,
+    scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    member_delay: Duration,
+}
+
+impl Faulty {
+    fn new(inner: Arc<SqliteStore>) -> Self {
+        Self {
+            inner,
+            revisions: Mutex::default(),
+            complete: Mutex::default(),
+            fail: Mutex::default(),
+            scans: std::sync::atomic::AtomicUsize::new(0),
+            scan_gate: None,
+            member_gate: None,
+            member_delay: Duration::ZERO,
+        }
+    }
+
+    fn scans(&self) -> usize {
+        self.scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[tokio::test]
+async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = Arc::new(store);
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let (engine, provider) = seed_engine(&pool).await;
+    let (release, gate) = std::sync::mpsc::channel();
+    let blocked = Arc::new(Faulty {
+        scan_gate: Some(Mutex::new(gate)),
+        ..Faulty::new(store.clone())
+    });
+    let started = std::time::Instant::now();
+    let error = reconcile(&engine, &provider, &blocked, Duration::from_millis(120))
+        .await
+        .unwrap_err();
+    release.send(()).unwrap();
+    assert_eq!(blocked.scans(), 1);
+    assert_eq!(error.cause, "workflow_startup_deadline");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let ingestion = Ingestion::new(store.clone(), |_: &JobId| ());
+    let jobs = (0..5)
+        .map(|i| {
+            ingestion
+                .submit(
+                    RequestId::new(format!("backlog-{i}")).unwrap(),
+                    vec![(
+                        SourceKey::new(format!("note-{i}")).unwrap(),
+                        b"needle".to_vec(),
+                    )],
+                )
+                .unwrap()
+                .job_id
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(store.unfinished_jobs().unwrap(), jobs);
+    let failed = Arc::new(Faulty {
+        revisions: Mutex::new(vec![StoreFailure::Corrupt]),
+        ..Faulty::new(store.clone())
+    });
+    let error = reconcile(&engine, &provider, &failed, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.operation, error.cause),
+        ("extract", "storage_corrupt")
+    );
+    assert_eq!(error.job_id.as_ref(), jobs.first());
+    assert_eq!(error.revision_id, None);
+    let (release, gate) = std::sync::mpsc::channel();
+    let blocked = Arc::new(Faulty {
+        member_gate: Some(Mutex::new(gate)),
+        ..Faulty::new(store.clone())
+    });
+    let error = reconcile(&engine, &provider, &blocked, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.cause, "workflow_startup_deadline");
+    assert_eq!(error.job_id.as_ref(), jobs.first());
+    drop(release);
+
+    let delayed = Arc::new(Faulty {
+        member_delay: Duration::from_millis(125),
+        ..Faulty::new(store)
+    });
+    let deadline = Duration::from_millis(500);
+    let started = std::time::Instant::now();
+    reconcile(&engine, &provider, &delayed, deadline)
+        .await
+        .unwrap();
+    assert!(started.elapsed() > deadline);
+    let id = job_options(jobs.last().unwrap()).workflow_id.unwrap();
+    assert_eq!(
+        provider
+            .get_workflow_status(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_ENQUEUED
+    );
+}
+
+fn next(script: &Mutex<Vec<StoreFailure>>) -> Result<(), StoreError> {
+    match script.lock().unwrap().pop() {
+        Some(failure) => Err(StoreError::extract(failure)),
+        None => Ok(()),
+    }
+}
+
+impl ExtractionStore for Faulty {
+    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(gate) = &self.scan_gate {
+            let _ = gate.lock().unwrap().recv();
+        }
+        self.inner.unfinished_jobs()
+    }
+    fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
+        if let Some(gate) = &self.member_gate {
+            let _ = gate.lock().unwrap().recv();
+        }
+        if !self.member_delay.is_zero() {
+            std::thread::sleep(self.member_delay);
+        }
+        next(&self.revisions)?;
+        self.inner.job_revisions(job)
+    }
+    fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
+        self.inner.revision_is_pending(id)
+    }
+    fn pending_original(&self, id: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.pending_original(id)
+    }
+    fn complete_revision(&self, id: RevisionId, memories: &[Memory<'_>]) -> Result<(), StoreError> {
+        next(&self.complete)?;
+        self.inner.complete_revision(id, memories)
+    }
+    fn fail_revision(&self, id: RevisionId) -> Result<(), StoreError> {
+        next(&self.fail)?;
+        self.inner.fail_revision(id)
+    }
+}
+
+struct Run {
+    _root: tempfile::TempDir,
+    store: Arc<SqliteStore>,
+    faulty: Arc<Faulty>,
+    job: JobId,
+    workflows: Workflows,
+    abandoned: CancellationToken,
+    causes: Arc<Mutex<Vec<&'static str>>>,
+}
+
+async fn scripted(
+    content: &[u8],
+    revisions: Vec<StoreFailure>,
+    complete: Vec<StoreFailure>,
+    fail: Vec<StoreFailure>,
+) -> Run {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (inner, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = Arc::new(inner);
+    let faulty = Arc::new(Faulty {
+        revisions: Mutex::new(revisions),
+        complete: Mutex::new(complete),
+        fail: Mutex::new(fail),
+        ..Faulty::new(store.clone())
+    });
+    let causes = Arc::new(Mutex::new(Vec::new()));
+    let abandoned = CancellationToken::new();
+    let seen = causes.clone();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty.clone(),
+        Markdown,
+        abandoned.clone(),
+        move |e| seen.lock().unwrap().push(e.cause),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), content.to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    Run {
+        _root: root,
+        store,
+        faulty,
+        job,
+        workflows,
+        abandoned,
+        causes,
+    }
+}
+
+#[tokio::test]
+async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        abandoned.clone(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON operation_outputs
+        WHEN NEW.function_name='extract-revision' BEGIN SELECT RAISE(ABORT, 'test rejection'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("recover-checkpoint".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
+    let wait_for = |condition: &'static str| {
+        let pool = &pool;
+        let abandoned = &abandoned;
+        async move {
+            let query = format!(
+                "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE name='extraction' AND {condition})"
+            );
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = abandoned.cancelled() => panic!("engine abandoned after a checkpoint error"),
+                        found = sqlx::query_scalar::<_, bool>(&query).fetch_one(pool) => {
+                            if found.unwrap() { break; }
+                        }
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("workflow never reached {condition}"));
+        }
+    };
+    wait_for("recovery_attempts > 1").await;
+    sqlx::query("DROP TRIGGER reject_checkpoint")
+        .execute(&pool)
+        .await
+        .unwrap();
+    wait_for("status='SUCCESS'").await;
+    assert!(!abandoned.is_cancelled());
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn transient_failures_retry_and_log_each_cause_once() {
+    use StoreFailure::{Busy, Full};
+    let run = scripted(b"text", vec![Busy], vec![Busy, Full, Full, Full], vec![]).await;
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    let unsignalled = Ingestion::new(run.store.clone(), |_: &JobId| ())
+        .submit(
+            RequestId::new("unsignalled".into()).unwrap(),
+            vec![(SourceKey::new("second".into()).unwrap(), b"second".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    // Let idle native queue polls run after the retried submission.
+    sleep(Duration::from_millis(350)).await;
+    run.workflows.shutdown().await;
+    assert_eq!(run.faulty.scans(), 1);
+    assert_eq!(
+        *run.causes.lock().unwrap(),
+        ["storage_busy", "storage_full", "storage_busy"]
+    );
+    assert!(!run.abandoned.is_cancelled());
+    assert_eq!(
+        run.store.job(&unsignalled).unwrap().lexical(),
+        LexicalState::Pending
+    );
+    let restarted = Workflows::launch(
+        location(&run.store),
+        run.faulty.clone(),
+        Markdown,
+        run.abandoned.clone(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        readiness(&run.store, &unsignalled).await,
+        LexicalState::Ready
+    );
+    restarted.shutdown().await;
+    assert_eq!(run.faulty.scans(), 2);
+    assert!(!run.abandoned.is_cancelled());
+}
+
+#[tokio::test]
+async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
+    let run = scripted(&[0xff], vec![], vec![], vec![StoreFailure::Full]).await;
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Failed);
+    run.workflows.shutdown().await;
+    assert_eq!(
+        *run.causes.lock().unwrap(),
+        ["invalid_original_utf8", "storage_full"]
+    );
+    assert!(!run.abandoned.is_cancelled());
+}
+
+#[tokio::test]
+async fn background_failures_are_attributed_once_to_their_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = Arc::new(store);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let faulty = Arc::new(Faulty {
+        revisions: Mutex::new(vec![StoreFailure::Corrupt]),
+        ..Faulty::new(store.clone())
+    });
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        Markdown,
+        abandoned.clone(),
+        move |error| {
+            log.lock().unwrap().push((
+                error.cause,
+                error.operation,
+                error.retryability,
+                error.effect,
+                error.job_id.clone(),
+            ));
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"text".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), abandoned.cancelled())
+        .await
+        .unwrap();
+
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE test_attempts (n INTEGER NOT NULL);
+         INSERT INTO test_attempts VALUES (0);
+         CREATE TRIGGER reject_start BEFORE INSERT ON workflow_status
+         BEGIN
+             UPDATE test_attempts SET n = n + 1;
+             SELECT RAISE(FAIL, 'start rejected');
+         END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other = JobId::new("other".into()).unwrap();
+    workflows.start_port().start(&other);
+    // RAISE(FAIL) preserves the counter even though the workflow insert fails.
+    timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, i64>("SELECT n FROM test_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            < 3
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("start did not make three attempts");
+    workflows.shutdown().await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "storage_corrupt",
+                "extract",
+                Retryability::Permanent,
+                EffectStatus::NotApplied,
+                Some(job)
+            ),
+            (
+                "workflow_start_failed",
+                "schedule",
+                Retryability::Retryable,
+                EffectStatus::Unknown,
+                Some(other)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn terminal_workflow_errors_signal_abandonment() {
+    use StoreFailure::Corrupt;
+    for (content, revisions, fail) in [
+        (b"text".as_slice(), vec![Corrupt], vec![]),
+        (&[0xff], vec![], vec![Corrupt]),
+    ] {
+        let run = scripted(content, revisions, vec![], fail).await;
+        timeout(Duration::from_secs(5), run.abandoned.cancelled())
+            .await
+            .expect("a body recorded as ERROR went unnoticed");
+        assert_eq!(
+            run.store.job(&run.job).unwrap().lexical(),
+            LexicalState::Pending
+        );
+        run.workflows.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_endless_retry_and_the_next_launch_finishes() {
+    let run = scripted(b"needle", vec![], vec![StoreFailure::Full; 1000], vec![]).await;
+    timeout(Duration::from_secs(5), async {
+        while run.causes.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let begun = std::time::Instant::now();
+    run.workflows.shutdown().await;
+    assert!(begun.elapsed() < Duration::from_secs(2));
+    assert!(!run.abandoned.is_cancelled(), "a stop is not abandonment");
+    let next = Workflows::launch(
+        location(&run.store),
+        run.store.clone(),
+        Markdown,
+        run.abandoned,
+        |e| panic!("{e}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    next.shutdown().await;
+}

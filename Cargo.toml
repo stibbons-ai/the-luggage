@@ -3,7 +3,8 @@ members = [
     "crates/luggage-domain",
     "crates/luggage-application",
     "crates/luggage-sqlite",
-    "crates/the-luggage",
+    "crates/luggage-markdown",
+    "crates/the-luggage", "crates/luggage-durare",
 ]
 resolver = "3"
 

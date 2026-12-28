@@ -1,9 +1,15 @@
 use std::{fs, path::Path, sync::Barrier, thread, time::SystemTime};
 
-use luggage_application::{Ingestion, IngestionStore};
-use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, SourceKey, VaultName};
+use luggage_application::{Ingestion, IngestionStore, WorkflowStart};
+use luggage_domain::{
+    AcceptedJob, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey, VaultName,
+};
 use luggage_sqlite::SqliteStore;
 use rusqlite::Connection;
+
+fn ingestion(store: SqliteStore) -> Ingestion<SqliteStore, impl WorkflowStart> {
+    Ingestion::new(store, |_: &JobId| {})
+}
 
 fn open(path: &Path) -> SqliteStore {
     SqliteStore::open(path, VaultName::new("work".into()).unwrap())
@@ -11,8 +17,65 @@ fn open(path: &Path) -> SqliteStore {
         .0
 }
 
+#[test]
+fn server_lock_is_exclusive_through_a_symlink_and_released_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let alias = dir.path().join("alias");
+    let first = open(&path);
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(!dir.path().join("vault.lock").exists());
+    let lock = first.lock().unwrap();
+    drop(first);
+    for path in [&path, &alias] {
+        let error = open(path).lock().unwrap_err();
+        assert_eq!(
+            (
+                error.code,
+                error.operation,
+                error.cause,
+                error.retryability,
+                error.effect
+            ),
+            (
+                ErrorCode::StorageFailed,
+                "open_vault",
+                "vault_in_use",
+                Retryability::Retryable,
+                EffectStatus::NotApplied
+            ),
+        );
+    }
+    drop(lock);
+    open(&alias).lock().unwrap();
+}
+
+#[test]
+fn server_lock_file_error_is_not_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("vault"));
+    fs::create_dir(dir.path().join("vault.lock")).unwrap();
+    let error = store.lock().unwrap_err();
+    assert_eq!(
+        (
+            error.code,
+            error.operation,
+            error.cause,
+            error.retryability,
+            error.effect
+        ),
+        (
+            ErrorCode::StorageFailed,
+            "open_vault",
+            "vault_file_io",
+            Retryability::Permanent,
+            EffectStatus::NotApplied
+        ),
+    );
+}
+
 fn submit<S: IngestionStore>(
-    app: &Ingestion<S>,
+    app: &Ingestion<S, impl WorkflowStart>,
     id: &str,
     sources: &[(&str, &[u8])],
 ) -> Result<AcceptedJob, luggage_domain::DomainError> {
@@ -25,7 +88,7 @@ fn submit<S: IngestionStore>(
     )
 }
 
-fn replay_contract<S: IngestionStore>(app: &Ingestion<S>) -> AcceptedJob {
+fn replay_contract<S: IngestionStore>(app: &Ingestion<S, impl WorkflowStart>) -> AcceptedJob {
     let now = || i64::try_from(SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap();
     let before = now();
     let original = submit(app, "req", &[("a", b"abc"), ("b", &[0, 255])]).unwrap();
@@ -64,12 +127,12 @@ fn replay_contract<S: IngestionStore>(app: &Ingestion<S>) -> AcceptedJob {
 fn replay_and_revision_contract_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
-    let original = replay_contract(&Ingestion::new(open(&path)));
-    let app = Ingestion::new(open(&path));
+    let original = replay_contract(&ingestion(open(&path)));
+    let app = ingestion(open(&path));
     assert_eq!(app.job(original.job_id.clone()).unwrap(), original);
     let db = Connection::open(&path).unwrap();
     let revisions = db
-        .prepare("SELECT original, hash FROM revisions ORDER BY source_id")
+        .prepare("SELECT original, hash FROM revisions r JOIN originals o ON o.revision_id=r.id ORDER BY source_id")
         .unwrap()
         .query_map([], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -102,7 +165,7 @@ fn job_sequence(db: &Connection, job: &AcceptedJob) -> i64 {
 fn job_sequence_increases_when_acceptance_times_stall_or_decrease() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER set_time AFTER INSERT ON jobs BEGIN
@@ -142,7 +205,7 @@ fn job_sequence_increases_when_acceptance_times_stall_or_decrease() {
 fn job_sequence_is_not_reused_after_deleting_the_newest_job() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     submit(&app, "first", &[("a", b"abc")]).unwrap();
     let newest = submit(&app, "newest", &[("a", b"abc")]).unwrap();
     drop(app);
@@ -156,7 +219,7 @@ fn job_sequence_is_not_reused_after_deleting_the_newest_job() {
     }
     drop(db);
 
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let next = submit(&app, "next", &[("a", b"abc")]).unwrap();
     let db = Connection::open(&path).unwrap();
     let sequence = job_sequence(&db, &next);
@@ -170,14 +233,15 @@ fn job_sequence_is_not_reused_after_deleting_the_newest_job() {
 fn replay_leaves_the_job_row_and_table_counts_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
     let job = submit(&app, "req", &[("a", b"abc"), ("b", b"def")]).unwrap();
-    let snapshot = || -> (i64, String, String, i64, [i64; 4]) {
+    let snapshot = || -> (i64, String, String, i64, [i64; 5]) {
         db.query_row(
             "SELECT sequence, id, request_id, accepted_at_unix_ms,
                     (SELECT count(*) FROM jobs), (SELECT count(*) FROM sources),
-                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions)
+                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions),
+                    (SELECT count(*) FROM originals)
              FROM jobs WHERE id=?1",
             [job.job_id.as_str()],
             |row| {
@@ -186,7 +250,13 @@ fn replay_leaves_the_job_row_and_table_counts_unchanged() {
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    [row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?],
+                    [
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ],
                 ))
             },
         )
@@ -200,26 +270,10 @@ fn replay_leaves_the_job_row_and_table_counts_unchanged() {
     assert_eq!(snapshot(), before);
 }
 
-#[test]
-fn revision_hash_precedes_original_in_the_vault_format() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault");
-    let _store = open(&path);
-    let db = Connection::open(&path).unwrap();
-    let columns = db
-        .prepare("SELECT name FROM pragma_table_info('revisions') ORDER BY cid")
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(columns, ["id", "source_id", "hash", "original"]);
-}
-
 fn assert_rejects_job_membership(source_key: &str, expected_code: i32) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let job = submit(&app, "first", &[("a", b"original")]).unwrap();
     let other = submit(&app, "second", &[("a", b"revised"), ("b", b"another")]).unwrap();
     let db = Connection::open(&path).unwrap();
@@ -234,10 +288,7 @@ fn assert_rejects_job_membership(source_key: &str, expected_code: i32) {
             [job.job_id.as_str(), source_key, other.job_id.as_str()],
         )
         .unwrap_err();
-    assert_eq!(
-        error.sqlite_error().unwrap().extended_code.get(),
-        expected_code
-    );
+    assert_eq!(error.sqlite_error().unwrap().extended_code, expected_code);
     assert_eq!(app.job(job.job_id.clone()).unwrap(), job);
 }
 
@@ -259,7 +310,7 @@ fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
     let other = submit(&app, "other", &[("b", b"def")]).unwrap();
     let db = Connection::open(&path).unwrap();
@@ -285,7 +336,7 @@ fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
     ] {
         let error = db.execute(sql, params).expect_err(sql);
         assert_eq!(
-            error.sqlite_error().unwrap().extended_code.get(),
+            error.sqlite_error().unwrap().extended_code,
             expected,
             "{sql}"
         );
@@ -297,7 +348,7 @@ fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
         )
         .expect_err("NULL job ID");
     assert_eq!(
-        error.sqlite_error().unwrap().extended_code.get(),
+        error.sqlite_error().unwrap().extended_code,
         SQLITE_CONSTRAINT_NOTNULL
     );
 }
@@ -305,7 +356,7 @@ fn vault_refuses_incomplete_job_entries_and_duplicate_request_ids() {
 #[test]
 fn identical_content_keeps_each_jobs_own_sources() {
     let dir = tempfile::tempdir().unwrap();
-    let app = Ingestion::new(open(&dir.path().join("vault.sqlite")));
+    let app = ingestion(open(&dir.path().join("vault.sqlite")));
     let first = submit(&app, "first", &[("a", b"same"), ("b", b"same")]).unwrap();
     assert_eq!(
         first
@@ -324,7 +375,7 @@ fn identical_content_keeps_each_jobs_own_sources() {
 
 #[test]
 fn replay_orders_reused_older_sources_by_key() {
-    fn contract<S: IngestionStore>(app: &Ingestion<S>) {
+    fn contract<S: IngestionStore>(app: &Ingestion<S, impl WorkflowStart>) {
         submit(app, "first", &[("b", b"older")]).unwrap();
         let sources = [("a", &b"new"[..]), ("b", &b"older"[..])];
         let accepted = submit(app, "second", &sources).unwrap();
@@ -332,7 +383,7 @@ fn replay_orders_reused_older_sources_by_key() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    contract(&Ingestion::new(open(&dir.path().join("vault.sqlite"))));
+    contract(&ingestion(open(&dir.path().join("vault.sqlite"))));
 }
 
 #[test]
@@ -346,7 +397,7 @@ fn concurrent_first_open_and_replay_converge() {
             // Unwrap after the barrier: a failed open must not strand the other thread.
             let store = SqliteStore::open(&path, VaultName::new("work".into()).unwrap());
             barrier.wait();
-            let app = Ingestion::new(store.unwrap().0);
+            let app = ingestion(store.unwrap().0);
             submit(&app, "same", &[("a", b"a")]).unwrap().job_id
         };
         let a = scope.spawn(work);
@@ -373,9 +424,15 @@ fn concurrent_first_open_and_replay_converge() {
 fn later_source_failure_rolls_back_every_original_and_job() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON sources WHEN new.key = 'z' BEGIN SELECT RAISE(FAIL, 'private'); END;").unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_second BEFORE INSERT ON originals
+         WHEN EXISTS (SELECT 1 FROM revisions r JOIN sources s ON s.id=r.source_id
+                      WHERE r.id=new.revision_id AND s.key='z')
+         BEGIN SELECT RAISE(FAIL, 'private'); END;",
+    )
+    .unwrap();
     let error = submit(&app, "req", &[("a", b"abc"), ("z", b"fail")]).unwrap_err();
     assert_eq!(
         (error.cause, error.effect),
@@ -394,7 +451,7 @@ fn later_source_failure_rolls_back_every_original_and_job() {
 fn receipt_failure_rolls_back_every_original_and_job() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER remove_entry AFTER INSERT ON job_revisions BEGIN
@@ -414,6 +471,7 @@ fn assert_empty_ingestion_tables(db: &Connection) {
     for sql in [
         "SELECT count(*) FROM sources",
         "SELECT count(*) FROM revisions",
+        "SELECT count(*) FROM originals",
         "SELECT count(*) FROM jobs",
         "SELECT count(*) FROM job_revisions",
     ] {
@@ -429,7 +487,7 @@ fn assert_empty_ingestion_tables(db: &Connection) {
 fn busy_writer_does_not_prevent_reads_and_does_not_accept() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let first = submit(&app, "first", &[("a", b"abc")]).unwrap();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -457,7 +515,7 @@ fn busy_writer_does_not_prevent_reads_and_does_not_accept() {
 fn failure_at_real_commit_has_unknown_effect() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE deferred (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_commit AFTER INSERT ON jobs BEGIN INSERT INTO deferred VALUES (1); END;").unwrap();
     let error = submit(&app, "not-acknowledged", &[("a", b"abc")]).unwrap_err();
@@ -488,12 +546,12 @@ fn failure_at_real_commit_has_unknown_effect() {
 fn receipt_byte_count_comes_from_the_stored_original() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let job = submit(&app, "req", &[("a", "Grüße".as_bytes())]).unwrap();
     assert_eq!(job.sources[0].bytes, 7);
 
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE revisions SET original=x'616263'")
+    db.execute_batch("UPDATE originals SET original=x'616263'")
         .unwrap();
     assert_eq!(app.job(job.job_id).unwrap().sources[0].bytes, 3);
 }
@@ -504,11 +562,12 @@ fn malformed_stored_jobs_never_produce_a_receipt() {
         "UPDATE jobs SET request_id=''",
         "UPDATE sources SET key=char(10)",
         "UPDATE revisions SET hash=x'00'",
+        "DELETE FROM originals",
         "DELETE FROM job_revisions",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault");
-        let app = Ingestion::new(open(&path));
+        let app = ingestion(open(&path));
         let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
         let db = Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA ignore_check_constraints=ON")
@@ -532,12 +591,13 @@ fn a_broken_entry_invalidates_the_entire_receipt() {
          WHERE source_id=(SELECT id FROM sources WHERE key='a')",
         "UPDATE revisions SET source_id=999 WHERE source_id=(SELECT id FROM sources WHERE key='a')",
         "DELETE FROM revisions WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM originals WHERE revision_id=(SELECT r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key='a')",
         "DELETE FROM sources WHERE key='a'",
     ] {
         for sources in [single, multiple] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("vault");
-            let app = Ingestion::new(open(&path));
+            let app = ingestion(open(&path));
             let job = submit(&app, "req", sources).unwrap();
             let db = Connection::open(&path).unwrap();
             db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
@@ -592,13 +652,10 @@ fn opens_a_symlink_to_a_vault_but_refuses_a_dangling_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let link = dir.path().join("link");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let job = submit(&app, "req", &[("a", b"abc")]).unwrap();
     symlink(&path, &link).unwrap();
-    assert_eq!(
-        Ingestion::new(open(&link)).job(job.job_id.clone()).unwrap(),
-        job
-    );
+    assert_eq!(ingestion(open(&link)).job(job.job_id.clone()).unwrap(), job);
     let dangling = dir.path().join("dangling");
     symlink(dir.path().join("missing"), &dangling).unwrap();
     assert_eq!(
@@ -723,7 +780,7 @@ fn uri_path_and_pending_wal_are_preserved_on_open() {
     let wal = dir.path().join("vault %?#-wal");
     drop(open(&path));
     let base = fs::read(&path).unwrap();
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let checkpoint_guard = leave_pending_wal(&path);
     checkpoint_guard
         .execute_batch("BEGIN; SELECT * FROM jobs")
@@ -733,10 +790,7 @@ fn uri_path_and_pending_wal_are_preserved_on_open() {
     drop(checkpoint_guard);
     assert!(fs::read(&path).unwrap() == base);
     assert!(!fs::read(&wal).unwrap().is_empty());
-    assert_eq!(
-        Ingestion::new(open(&path)).job(job.job_id.clone()).unwrap(),
-        job
-    );
+    assert_eq!(ingestion(open(&path)).job(job.job_id.clone()).unwrap(), job);
 }
 
 fn interrupt_checkpoint(dir: &Path) -> AcceptedJob {
@@ -745,7 +799,7 @@ fn interrupt_checkpoint(dir: &Path) -> AcceptedJob {
         drop(open(&path));
         fs::read(&path).unwrap()
     };
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let guard = leave_pending_wal(&path);
     guard.execute_batch("BEGIN; SELECT * FROM jobs").unwrap();
     let job = submit(&app, "only-in-wal", &[("a", &[42; 32 * 1024])]).unwrap();
@@ -790,7 +844,7 @@ fn interrupt_checkpoint(dir: &Path) -> AcceptedJob {
 fn opens_vault_after_interrupted_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let job = interrupt_checkpoint(dir.path());
-    let app = Ingestion::new(open(&dir.path().join("vault")));
+    let app = ingestion(open(&dir.path().join("vault")));
     assert_eq!(app.job(job.job_id.clone()).unwrap(), job);
 }
 
@@ -830,11 +884,11 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let wal = dir.path().join("vault-wal");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
     drop(app);
     leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=2")
+        .execute_batch("PRAGMA user_version=3")
         .unwrap();
     let pending = fs::read(&wal).unwrap();
     assert!(!pending.is_empty());
@@ -869,7 +923,7 @@ fn all_opens_succeed_during_commits_and_checkpoints() {
     const ROUNDS: usize = 50;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let app = Ingestion::new(open(&path));
+    let app = ingestion(open(&path));
     let checkpoint = Connection::open(&path).unwrap();
     let start = Barrier::new(2);
     thread::scope(|scope| {
@@ -905,6 +959,7 @@ fn all_opens_succeed_during_commits_and_checkpoints() {
 #[test]
 fn refuses_incompatible_changes_in_wal_without_changing_main_or_wal() {
     for (change, cause) in [
+        ("PRAGMA user_version=2", "unsupported_vault_schema"),
         ("PRAGMA user_version=999", "unsupported_vault_schema"),
         ("UPDATE vault SET name='other'", "vault_identity_mismatch"),
         ("PRAGMA application_id=42", "foreign_vault"),

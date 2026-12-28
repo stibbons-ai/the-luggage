@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::support::{Fixture, job_with_token, lookup, run};
+use super::support::{Fixture, job_with_token, lookup, run, search};
 
 const MARKER: &str = "Private-Marker";
 
@@ -91,7 +91,8 @@ pub(super) fn read_call(reader: &mut BufReader<std::net::TcpStream>) -> Value {
     reader.read_exact(&mut body).unwrap();
     let call: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(call["method"], "tools/call");
-    assert_eq!(call["params"]["name"], "luggage_job");
+    let tool = call["params"]["name"].as_str().unwrap();
+    assert!(["luggage_job", "luggage_search"].contains(&tool), "{tool}");
     call
 }
 
@@ -112,8 +113,8 @@ fn protocol(data: &Value) -> Value {
 fn receipt() -> Value {
     json!({
         "schema_version": 1, "job_id": "missing", "request_id": "request", "vault": "work",
-        "state": "accepted", "accepted_at_unix_ms": 1,
-        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3}],
+        "state": "accepted", "lexical": "pending", "accepted_at_unix_ms": 1,
+        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"}],
     })
 }
 
@@ -173,6 +174,10 @@ fn malformed_replies_are_refused_without_echoing_them() {
         without(receipt(), "", "vault"),
         without(receipt(), "", "accepted_at_unix_ms"),
         without(receipt(), "", "sources"),
+        without(receipt(), "", "lexical"),
+        without(receipt(), source, "lexical"),
+        with(receipt(), "/lexical", json!("ready")),
+        with(receipt(), "/sources/0/lexical", json!(MARKER)),
         without(receipt(), source, "sha256"),
         with(receipt(), "/schema_version", json!(2)),
         with(receipt(), "/state", json!(MARKER)),
@@ -246,9 +251,9 @@ fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
             receipt(),
             "/sources",
             json!([
-                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3},
-                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3},
-                {"key": "a", "sha256": hash, "bytes": 3},
+                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
+                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
+                {"key": "a", "sha256": hash, "bytes": 3, "lexical": "pending"},
             ]),
         );
         let body = envelope(structured(false, &reply)).to_string();
@@ -455,5 +460,76 @@ fn additive_reply_fields_are_dropped() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn malformed_or_bearer_echoing_search_replies_are_refused() {
+    let token = "cafe";
+    let hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32)}, "heading": null,
+        "position": 0, "excerpt": "text", "match_methods": ["lexical"]});
+    let good = json!({"schema_version": 1, "vault": "work", "mode": "lexical", "hits": [hit]});
+    for (path, value, valid) in [
+        ("/hits/0/heading", json!("x".repeat(512)), true),
+        ("/hits/0/heading", json!("x".repeat(513)), false),
+        ("/hits/0/excerpt", json!("x".repeat(512)), true),
+        ("/hits/0/excerpt", json!("x".repeat(513)), false),
+        ("/schema_version", json!(2), false),
+        ("/mode", json!("hybrid"), false),
+        ("/vault", json!(" "), false),
+        ("/vault", json!(format!("private-{token}")), false),
+        ("/hits/0/source/key", json!("bad\nkey"), false),
+        (
+            "/hits/0/source/key",
+            json!(format!("private-{token}")),
+            false,
+        ),
+        ("/hits/0/source/sha256", json!("zz".repeat(32)), false),
+        ("/hits/0/source/sha256", json!(token.repeat(16)), false),
+        ("/hits/0/position", json!(-1), false),
+        ("/hits/0/position", json!("0"), false),
+        ("/hits/0/excerpt", json!(""), false),
+        ("/hits/0/match_methods", json!([]), false),
+        ("/hits/0/match_methods", json!(["hybrid"]), false),
+        (
+            "/hits/0/match_methods",
+            json!(["lexical", "lexical"]),
+            false,
+        ),
+        ("/hits", json!([&hit, &hit]), false),
+        (
+            "/hits",
+            json!(
+                (0..11)
+                    .map(|position| {
+                        let mut next = hit.clone();
+                        next["position"] = json!(position);
+                        next
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            false,
+        ),
+    ] {
+        let mut reply = good.clone();
+        *reply.pointer_mut(path).unwrap() = value;
+        let port = peer(200, envelope(structured(false, &reply)).to_string());
+        let output = search(port, "text", token);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!valid)),
+            "{path}: {output:?}"
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if valid {
+            assert_eq!(printed, reply);
+        } else {
+            assert_eq!(
+                printed["error"]["cause"], "invalid_server_response",
+                "{path}"
+            );
+            assert!(output.stderr.is_empty());
+            assert!(!printed.to_string().contains(token));
+        }
     }
 }

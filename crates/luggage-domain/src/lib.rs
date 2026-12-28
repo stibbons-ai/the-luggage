@@ -2,7 +2,8 @@ use std::{error::Error, fmt};
 
 mod ingestion;
 pub use ingestion::{
-    AcceptedJob, ContentHash, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, JobId, LexicalHit, Memory, RequestId, RevisionId, SearchQuery,
+    SearchResult, SourceKey, SourceReceipt, VaultName,
 };
 
 macro_rules! named_enum {
@@ -28,6 +29,12 @@ macro_rules! named_enum {
         }
     };
 }
+
+named_enum!(LexicalState {
+    Pending = "pending",
+    Ready = "ready",
+    Failed = "failed",
+});
 
 named_enum!(ErrorCode {
     InvalidRequest = "invalid_request",
@@ -63,6 +70,8 @@ pub struct DomainError {
     pub effect: EffectStatus,
     pub request_id: Option<RequestId>,
     pub job_id: Option<JobId>,
+    /// Private vault-local attribution; never serialize in a public reply.
+    pub revision_id: Option<RevisionId>,
     /// Private adapter diagnostic; never serialize in a public reply.
     pub diagnostic_code: Option<i32>,
 }
@@ -83,6 +92,7 @@ impl DomainError {
             effect,
             request_id: None,
             job_id: None,
+            revision_id: None,
             diagnostic_code: None,
         }
     }

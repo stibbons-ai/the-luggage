@@ -1,0 +1,23 @@
+[package]
+name = "luggage-durare"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+durare = { version = "0.5.0", default-features = false, features = ["sqlite"] }
+luggage-application = { version = "0.1.0", path = "../luggage-application" }
+luggage-domain = { version = "0.1.0", path = "../luggage-domain" }
+serde = "1.0.230"
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry"] }
+
+[dev-dependencies]
+luggage-markdown = { path = "../luggage-markdown" }
+luggage-sqlite = { path = "../luggage-sqlite" }
+tempfile = "3.27.0"

@@ -11,6 +11,10 @@ const rollout = new Set([
   "thiserror-impl@2.0.24", "tokio@1.55.0", "uuid@1.30.0", "qdrant-client@1.21.0",
 ]);
 
+// Durare 0.5.0 requires SQLx 0.8 and matching libsqlite3-sys on both clients.
+// Remove both exceptions when Durare allows a fixed SQLite release.
+const durareMinima = new Set(["rusqlite@0.32.1", "sqlx@0.8.6"]);
+
 export function sparsePath(name) {
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error(`Invalid crate name: ${name}`);
   const id = name.toLowerCase();
@@ -21,6 +25,7 @@ export function sparsePath(name) {
 
 export function audit(name, locked, changed, releases, cutoff) {
   const missing = new Set(locked);
+  const eligibleExceptions = new Set();
   let latest;
   for (const { vers, pubtime, yanked } of releases) {
     const published = Date.parse(pubtime);
@@ -32,12 +37,13 @@ export function audit(name, locked, changed, releases, cutoff) {
     }
     missing.delete(vers);
     if (!changed.length || yanked) continue;
+    if (durareMinima.has(`${name}@${vers}`)) eligibleExceptions.add(vers);
     const core = vers.split("+", 1)[0];
     if (!core.includes("-") && (!latest || Bun.semver.order(core, latest) > 0)) latest = core;
   }
   const errors = [...missing].map(v => `${name} ${v}: locked release too recent or missing from crates.io`);
   for (const [path, version] of changed) {
-    if (!latest || version !== latest) {
+    if ((!latest || version !== latest) && !eligibleExceptions.has(version)) {
       const reason = latest ? `expected ${latest}` : "no eligible stable release";
       errors.push(`${path}: ${name} ${version}: ${reason}`);
     }

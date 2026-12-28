@@ -1,8 +1,8 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -11,13 +11,13 @@ use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultNa
 use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
-const SCHEMA_VERSION: i32 = 2;
-const BUSY_TIMEOUT: Duration = Duration::from_millis(750);
+const SCHEMA_VERSION: i32 = 3;
+// Workflow checkpoints share the write lock; stay below the server's call and shutdown deadlines.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(crate) fn open(
-    path: &Path,
-    vault: &VaultName,
-) -> Result<(Connection, Connection, bool), DomainError> {
+type Opened = (Connection, [Connection; 3], bool, (PathBuf, (u64, u64)));
+
+pub(crate) fn open(path: &Path, vault: &VaultName) -> Result<Opened, DomainError> {
     open_with_wal_sync(path, vault, flush_wal)
 }
 
@@ -36,7 +36,7 @@ fn open_with_wal_sync(
     path: &Path,
     vault: &VaultName,
     sync_wal: impl FnOnce(&File) -> io::Result<()>,
-) -> Result<(Connection, Connection, bool), DomainError> {
+) -> Result<Opened, DomainError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -88,6 +88,11 @@ fn open_with_wal_sync(
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(file_error(error)),
     }
+    let extraction = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    let search = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    verify(&extraction, vault)?;
+    verify(&search, vault)?;
+    super::lexical::prepare(&search).map_err(sql_error)?;
     let write = open_writer(&path, identity, vault)?;
     let mode: String = write
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -100,7 +105,7 @@ fn open_with_wal_sync(
     File::open(path.parent().expect("canonical vault file has a parent"))
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
-    Ok((write, read, new))
+    Ok((write, [read, extraction, search], new, (path, identity)))
 }
 
 fn orphaned_sidecar(path: &Path) -> Result<bool, DomainError> {
@@ -269,6 +274,29 @@ fn startup_error(cause: &'static str) -> DomainError {
     )
 }
 
+pub(super) fn lock(path: &Path) -> Result<File, DomainError> {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    // Closing a separate descriptor for the database itself can drop SQLite's POSIX locks.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .map_err(file_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(DomainError::new(
+            ErrorCode::StorageFailed,
+            "open_vault",
+            "vault_in_use",
+            Retryability::Retryable,
+            EffectStatus::NotApplied,
+        )),
+        Err(TryLockError::Error(error)) => Err(file_error(error)),
+    }
+}
+
 fn file_error(error: io::Error) -> DomainError {
     startup_error(match error.kind() {
         io::ErrorKind::PermissionDenied => "vault_access_denied",
@@ -322,7 +350,7 @@ mod tests {
         assert!(expected.len() > 0);
 
         let mut synced = false;
-        let (_, read, _) = open_with_wal_sync(&path, &name, |file| {
+        let (_, [read, ..], _, _) = open_with_wal_sync(&path, &name, |file| {
             let actual = file.metadata().unwrap();
             assert_eq!(
                 (actual.dev(), actual.ino()),

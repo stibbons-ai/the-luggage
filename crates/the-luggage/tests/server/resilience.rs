@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{
+    receipt_identity,
     refusals::refusal,
     support::{Fixture, Server, TOKEN, lookup, run, tool_request},
 };
@@ -69,6 +70,121 @@ fn lose_committed_response(server: &Server, request: &str) {
     assert_eq!(status(&mut stream), 200);
 }
 
+fn assert_start_refused(fixture: &Fixture, error: Value) {
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(&logs, &[error]);
+    assert!(!stderr.contains("server_ready"), "{stderr}");
+}
+
+#[test]
+fn second_server_cannot_take_live_vault_work() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    let submit = |args| {
+        let reply = server.tool("luggage_ingest", args);
+        let job = &reply["result"]["structuredContent"];
+        assert_eq!(job["state"], "accepted", "{reply}");
+        job["job_id"].as_str().unwrap().to_owned()
+    };
+    let seed = submit(json!({
+        "request_id": "seed-revision",
+        "sources": [{"key":"note", "content":"Original Markdown"}],
+    }));
+    server.ready(&seed);
+    let revision = || -> (String, Option<String>, Option<String>, i64, i64) {
+        db.query_row(
+            "SELECT status, executor_id, queue_name, recovery_attempts, updated_at
+             FROM workflow_status WHERE workflow_uuid='revision-1'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    // Readiness precedes Durare's final checkpoint. Let the live executor finish first.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while revision().0 != "SUCCESS" {
+        assert!(Instant::now() < deadline, "seed workflow did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(db.execute(
+        "UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL WHERE workflow_uuid='revision-1'",
+        [],
+    ).unwrap(), 1);
+    let pending = revision();
+    // Hold starts rather than rely on a backlog that might drain before the refusals.
+    db.execute_batch(
+        "CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+         BEGIN SELECT RAISE(ABORT, 'hold start'); END;",
+    )
+    .unwrap();
+
+    let backlog = submit(input("backlog"));
+    let other = Fixture::new();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(other.path().join("server.toml"), &text).unwrap();
+    fs::write(
+        config,
+        text.replace("127.0.0.1:0", &server.address.to_string()),
+    )
+    .unwrap();
+    for contender in [&fixture, &other] {
+        assert_start_refused(
+            contender,
+            json!({
+                "code": "storage_failed", "operation": "open_vault", "cause": "vault_in_use",
+                "retryability": "retryable", "effect": "not_applied",
+            }),
+        );
+        assert_eq!(revision(), pending, "refused server changed revision-1");
+        let reply = server.tool("luggage_job", json!({"job_id": backlog}));
+        assert_eq!(reply["result"]["structuredContent"]["lexical"], "pending");
+    }
+    db.execute_batch("DROP TRIGGER hold_start").unwrap();
+    server.ready(&backlog);
+    server.ready(&submit(input("after-refusal")));
+}
+
+#[test]
+fn taken_port_does_not_initialize_durare() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("127.0.0.1:0", &listener.local_addr().unwrap().to_string());
+    fs::write(config, text).unwrap();
+
+    assert_start_refused(
+        &fixture,
+        json!({
+            "code": "internal", "operation": "serve", "cause": "listen_failed",
+            "retryability": "permanent", "effect": "not_applied",
+        }),
+    );
+    let db = Connection::open(&fixture.vault).unwrap();
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='workflow_status')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!exists, "Durare initialized before binding the listener");
+}
+
 #[test]
 fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let fixture = Fixture::new();
@@ -83,7 +199,7 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
         )
         .unwrap();
     let original: Vec<u8> = db
-        .query_row("SELECT original FROM revisions", [], |row| row.get(0))
+        .query_row("SELECT original FROM originals", [], |row| row.get(0))
         .unwrap();
     assert_eq!(original, "original: Grüße\n".as_bytes());
     drop(db);
@@ -98,12 +214,14 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let job = &job["result"]["structuredContent"];
     assert_eq!(job["state"], "accepted");
     assert_eq!(
-        server.tool("luggage_ingest", input("proved-commit"))["result"]["structuredContent"],
-        *job
+        receipt_identity(
+            &server.tool("luggage_ingest", input("proved-commit"))["result"]["structuredContent"]
+        ),
+        receipt_identity(job)
     );
     let db = Connection::open(&fixture.vault).unwrap();
     assert_eq!(
-        db.query_row("SELECT original FROM revisions", [], |row| row
+        db.query_row("SELECT original FROM originals", [], |row| row
             .get::<_, Vec<u8>>(0))
             .unwrap(),
         original
@@ -201,20 +319,24 @@ fn overlapping_submissions_status_reads_and_cli_succeed() {
         8
     );
     let same = parallel(|_| submit("shared"));
-    assert!(same.iter().all(|job| job == &same[0]));
+    let identity = receipt_identity(&same[0]);
+    assert!(same.iter().all(|job| receipt_identity(job) == identity));
 
     parallel(|i| {
         let expected = &distinct[i];
         let reply = tool("luggage_job", json!({"job_id": expected["job_id"]}));
-        assert_eq!(&reply["result"]["structuredContent"], expected);
+        assert_eq!(
+            receipt_identity(&reply["result"]["structuredContent"]),
+            receipt_identity(expected)
+        );
     });
     parallel(|i| {
         let expected = &distinct[i];
         let cli = super::support::job(port, expected["job_id"].as_str().unwrap(), true);
         assert!(cli.status.success(), "{cli:?}");
         assert_eq!(
-            &serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
-            expected
+            receipt_identity(&serde_json::from_slice::<Value>(&cli.stdout).unwrap()),
+            receipt_identity(expected)
         );
     });
 }
@@ -228,8 +350,10 @@ fn locked_vault_returns_no_acceptance_but_status_still_works() {
     let db = Connection::open(&fixture.vault).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id":accepted["job_id"]}))["result"]["structuredContent"],
-        accepted
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id":accepted["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(&accepted)
     );
     let failed = server.tool("luggage_ingest", input("blocked"));
     assert_eq!(failed["result"]["isError"], true);
@@ -257,8 +381,10 @@ fn stalled_large_uploads_leave_small_requests_and_sigterm_responsive() {
     assert_eq!(status(&mut b), 100);
     assert_eq!(status(&mut raw(&server, framing)), 503);
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id":first["job_id"]}))["result"]["structuredContent"],
-        first
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id":first["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(&first)
     );
     assert_eq!(
         server.tool("luggage_ingest", input("second"))["result"]["structuredContent"]["state"],
@@ -399,8 +525,10 @@ fn lingering_refusal_does_not_hold_slots_or_delay_shutdown_to_the_cutoff() {
     let job = &accepted["result"]["structuredContent"];
     assert_eq!(job["state"], "accepted");
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id": job["job_id"]}))["result"]["structuredContent"],
-        *job
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id": job["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(job)
     );
     let mut idle = BufReader::new(TcpStream::connect(server.address).unwrap());
     idle.get_mut()
@@ -597,6 +725,52 @@ fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
     assert!(status.success(), "{status}");
 }
 
+fn seed_revision(fixture: &Fixture) -> (Connection, String) {
+    let server = fixture.start();
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id": "seed-revision",
+            "sources": [{"key":"note", "content":"Original Markdown"}],
+        }),
+    );
+    let job = reply["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.ready(&job);
+    server.stop_and_logs();
+    (Connection::open(&fixture.vault).unwrap(), job)
+}
+
+#[test]
+fn native_recovery_claim_failure_abandons_shipped_binary() {
+    let fixture = Fixture::new();
+    let (db, _) = seed_revision(&fixture);
+    assert_eq!(db.execute(
+        "UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL WHERE workflow_uuid='revision-1'",
+        [],
+    ).unwrap(), 1);
+    db.execute_batch(
+        "CREATE TRIGGER reject_claim BEFORE UPDATE OF recovery_attempts ON workflow_status
+        WHEN OLD.workflow_uuid='revision-1'
+        BEGIN SELECT RAISE(ABORT, 'private-claim-marker'); END;",
+    )
+    .unwrap();
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(
+        &logs,
+        &[json!({
+            "code": "internal", "operation": "serve", "cause": "workflow_abandoned",
+            "retryability": "permanent", "effect": "not_applied",
+        })],
+    );
+    assert!(!stderr.contains("revision-1"), "{stderr}");
+}
+
 #[test]
 fn startup_failure_flushes_a_complete_log_event() {
     let fixture = Fixture::new();
@@ -610,6 +784,40 @@ fn startup_failure_flushes_a_complete_log_event() {
     let event: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(event["fields"]["cause"], "invalid_config");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
+
+    let fixture = Fixture::new();
+    let (db, job) = seed_revision(&fixture);
+    db.execute_batch(
+        "UPDATE revisions SET lexical='pending' WHERE id=1;
+        UPDATE workflow_status SET status='INCOMPATIBLE' WHERE workflow_uuid='revision-1';",
+    )
+    .unwrap();
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(
+        &logs,
+        &[json!({
+            "code": "internal", "operation": "serve", "cause": "workflow_state_incompatible",
+            "retryability": "permanent", "effect": "unknown", "job_id": job,
+        })],
+    );
+    let fields = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|mut event| event["fields"].take())
+        .find(|fields| fields["message"] == "operation_failed")
+        .unwrap();
+    assert_eq!(
+        fields["revision_id_sha256"],
+        "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    );
+    assert!(fields.get("revision_id").is_none());
+    assert!(
+        !stderr.contains(&job) && !stderr.contains("revision-1"),
+        "{stderr}"
+    );
 }
 
 #[test]
