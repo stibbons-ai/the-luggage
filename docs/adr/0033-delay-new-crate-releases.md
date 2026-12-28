@@ -1,5 +1,7 @@
 # Delay new crate releases by seven days
 
+Status: Amended by [ADR 0034](0034-adopt-durare-after-vault-acceptance.md).
+
 For every workspace, including spikes, add or change direct crates.io dependencies with `cargo add crate@X.Y.Z`. Use the highest stable, non-yanked version published at least seven days ago as the full minimum, not an exact pin. Check the lockfile. If that release requires a newer Rust compiler, raise the conflict rather than silently choosing an older crate. Unchanged declarations need not be rewritten.
 
 Daniel chose a starting window of seven days on 2026-12-26 (“starten wir trotzdem mal mi t7”) to reduce exposure to malicious releases. The delay gives maintainers time to detect and yank a bad release, not proof that the code is safe. It also delays fixes. An urgent security exception requires Daniel's explicit approval and a reviewed, version-specific policy change; never disable the check globally.
