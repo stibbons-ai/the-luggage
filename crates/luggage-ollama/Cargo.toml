@@ -12,6 +12,9 @@ luggage-domain = { path = "../luggage-domain", version = "0.1.0" }
 luggage-local-http = { path = "../luggage-local-http", version = "0.1.0" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tiktoken-rs = "0.12.1"
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 luggage-contracts = { path = "../luggage-contracts" }
+sha2 = "0.11.3"

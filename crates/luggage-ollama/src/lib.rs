@@ -1,6 +1,8 @@
+mod tokenizer;
+
 use std::time::Duration;
 
-use luggage_application::{EmbedError, MAX_INDEX_BATCH};
+use luggage_application::{EmbedError, Embedder, MAX_INDEX_BATCH};
 use luggage_domain::EmbeddingModel;
 use luggage_local_http::{HttpError, LocalHttp, Method};
 use serde::{Deserialize, Serialize};
@@ -36,8 +38,14 @@ impl Ollama {
     pub fn new(url: &str) -> Result<Self, HttpError> {
         LocalHttp::new(url).map(Self)
     }
+}
 
-    pub fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+impl Embedder for Ollama {
+    fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+        tokenizer::count(input)
+    }
+
+    fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -69,7 +77,9 @@ impl Ollama {
         }
         Ok(vectors)
     }
+}
 
+impl Ollama {
     fn verify_model(&self) -> Result<(), EmbedError> {
         let reply = self
             .0
