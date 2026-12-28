@@ -119,6 +119,11 @@ fn expired_search_leaves_the_connection_usable() {
             Some(rusqlite::ffi::SQLITE_INTERRUPT)
         )
     );
+    let no_tokens = SearchQuery::new("-".into()).unwrap();
+    let error = DomainError::from(store.search(&no_tokens, Instant::now()).unwrap_err());
+    assert_eq!(error.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(error.cause, "operation_deadline");
+
     let next = store.search(&query, deadline()).unwrap();
     assert_eq!(next.hits.len(), 1);
     assert_eq!(next.hits[0].excerpt, "needle");
