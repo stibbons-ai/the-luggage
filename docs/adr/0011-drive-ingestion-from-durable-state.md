@@ -1,5 +1,7 @@
 # Drive ingestion with events, recover from current state
 
+Status: Amended by [ADR 0034](0034-adopt-durare-after-vault-acceptance.md).
+
 Use typed events for ingestion, not event sourcing. In one local transaction, record a completed step and the follow-up work it requires (transactional outbox). A missed wake-up must not lose work. Keep the workflow version on each job; migrate incompatible pending work or block it visibly. This decision does not select a workflow engine.
 
 Handlers may run more than once. Give each logical effect a stable identity independent of delivery attempt and batch order. Track progress by source and, where needed, by chunk. Batch execution must preserve individual outcomes. A remote write and its local acknowledgement are not one atomic operation: reconcile or replay idempotently after an interruption.

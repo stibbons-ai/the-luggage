@@ -43,6 +43,9 @@ The origin of remembered information, such as a session, a document or a directl
 **Source revision**:
 An immutable version of a source's content. A retry of the same revision is not a new revision.
 
+**Active revision**:
+The lexically ready revision named by the source's newest accepted job among the jobs whose revision of that source is ready. This is the revision shown in default search results.
+
 **Append-only source**:
 A source that grows by adding content after an unchanged prefix, such as a continuing session.
 
@@ -58,6 +61,9 @@ A durable request to incorporate a defined set of sources into a vault. Its iden
 **Acceptance**:
 The point at which the vault has durably taken custody of all required original content and can finish the job without the caller or source files.
 _Avoid_: Completion, submission
+
+**Lexical readiness**:
+Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
 
 **Ingestion success**:
 The point at which every required source is retained, its memories are lexically searchable and all required embeddings are indexed for semantic search.

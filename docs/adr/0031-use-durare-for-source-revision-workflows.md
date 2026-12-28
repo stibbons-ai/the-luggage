@@ -1,6 +1,6 @@
 # Use Durare for source-revision workflows
 
-Status: Proposed; amends [ADR 0014](0014-validate-source-revision-workflows-before-selecting-durare.md) and [ADR 0011](0011-drive-ingestion-from-durable-state.md).
+Status: Accepted with amendments by [ADR 0034](0034-adopt-durare-after-vault-acceptance.md); amends [ADR 0014](0014-validate-source-revision-workflows-before-selecting-durare.md) and [ADR 0011](0011-drive-ingestion-from-durable-state.md).
 
 Propose Durare 0.5.0 on SQLite, sharing the vault database, because ADR 0014 prefers Durare without a second scheduler. Durare can lose acknowledged jobs after a transient full disk. Daniel accepted this exception to the accepted-work guarantee for V1 home use; the spike does not fix it.
 
