@@ -14,12 +14,14 @@ impl MemoryExtractor for Markdown {
                 sections.push(Memory { text, heading });
             }
         };
-        for (event, range) in Parser::new(original).into_offset_iter() {
+        let markdown = original.strip_prefix('\u{feff}').unwrap_or(original);
+        let prefix = original.len() - markdown.len();
+        for (event, range) in Parser::new(markdown).into_offset_iter() {
             match event {
                 Event::Start(tag) => {
                     if depth == 0 && matches!(tag, Tag::Heading { .. }) {
                         // Include indentation before the opening marker in the new section.
-                        let offset = original[..range.start]
+                        let offset = original[..prefix + range.start]
                             .rfind(['\n', '\r'])
                             .map_or(0, |i| i + 1);
                         push(&original[start..offset], heading.replace(String::new()));
