@@ -64,7 +64,7 @@ fn ingestion_enforces_the_advertised_source_limit_before_writing() {
 fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let fixture = Fixture::new();
     let server = fixture.start();
-    let original = format!("# {TOKEN}\nBilingual Grüße\u{1b}[0m\n");
+    let original = format!("# {TOKEN}\nBilingual Grüße\u{1b}[0m --json --config\n");
     let receipt = server.tool(
         "luggage_ingest",
         json!({
@@ -89,8 +89,12 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     .unwrap();
     let cli = |query: &str, json: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_luggage"));
+        command.arg("search");
+        if query.starts_with("--") {
+            command.arg("--");
+        }
         command
-            .args(["search", query, "--config"])
+            .args([query, "--config"])
             .arg(&client)
             .env("LUGGAGE_TEST_TOKEN", TOKEN);
         if json {
@@ -136,15 +140,69 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     for args in [
         json!({"query":"x"}),
         json!({"query":"x","mode":"hybrid"}),
+        json!({"query":"x","mode":{"lexical":null}}),
         json!({"query":"nul\0","mode":"lexical"}),
     ] {
+        let cause = if args["mode"] == "lexical" {
+            "invalid_search_query"
+        } else {
+            "invalid_tool_arguments"
+        };
         let reply = server.tool("luggage_search", args);
         assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["cause"],
+            cause
+        );
         assert_eq!(
             reply["result"]["structuredContent"]["error"]["operation"],
             "search"
         );
         errors.push(reply["result"]["structuredContent"]["error"].clone());
+    }
+    for query in ["--json", "--config"] {
+        let reply = server.tool("luggage_search", json!({"query":query,"mode":"lexical"}));
+        assert_eq!(reply["result"]["structuredContent"], expected);
+        let output = cli(query, true);
+        assert!(output.status.success(), "{query}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
+    let first_hash = &expected["hits"][0]["source"]["sha256"];
+    for (request, content, count, reused) in [
+        ("unchanged", original.as_str(), 1, true),
+        ("changed", "Grüße revised", 2, false),
+        ("reverted", original.as_str(), 2, true),
+    ] {
+        let reply = server.tool(
+            "luggage_ingest",
+            json!({
+                "request_id": request, "sources": [{"key":"example", "content":content}]
+            }),
+        );
+        let job = reply["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap();
+        let status = server.ready(job);
+        let hash = &status["sources"][0]["sha256"];
+        assert_eq!(hash == first_hash, reused);
+        let revisions: i64 = db
+            .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(revisions, count);
+        let reply = server.tool("luggage_search", json!({"query":"Grüße","mode":"lexical"}));
+        let result = &reply["result"]["structuredContent"];
+        assert_eq!(result["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(&result["hits"][0]["source"]["sha256"], hash);
+        let cli = cli("Grüße", true);
+        assert!(cli.status.success(), "{cli:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+            *result
+        );
     }
     let logs = server.stop_and_logs();
     support::assert_attributed(&logs, &errors);

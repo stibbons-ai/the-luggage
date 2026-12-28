@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     resilience::{raw, status},
-    support::{Fixture, TOKEN, assert_attributed, job},
+    support::{Fixture, TOKEN, assert_attributed, job, search},
 };
 
 pub(super) fn refusal(mut stream: BufReader<std::net::TcpStream>) -> (u16, Value) {
@@ -463,6 +463,60 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
         diagnostics,
         [None, None, None, None, sql_error.clone(), sql_error]
     );
+}
+
+#[test]
+fn search_storage_failures_agree_over_mcp_and_cli_without_echoes() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let accepted = server.tool("luggage_ingest", json!({
+        "request_id": "find", "sources": [{"key":"private-key","content":"# private-heading\nprivate-query"}]
+    }));
+    server.ready(
+        accepted["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let db = Connection::open(&fixture.vault).unwrap();
+    let mut errors = Vec::new();
+    for (sql, cause) in [
+        ("DELETE FROM memories", "storage_corrupt"),
+        ("ALTER TABLE memories RENAME TO displaced", "storage_other"),
+    ] {
+        db.execute_batch(sql).unwrap();
+        let reply = server.tool(
+            "luggage_search",
+            json!({"query":"private-query","mode":"lexical"}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let tool = &reply["result"]["structuredContent"];
+        assert_eq!(
+            tool["error"],
+            json!({
+                "code":"storage_failed", "operation":"search", "cause":cause,
+                "retryability":"permanent", "effect":"not_applied"
+            })
+        );
+        let cli = search(server.address.port(), "private-query", TOKEN);
+        assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+        assert!(cli.stderr.is_empty());
+        assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), *tool);
+        errors.extend([tool["error"].clone(), tool["error"].clone()]);
+    }
+    let logs = server.stop_and_logs();
+    assert_attributed(&logs, &errors);
+    for marker in ["private-query", "private-heading", "private-key", TOKEN] {
+        assert!(!logs.iter().any(|line| line.contains(marker)), "{logs:?}");
+    }
+    let diagnostic = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .map(|event| event["fields"]["diagnostic_code"].as_i64())
+        .collect::<Vec<_>>();
+    let corrupt = Some(i64::from(rusqlite::ffi::SQLITE_CORRUPT_VTAB));
+    let sql = Some(i64::from(rusqlite::ffi::SQLITE_ERROR));
+    assert_eq!(diagnostic, [corrupt, corrupt, sql, sql]);
 }
 
 #[test]

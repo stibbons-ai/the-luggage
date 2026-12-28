@@ -108,6 +108,7 @@ fn invalid_invocations_report_usage() {
         &["job", "id", "--config"],
         &["job", "id", "--json", "--json"],
         &["serve", "--config"],
+        &["search", "--"],
     ] {
         let output = run::output(Command::new(env!("CARGO_BIN_EXE_luggage")).args(args));
 
@@ -115,7 +116,7 @@ fn invalid_invocations_report_usage() {
         assert!(output.stdout.is_empty());
         assert_eq!(
             output.stderr,
-            b"Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search <query> [--json] [--config P]\n"
+            b"Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--json] [--config P]\n"
         );
     }
 }

@@ -15,22 +15,33 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "serve" => serve(None),
         [arg, flag, path] if arg == "serve" && flag == "--config" => serve(Some(path.into())),
-        [arg, input, options @ ..]
-            if (arg == "job" || arg == "search") && input != "--json" && input != "--config" =>
-        {
-            match client_options(options) {
-                Some((json, path)) if arg == "search" => client::search(input, json, path),
-                Some((json, path)) => client::job(input, json, path),
-                None => usage(),
+        [arg, separator, query, options @ ..] if arg == "search" && separator == "--" => {
+            search(query, options)
+        }
+        [arg, input, options @ ..] if input != "--json" && input != "--config" => {
+            match arg.to_str() {
+                Some("search") if input != "--" => search(input, options),
+                Some("job") => match client_options(options) {
+                    Some((json, path)) => client::job(input, json, path),
+                    None => usage(),
+                },
+                _ => usage(),
             }
         }
         _ => usage(),
     }
 }
 
+fn search(query: &OsString, options: &[OsString]) -> ExitCode {
+    match client_options(options) {
+        Some((json, path)) => client::search(query, json, path),
+        None => usage(),
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search <query> [--json] [--config P]"
+        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--json] [--config P]"
     );
     ExitCode::from(2)
 }

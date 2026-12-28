@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::support::{Fixture, job_with_token, lookup, run};
+use super::support::{Fixture, job_with_token, lookup, run, search};
 
 const MARKER: &str = "Private-Marker";
 
@@ -464,41 +464,72 @@ fn additive_reply_fields_are_dropped() {
 }
 
 #[test]
-fn search_replies_beyond_the_published_bounds_are_refused() {
-    for (field, bytes, valid) in [
-        ("heading", 512, true),
-        ("heading", 513, false),
-        ("excerpt", 512, true),
-        ("excerpt", 513, false),
+fn malformed_or_bearer_echoing_search_replies_are_refused() {
+    let token = "cafe";
+    let hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32)}, "heading": null,
+        "position": 0, "excerpt": "text", "match_methods": ["lexical"]});
+    let good = json!({"schema_version": 1, "vault": "work", "mode": "lexical", "hits": [hit]});
+    for (path, value, valid) in [
+        ("/hits/0/heading", json!("x".repeat(512)), true),
+        ("/hits/0/heading", json!("x".repeat(513)), false),
+        ("/hits/0/excerpt", json!("x".repeat(512)), true),
+        ("/hits/0/excerpt", json!("x".repeat(513)), false),
+        ("/schema_version", json!(2), false),
+        ("/mode", json!("hybrid"), false),
+        ("/vault", json!(" "), false),
+        ("/vault", json!(format!("private-{token}")), false),
+        ("/hits/0/source/key", json!("bad\nkey"), false),
+        (
+            "/hits/0/source/key",
+            json!(format!("private-{token}")),
+            false,
+        ),
+        ("/hits/0/source/sha256", json!("zz".repeat(32)), false),
+        ("/hits/0/source/sha256", json!(token.repeat(16)), false),
+        ("/hits/0/position", json!(-1), false),
+        ("/hits/0/position", json!("0"), false),
+        ("/hits/0/excerpt", json!(""), false),
+        ("/hits/0/match_methods", json!([]), false),
+        ("/hits/0/match_methods", json!(["hybrid"]), false),
+        (
+            "/hits/0/match_methods",
+            json!(["lexical", "lexical"]),
+            false,
+        ),
+        ("/hits", json!([&hit, &hit]), false),
+        (
+            "/hits",
+            json!(
+                (0..11)
+                    .map(|position| {
+                        let mut next = hit.clone();
+                        next["position"] = json!(position);
+                        next
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            false,
+        ),
     ] {
-        let mut hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32)}, "heading": null,
-            "position": 0, "excerpt": "text", "match_methods": ["lexical"]});
-        hit[field] = json!("x".repeat(bytes));
-        let reply = json!({"schema_version": 1, "vault": "work", "mode": "lexical", "hits": [hit]});
+        let mut reply = good.clone();
+        *reply.pointer_mut(path).unwrap() = value;
         let port = peer(200, envelope(structured(false, &reply)).to_string());
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("client.toml");
-        fs::write(
-            &config,
-            format!("url='http://127.0.0.1:{port}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
-        )
-        .unwrap();
-        let output = run::output(
-            Command::new(env!("CARGO_BIN_EXE_luggage"))
-                .args(["search", "text", "--json", "--config"])
-                .arg(&config)
-                .env("LUGGAGE_TEST_TOKEN", "unrelated-token"),
-        );
+        let output = search(port, "text", token);
         assert_eq!(
-            output.status.success(),
-            valid,
-            "{field} {bytes}: {output:?}"
+            output.status.code(),
+            Some(i32::from(!valid)),
+            "{path}: {output:?}"
         );
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
         if valid {
             assert_eq!(printed, reply);
         } else {
-            assert_eq!(printed["error"]["cause"], "invalid_server_response");
+            assert_eq!(
+                printed["error"]["cause"], "invalid_server_response",
+                "{path}"
+            );
+            assert!(output.stderr.is_empty());
+            assert!(!printed.to_string().contains(token));
         }
     }
 }

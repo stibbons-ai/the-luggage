@@ -113,6 +113,20 @@ pub fn job_at(url: &str, id: &str, json: bool) -> Output {
 }
 
 pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
+    client(url, "job", id, json, token)
+}
+
+pub fn search(port: u16, query: &str, token: &str) -> Output {
+    client(
+        &format!("http://127.0.0.1:{port}/mcp"),
+        "search",
+        query,
+        true,
+        token,
+    )
+}
+
+fn client(url: &str, operation: &str, input: &str, json: bool, token: &str) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.toml");
     fs::write(
@@ -122,7 +136,7 @@ pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
     .unwrap();
     let mut command = Command::new(BINARY);
     command
-        .args(["job", id, "--config"])
+        .args([operation, input, "--config"])
         .arg(config)
         .env("LUGGAGE_TEST_TOKEN", token);
     if json {

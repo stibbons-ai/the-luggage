@@ -53,9 +53,9 @@ An HTTP/1.x refusal that leaves an unread request body closes the connection. Op
 
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 
-The job's `state` remains `accepted`. Each source has separate `lexical` readiness: `pending`, `ready` or `failed`. The job is pending while any source is pending. Otherwise it is failed if any source failed, and ready only when all are ready. Retry of a failed revision is not supported yet; accepting the same content does not reset it. Look for an `extract` failure event to diagnose failures such as `invalid_original_utf8` and `extractor_panicked`.
+The job's `state` remains `accepted`. Each source has separate `lexical` readiness: `pending`, `ready` or `failed`. The job is pending while any source is pending. Otherwise it is failed if any source failed, and ready only when all are ready. Retry of a failed revision is not supported yet; accepting the same content does not reset it. Look for `extract` and `fail_revision` events to distinguish extraction errors from errors recording failure. Both identify the revision by fingerprint, without logging its content.
 
-Search with `luggage search "hello world" --json` or call MCP `luggage_search` with `{"query":"hello world","mode":"lexical"}`. This matches all terms as text, not search syntax. It returns up to ten memories from active revisions, with source key and revision hash, section position and heading, a verbatim excerpt, and match method `lexical`. Headings and excerpts are each bounded to 512 UTF-8 bytes in the reply; the stored memory stays verbatim. The previous revision stays active until its replacement is ready; submitting already-ready content can reactivate it.
+Search with `luggage search "hello world" --json` or call MCP `luggage_search` with `{"query":"hello world","mode":"lexical"}`. To search for a literal option, put `--` before the query, as in `luggage search -- --config --json`. Search matches all terms as text, not search syntax. It returns up to ten memories from active revisions, with source key and revision hash, section position and heading, a verbatim excerpt, and match method `lexical`. Headings and excerpts are each bounded to 512 UTF-8 bytes in the reply; the stored memory stays verbatim. The previous revision stays active until its replacement is ready; submitting already-ready content can reactivate it.
 
 ## Run under a supervisor
 
@@ -81,10 +81,10 @@ For macOS, save this as `~/Library/LaunchAgents/local.luggage.plist`. Adjust the
 
 Load with `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.luggage.plist"`. Unload with `launchctl bootout "gui/$(id -u)/local.luggage"`.
 
-Inspect the stderr log if restarts repeat. `workflow_abandoned` means recovery must continue in a fresh process. `workflow_identity_changed` means remove overrides of `DBOS__APPVERSION` and `DBOS__VMID`. `workflow_pool_failed`, `workflow_build_failed`, `workflow_launch_failed`, `workflow_reconciliation_failed` and `workflow_startup_deadline` mean admission never opened; inspect vault access, free disk space and other processes holding the database. `workflow_start_failed` means a job was accepted but scheduling hit a retryable error.
+Inspect the stderr log if restarts repeat. `workflow_abandoned` means recovery must continue in a fresh process. `workflow_identity_changed` means remove overrides of `DBOS__APPVERSION` and `DBOS__VMID`. `workflow_pool_failed`, `workflow_build_failed`, `workflow_launch_failed`, `workflow_reconciliation_failed` and `workflow_startup_deadline` mean admission never opened; inspect vault access, free disk space and other processes holding the database. The startup deadline applies separately to engine launch, the pending-job scan and each job repair; a large backlog can take longer. `workflow_start_failed` means a job was accepted but scheduling hit a retryable error.
 
 ## Diagnose failures
 
 For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means this attempt did not write; an earlier attempt with the same request ID may still commit. If `luggage_ingest` reports `unknown` or you get no reply, replay the identical request with the same request ID: when it succeeds, you get the existing job or a new acceptance, never two jobs. `luggage_job` and `luggage job` never write, so you can repeat them even after `unknown`. Never repeat an applied write under a new ID.
 
-Failure events carry `request_id_sha256` and `job_id_sha256` when those IDs are known; use `printf %s "$ID" | shasum -a 256` to find an ID's events.
+Failure events carry `request_id_sha256`, `job_id_sha256` or `revision_id_sha256` when those IDs are known; use `printf %s "$ID" | shasum -a 256` to find an ID's events.

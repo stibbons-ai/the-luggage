@@ -120,13 +120,7 @@ struct JobArgs {
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     query: String,
-    mode: SearchMode,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum SearchMode {
-    Lexical,
+    mode: String,
 }
 
 pub fn operation(name: &str) -> &'static str {
@@ -204,10 +198,10 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 })
             }
             SEARCH => {
-                let SearchArgs {
-                    query,
-                    mode: SearchMode::Lexical,
-                } = decode(arguments, op)?;
+                let SearchArgs { query, mode } = decode(arguments, op)?;
+                if mode != "lexical" {
+                    return Err(invalid(op, "invalid_tool_arguments"));
+                }
                 let query =
                     SearchQuery::new(query).ok_or_else(|| invalid(op, "invalid_search_query"))?;
                 blocking(&self.search, op, CALL_DEADLINE, disconnected, move || {
