@@ -15,9 +15,12 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "serve" => serve(None),
         [arg, flag, path] if arg == "serve" && flag == "--config" => serve(Some(path.into())),
-        [arg, id, options @ ..] if arg == "job" && id != "--json" && id != "--config" => {
-            match job_options(options) {
-                Some((json, path)) => client::job(id, json, path),
+        [arg, input, options @ ..]
+            if (arg == "job" || arg == "search") && input != "--json" && input != "--config" =>
+        {
+            match client_options(options) {
+                Some((json, path)) if arg == "search" => client::search(input, json, path),
+                Some((json, path)) => client::job(input, json, path),
                 None => usage(),
             }
         }
@@ -26,11 +29,13 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P]");
+    eprintln!(
+        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search <query> [--json] [--config P]"
+    );
     ExitCode::from(2)
 }
 
-fn job_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
+fn client_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
     let (mut json, mut config) = (false, None);
     while !args.is_empty() {
         match args {

@@ -280,7 +280,7 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
     let framing = "Content-Length: 100\r\nExpect: 100-continue\r\n";
-    let stalled = (0..16)
+    let stalled = (0..24)
         .map(|_| {
             let mut stream = raw(&server, framing);
             assert_eq!(status(&mut stream), 100);

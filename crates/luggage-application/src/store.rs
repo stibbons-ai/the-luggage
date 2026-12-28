@@ -69,6 +69,27 @@ impl StoreError {
         }
     }
 
+    pub fn extract(failure: StoreFailure) -> Self {
+        Self {
+            operation: "extract",
+            ..Self::read(failure)
+        }
+    }
+
+    pub fn extract_commit(failure: StoreFailure) -> Self {
+        Self {
+            commit: true,
+            ..Self::extract(failure)
+        }
+    }
+
+    pub fn search(failure: StoreFailure) -> Self {
+        Self {
+            operation: "search",
+            ..Self::read(failure)
+        }
+    }
+
     pub fn with_diagnostic_code(mut self, code: Option<i32>) -> Self {
         self.diagnostic_code = code;
         self
@@ -83,6 +104,9 @@ impl From<StoreError> for DomainError {
             StoreFailure::Conflict => (RequestConflict, "source_set_changed", Permanent),
             StoreFailure::NotFound => (JobNotFound, "job_missing", Permanent),
             StoreFailure::Busy => (StorageFailed, "storage_busy", Retryable),
+            StoreFailure::Full if error.operation == "extract" => {
+                (StorageFailed, "storage_full", Retryable)
+            }
             StoreFailure::Full => (StorageFailed, "storage_full", Permanent),
             StoreFailure::ReadOnly => (StorageFailed, "storage_read_only", Permanent),
             StoreFailure::Io => (StorageFailed, "storage_io", Retryable),
@@ -92,7 +116,12 @@ impl From<StoreError> for DomainError {
             StoreFailure::Other => (StorageFailed, "storage_other", Permanent),
         };
         let (retryability, effect) = if error.commit {
-            (Retryable, EffectStatus::Unknown)
+            let retryability = if error.operation == "ingest" {
+                Retryable
+            } else {
+                retryability
+            };
+            (retryability, EffectStatus::Unknown)
         } else {
             (retryability, EffectStatus::NotApplied)
         };

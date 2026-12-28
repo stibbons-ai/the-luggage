@@ -1,16 +1,30 @@
 use luggage_domain::{
-    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability,
-    SourceKey,
+    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, LexicalState, RequestId,
+    Retryability, SearchQuery, SearchResult, SourceKey,
 };
 use sha2::{Digest, Sha256};
 
-use crate::{IngestionStore, PreparedSource};
+use crate::{IngestionStore, PreparedSource, SearchStore};
 
-pub struct Ingestion<S>(S);
+/// Schedule durable work without blocking, after a job is accepted.
+pub trait WorkflowStart {
+    fn start(&self, job_id: &JobId);
+}
 
-impl<S: IngestionStore> Ingestion<S> {
-    pub fn new(store: S) -> Self {
-        Self(store)
+impl<F: Fn(&JobId)> WorkflowStart for F {
+    fn start(&self, job_id: &JobId) {
+        self(job_id);
+    }
+}
+
+pub struct Ingestion<S, W> {
+    store: S,
+    workflows: W,
+}
+
+impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
+    pub fn new(store: S, workflows: W) -> Self {
+        Self { store, workflows }
     }
 
     pub fn submit(
@@ -46,17 +60,29 @@ impl<S: IngestionStore> Ingestion<S> {
             })
             .collect::<Vec<_>>();
         let job_id = JobId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is visible ASCII");
-        self.0
+        let accepted = self
+            .store
             .submit(&request_id, &job_id, &prepared)
             .map_err(|error| {
                 let mut error = DomainError::from(error);
                 error.request_id = Some(request_id);
                 error
-            })
+            })?;
+        if accepted.lexical() == LexicalState::Pending {
+            self.workflows.start(&accepted.job_id);
+        }
+        Ok(accepted)
+    }
+
+    pub fn search(&self, query: &SearchQuery) -> Result<SearchResult, DomainError>
+    where
+        S: SearchStore,
+    {
+        Ok(self.store.search(query)?)
     }
 
     pub fn job(&self, job_id: JobId) -> Result<AcceptedJob, DomainError> {
-        self.0.job(&job_id).map_err(|error| {
+        self.store.job(&job_id).map_err(|error| {
             let mut error = DomainError::from(error);
             error.job_id = Some(job_id);
             error

@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{
+    receipt_identity,
     refusals::refusal,
     support::{Fixture, Server, TOKEN, lookup, run, tool_request},
 };
@@ -98,8 +99,10 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let job = &job["result"]["structuredContent"];
     assert_eq!(job["state"], "accepted");
     assert_eq!(
-        server.tool("luggage_ingest", input("proved-commit"))["result"]["structuredContent"],
-        *job
+        receipt_identity(
+            &server.tool("luggage_ingest", input("proved-commit"))["result"]["structuredContent"]
+        ),
+        receipt_identity(job)
     );
     let db = Connection::open(&fixture.vault).unwrap();
     assert_eq!(
@@ -201,20 +204,24 @@ fn overlapping_submissions_status_reads_and_cli_succeed() {
         8
     );
     let same = parallel(|_| submit("shared"));
-    assert!(same.iter().all(|job| job == &same[0]));
+    let identity = receipt_identity(&same[0]);
+    assert!(same.iter().all(|job| receipt_identity(job) == identity));
 
     parallel(|i| {
         let expected = &distinct[i];
         let reply = tool("luggage_job", json!({"job_id": expected["job_id"]}));
-        assert_eq!(&reply["result"]["structuredContent"], expected);
+        assert_eq!(
+            receipt_identity(&reply["result"]["structuredContent"]),
+            receipt_identity(expected)
+        );
     });
     parallel(|i| {
         let expected = &distinct[i];
         let cli = super::support::job(port, expected["job_id"].as_str().unwrap(), true);
         assert!(cli.status.success(), "{cli:?}");
         assert_eq!(
-            &serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
-            expected
+            receipt_identity(&serde_json::from_slice::<Value>(&cli.stdout).unwrap()),
+            receipt_identity(expected)
         );
     });
 }
@@ -399,8 +406,10 @@ fn lingering_refusal_does_not_hold_slots_or_delay_shutdown_to_the_cutoff() {
     let job = &accepted["result"]["structuredContent"];
     assert_eq!(job["state"], "accepted");
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id": job["job_id"]}))["result"]["structuredContent"],
-        *job
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id": job["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(job)
     );
     let mut idle = BufReader::new(TcpStream::connect(server.address).unwrap());
     idle.get_mut()

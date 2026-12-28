@@ -1,0 +1,247 @@
+use luggage_application::{
+    Extraction, ExtractionStore, Ingestion, IngestionStore, MemoryExtractor, PreparedSource,
+    SearchStore,
+};
+use luggage_domain::{
+    ContentHash, JobId, LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName,
+};
+use luggage_sqlite::SqliteStore;
+
+#[test]
+fn active_revision_follows_latest_ready_submission_not_completion_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let submit = |id: &str, hash, text: &str| {
+        let job = JobId::new(id.into()).unwrap();
+        let receipt = store
+            .submit(
+                &RequestId::new(id.into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new("sample".into()).unwrap(),
+                    hash: ContentHash::new([hash; 32]),
+                    content: text.as_bytes().to_vec(),
+                }],
+            )
+            .unwrap();
+        (store.job_revisions(&job).unwrap()[0], receipt)
+    };
+    let complete = |revision, text| {
+        store
+            .complete_revision(
+                revision,
+                &[Memory {
+                    text,
+                    heading: None,
+                }],
+            )
+            .unwrap()
+    };
+    let search = |text: &str| {
+        store
+            .search(&SearchQuery::new(text.into()).unwrap())
+            .unwrap()
+            .hits
+    };
+    let (first, original) = submit("first", 1, "needle first");
+    assert_eq!(original.lexical(), LexicalState::Pending);
+    assert!(search("needle").is_empty());
+    complete(first, "needle first");
+    assert_eq!(
+        store.job(&original.job_id).unwrap().lexical(),
+        LexicalState::Ready
+    );
+    let (second, _) = submit("second", 2, "needle second");
+    let (third, _) = submit("third", 3, "needle third");
+    assert_eq!(search("needle")[0].excerpt, "needle first");
+    complete(third, "needle third");
+    complete(second, "needle second");
+    complete(third, "needle third");
+    store.fail_revision(third).unwrap();
+    let hits = search("needle needle --");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].excerpt, "needle third");
+    let (reused, receipt) = submit("reactivate", 1, "needle first");
+    assert_eq!(reused, first);
+    assert_eq!(receipt.lexical(), LexicalState::Ready);
+    assert_eq!(search("needle")[0].excerpt, "needle first");
+}
+
+#[test]
+fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let job = JobId::new("lexical".into()).unwrap();
+    store
+        .submit(
+            &RequestId::new("lexical".into()).unwrap(),
+            &job,
+            &[PreparedSource {
+                key: SourceKey::new("sample".into()).unwrap(),
+                hash: ContentHash::new([2; 32]),
+                content: vec![],
+            }],
+        )
+        .unwrap();
+    let revision = store.job_revisions(&job).unwrap()[0];
+    let long = format!(
+        "{}\0 {} Grüße heading\n\u{1b}",
+        "é".repeat(12_000),
+        "🧳".repeat(200)
+    );
+    let huge_match = format!("a{}", "\u{308}".repeat(2048));
+    store
+        .complete_revision(
+            revision,
+            &[
+                Memory {
+                    text: "foo bar NEAR col:x",
+                    heading: None,
+                },
+                Memory {
+                    text: "foo OR bar",
+                    heading: Some("Operators".into()),
+                },
+                Memory {
+                    text: &long,
+                    heading: None,
+                },
+                Memory {
+                    text: &huge_match,
+                    heading: None,
+                },
+            ],
+        )
+        .unwrap();
+    let search = |text: &str| {
+        store
+            .search(&SearchQuery::new(text.into()).unwrap())
+            .unwrap()
+            .hits
+    };
+    for (query, positions) in [
+        ("-- foo *", vec![0, 1]),
+        ("foo OR \"bar", vec![1]),
+        ("NEAR(", vec![0]),
+        ("col:x", vec![0]),
+        ("*", vec![]),
+        ("--", vec![]),
+        ("\"", vec![]),
+    ] {
+        let mut actual = search(query)
+            .into_iter()
+            .map(|hit| hit.position)
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, positions, "{query}");
+    }
+    let longest = format!("{} ", "x ".repeat(SearchQuery::MAX_BYTES / 2 - 1) + "x");
+    assert_eq!(longest.len(), SearchQuery::MAX_BYTES);
+    assert_eq!(search(&longest)[0].position, 0);
+    for query in ["Grüße", "Gru\u{308}ße"] {
+        let hits = search(query);
+        assert_eq!(hits.len(), 1, "{query}");
+        let excerpt = &hits[0].excerpt;
+        assert!(excerpt.contains("Grüße"));
+        assert!(excerpt.len() <= luggage_domain::LexicalHit::MAX_EXCERPT_BYTES);
+        assert!(long.contains(excerpt));
+    }
+    let hits = search("a");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].position, 3);
+    assert!(huge_match.starts_with(&hits[0].excerpt));
+    assert!(hits[0].excerpt.len() <= luggage_domain::LexicalHit::MAX_EXCERPT_BYTES);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM memories WHERE position=0", [])
+        .unwrap();
+    let error = luggage_domain::DomainError::from(
+        store
+            .search(&SearchQuery::new("NEAR".into()).unwrap())
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (error.operation, error.cause),
+        ("search", "storage_corrupt")
+    );
+}
+
+#[test]
+fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
+    struct TestExtractor;
+    impl MemoryExtractor for TestExtractor {
+        fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+            assert_ne!(original, "panic");
+            vec![Memory {
+                text: original,
+                heading: None,
+            }]
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (observer, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let started = std::cell::RefCell::new(Vec::new());
+    let app = Ingestion::new(store, |id: &JobId| {
+        assert_eq!(observer.job(id).unwrap().lexical(), LexicalState::Pending);
+        started.borrow_mut().push(id.clone());
+    });
+    let submit = |id: &str, data: &[(&str, &[u8])]| {
+        app.submit(
+            RequestId::new(id.into()).unwrap(),
+            data.iter()
+                .map(|(key, value)| (SourceKey::new((*key).into()).unwrap(), value.to_vec()))
+                .collect(),
+        )
+        .unwrap()
+    };
+    let mixed = submit("z", &[("a", b"valid"), ("b", &[0xff]), ("c", b"panic")]);
+    let other = submit("a", &[("other", b"distinct")]);
+    assert_eq!(
+        *started.borrow(),
+        [mixed.job_id.clone(), other.job_id.clone()]
+    );
+    assert_eq!(
+        observer.unfinished_jobs().unwrap(),
+        [mixed.job_id.clone(), other.job_id.clone()]
+    );
+    let revisions = observer.job_revisions(&mixed.job_id).unwrap();
+    let extraction = Extraction::new(&observer, TestExtractor);
+    for (revision, cause) in [
+        (revisions[1], "invalid_original_utf8"),
+        (revisions[2], "extractor_panicked"),
+    ] {
+        let error = extraction.run(revision).unwrap_err();
+        assert_eq!(
+            (error.cause, error.retryability),
+            (cause, luggage_domain::Retryability::Permanent)
+        );
+        observer.fail_revision(revision).unwrap();
+        extraction.run(revision).unwrap();
+    }
+    assert_eq!(
+        observer.job(&mixed.job_id).unwrap().lexical(),
+        LexicalState::Pending
+    );
+    extraction.run(revisions[0]).unwrap();
+    let replay = submit("z", &[("a", b"valid"), ("b", &[0xff]), ("c", b"panic")]);
+    assert_eq!(replay.lexical(), LexicalState::Failed);
+    assert_eq!(
+        replay.sources.iter().map(|s| s.lexical).collect::<Vec<_>>(),
+        [
+            LexicalState::Ready,
+            LexicalState::Failed,
+            LexicalState::Failed
+        ]
+    );
+    assert_eq!(observer.job_revisions(&mixed.job_id).unwrap(), revisions);
+    assert_eq!(observer.unfinished_jobs().unwrap(), [other.job_id]);
+    assert_eq!(started.borrow().len(), 2);
+}

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability};
+use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, SearchQuery};
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 
@@ -21,34 +21,90 @@ const CALL_DEADLINE: Duration = Duration::from_secs(12);
 const MAX_JSON_RESPONSE: usize = 320 * 1024 * 1024;
 
 pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
-    let (success, data) = match lookup(id, path) {
+    let result = id
+        .to_str()
+        .and_then(|id| JobId::new(id.to_owned()))
+        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, "job", "invalid_job_id"))
+        .and_then(|id| {
+            request(
+                path,
+                "job",
+                "luggage_job",
+                json!({"job_id":id.as_str()}),
+                Some(&id),
+            )
+        });
+    print(result, json, |data| {
+        println!(
+            "Job {}: {} in {} (lexical: {})",
+            text(data, "job_id"),
+            text(data, "state"),
+            text(data, "vault"),
+            text(data, "lexical")
+        );
+        println!(
+            "Request: {}; accepted at {} ms since Unix epoch",
+            text(data, "request_id"),
+            data["accepted_at_unix_ms"]
+        );
+        if let Some(sources) = data["sources"].as_array() {
+            for source in sources {
+                println!(
+                    "  {} ({} bytes, SHA-256 {}; lexical: {})",
+                    text(source, "key"),
+                    source["bytes"],
+                    text(source, "sha256"),
+                    text(source, "lexical")
+                );
+            }
+        }
+    })
+}
+
+pub fn search(query: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
+    let result = query
+        .to_str()
+        .and_then(|query| SearchQuery::new(query.to_owned()))
+        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, "search", "invalid_search_query"))
+        .and_then(|query| {
+            request(
+                path,
+                "search",
+                "luggage_search",
+                json!({"query":query.as_str(), "mode":"lexical"}),
+                None,
+            )
+        });
+    print(result, json, |data| {
+        let hits = data["hits"].as_array().expect("validated results");
+        println!("{} lexical hits in {}", hits.len(), text(data, "vault"));
+        for hit in hits {
+            let source = &hit["source"];
+            println!(
+                "  {} [{}] section {}: {}",
+                text(source, "key"),
+                text(source, "sha256"),
+                hit["position"],
+                text(hit, "heading").escape_debug()
+            );
+            println!("    {}", text(hit, "excerpt").escape_debug());
+        }
+    })
+}
+
+fn print(
+    result: Result<(bool, Value), DomainError>,
+    json: bool,
+    readable: impl FnOnce(&Value),
+) -> ExitCode {
+    let (success, data) = match result {
         Ok(result) => result,
         Err(error) => (false, wire::error(&error)),
     };
     if json {
         println!("{data}");
     } else if success {
-        println!(
-            "Job {}: {} in {}",
-            text(&data, "job_id"),
-            text(&data, "state"),
-            text(&data, "vault")
-        );
-        println!(
-            "Request: {}; accepted at {} ms since Unix epoch",
-            text(&data, "request_id"),
-            data["accepted_at_unix_ms"]
-        );
-        if let Some(sources) = data["sources"].as_array() {
-            for source in sources {
-                println!(
-                    "  {} ({} bytes, SHA-256 {})",
-                    text(source, "key"),
-                    source["bytes"],
-                    text(source, "sha256")
-                );
-            }
-        }
+        readable(&data);
     } else {
         let error = &data["error"];
         eprintln!(
@@ -71,22 +127,34 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
-fn lookup(id: &OsStr, path: Option<PathBuf>) -> Result<(bool, Value), DomainError> {
-    let id = id
-        .to_str()
-        .and_then(|id| JobId::new(id.to_owned()))
-        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, "job", "invalid_job_id"))?;
-    let config = ClientConfig::load(path)?;
+fn request(
+    path: Option<PathBuf>,
+    operation: &'static str,
+    tool: &str,
+    arguments: Value,
+    id: Option<&JobId>,
+) -> Result<(bool, Value), DomainError> {
+    let config = ClientConfig::load(path, operation)?;
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    })
+    .to_string();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| wire::failure(ErrorCode::Internal, "job", "runtime_unavailable"))?;
-    let result = runtime.block_on(call(config, &id));
+        .map_err(|_| wire::failure(ErrorCode::Internal, operation, "runtime_unavailable"))?;
+    let result = runtime.block_on(call(config, operation, body, id));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
 
-async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainError> {
+async fn call(
+    config: ClientConfig,
+    operation: &'static str,
+    body: String,
+    id: Option<&JobId>,
+) -> Result<(bool, Value), DomainError> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -100,91 +168,94 @@ async fn call(config: ClientConfig, id: &JobId) -> Result<(bool, Value), DomainE
         .connect_timeout(CONNECT_DEADLINE)
         .timeout(CALL_DEADLINE)
         .build()
-        .map_err(|_| wire::failure(ErrorCode::Internal, "job", "http_client_unavailable"))?;
+        .map_err(|_| wire::failure(ErrorCode::Internal, operation, "http_client_unavailable"))?;
     let response = client
         .post(config.url)
         .bearer_auth(&config.token)
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(
-            json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "luggage_job", "arguments": {"job_id": id.as_str()}},
-            })
-            .to_string(),
-        )
+        .body(body)
         .send()
         .await
-        .map_err(transport_failure)?;
+        .map_err(|error| transport_failure(operation, error))?;
     let status = response.status();
-    let body = read_body(response, MAX_JSON_RESPONSE).await?;
-    reply::decode(&body, status == StatusCode::OK, id, &config.token).ok_or_else(|| refusal(status))
+    let body = read_body(operation, response, MAX_JSON_RESPONSE).await?;
+    reply::decode(&body, status == StatusCode::OK, id, &config.token)
+        .ok_or_else(|| refusal(operation, status))
 }
 
-async fn read_body(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, DomainError> {
+async fn read_body(
+    operation: &'static str,
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, DomainError> {
     let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
-            deadline()
+            deadline(operation)
         } else {
-            refusal(status)
+            refusal(operation, status)
         }
     })? {
         if chunk.len() > cap - body.len() {
-            return Err(refusal(status));
+            return Err(refusal(operation, status));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
-fn refusal(status: StatusCode) -> DomainError {
+fn refusal(operation: &'static str, status: StatusCode) -> DomainError {
     if status == StatusCode::SERVICE_UNAVAILABLE {
         DomainError::new(
             ErrorCode::Overloaded,
-            "http",
+            if operation == "job" {
+                "http"
+            } else {
+                operation
+            },
             "server_unavailable",
             Retryability::Retryable,
             EffectStatus::NotApplied,
         )
     } else if status.is_server_error() {
-        unavailable("mcp_transport_failed")
+        unavailable(operation, "mcp_transport_failed")
     } else {
-        invalid_response()
+        wire::failure(
+            ErrorCode::TransportFailed,
+            operation,
+            "invalid_server_response",
+        )
     }
 }
 
-fn transport_failure(error: reqwest::Error) -> DomainError {
+fn transport_failure(operation: &'static str, error: reqwest::Error) -> DomainError {
     if error.is_connect() {
-        unavailable("server_unreachable")
+        unavailable(operation, "server_unreachable")
     } else if error.is_timeout() {
-        deadline()
+        deadline(operation)
     } else {
-        unavailable("mcp_transport_failed")
+        unavailable(operation, "mcp_transport_failed")
     }
 }
 
-fn unavailable(cause: &'static str) -> DomainError {
+fn unavailable(operation: &'static str, cause: &'static str) -> DomainError {
     DomainError::new(
         ErrorCode::TransportFailed,
-        "job",
+        operation,
         cause,
         Retryability::Retryable,
         EffectStatus::NotApplied,
     )
 }
 
-fn deadline() -> DomainError {
+fn deadline(operation: &'static str) -> DomainError {
     DomainError::new(
         ErrorCode::DeadlineExceeded,
-        "job",
+        operation,
         "client_deadline",
         Retryability::Retryable,
         EffectStatus::Unknown,
     )
-}
-
-fn invalid_response() -> DomainError {
-    wire::failure(ErrorCode::TransportFailed, "job", "invalid_server_response")
 }

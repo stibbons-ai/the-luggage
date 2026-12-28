@@ -42,7 +42,7 @@ async fn read_peer(reply: &'static str, cap: usize, stalled: bool) -> Result<Vec
         .send()
         .await
         .unwrap();
-    let body = read_body(response, cap).await;
+    let body = read_body("job", response, cap).await;
     drop(release);
     peer.join().unwrap();
     body
@@ -94,7 +94,7 @@ async fn connect_timeout_reports_not_applied() {
         transport.is_connect() && transport.is_timeout(),
         "{transport:?}"
     );
-    let error = transport_failure(transport);
+    let error = transport_failure("job", transport);
     assert_eq!(
         (error.code, error.cause, error.effect),
         (

@@ -115,7 +115,7 @@ fn invalid_invocations_report_usage() {
         assert!(output.stdout.is_empty());
         assert_eq!(
             output.stderr,
-            b"Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P]\n"
+            b"Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search <query> [--json] [--config P]\n"
         );
     }
 }

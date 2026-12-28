@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::request::Parts;
-use luggage_application::{Ingestion, IngestionStore};
+use luggage_application::{Ingestion, IngestionStore, SearchStore};
 use luggage_domain::{
-    AcceptedJob, DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey,
+    DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SearchQuery, SourceKey,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -28,11 +28,15 @@ const CALL_DEADLINE: Duration = Duration::from_secs(10);
 pub const OPERATION_CAPACITY: usize = 8;
 const INGEST: &str = "luggage_ingest";
 const JOB: &str = "luggage_job";
+const SEARCH: &str = "luggage_search";
+
+type Start = Box<dyn Fn(&JobId) + Send + Sync>;
 
 pub struct Tools<S> {
-    ingestion: Arc<Ingestion<S>>,
+    ingestion: Arc<Ingestion<S, Start>>,
     submissions: OperationPool,
     status: OperationPool,
+    search: OperationPool,
 }
 
 #[derive(Clone)]
@@ -56,16 +60,18 @@ impl<S> Clone for Tools<S> {
             ingestion: self.ingestion.clone(),
             submissions: self.submissions.clone(),
             status: self.status.clone(),
+            search: self.search.clone(),
         }
     }
 }
 
 impl<S: IngestionStore> Tools<S> {
-    pub fn new(store: S) -> Self {
+    pub fn new(store: S, start: impl Fn(&JobId) + Send + Sync + 'static) -> Self {
         Self {
-            ingestion: Arc::new(Ingestion::new(store)),
+            ingestion: Arc::new(Ingestion::new(store, Box::new(start) as Start)),
             submissions: OperationPool::new(),
             status: OperationPool::new(),
+            search: OperationPool::new(),
         }
     }
 
@@ -74,12 +80,17 @@ impl<S: IngestionStore> Tools<S> {
     ) -> (
         tokio::sync::SemaphorePermit<'_>,
         tokio::sync::SemaphorePermit<'_>,
+        tokio::sync::SemaphorePermit<'_>,
     ) {
-        let (writes, reads) =
-            tokio::join!(self.submissions.slot.acquire(), self.status.slot.acquire());
+        let (writes, reads, search) = tokio::join!(
+            self.submissions.slot.acquire(),
+            self.status.slot.acquire(),
+            self.search.slot.acquire()
+        );
         (
             writes.expect("submission pool is open"),
             reads.expect("status pool is open"),
+            search.expect("search pool is open"),
         )
     }
 }
@@ -104,10 +115,24 @@ struct JobArgs {
     job_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArgs {
+    query: String,
+    mode: SearchMode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SearchMode {
+    Lexical,
+}
+
 pub fn operation(name: &str) -> &'static str {
     match name {
         INGEST => "ingest",
         JOB => "job",
+        SEARCH => "search",
         _ => "mcp",
     }
 }
@@ -121,12 +146,12 @@ pub fn failed(correlation: Uuid, error: &DomainError) -> CallToolResult {
     CallToolResult::structured_error(wire::error(error))
 }
 
-impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
+impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
     async fn execute(
         &self,
         request: CallToolRequestParams,
         disconnected: &CancellationToken,
-    ) -> Result<AcceptedJob, DomainError> {
+    ) -> Result<Value, DomainError> {
         let op = operation(&request.name);
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let app = self.ingestion.clone();
@@ -156,6 +181,7 @@ impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
                     move || app.submit(request_id, sources),
                 )
                 .await
+                .map(|job| wire::receipt(&job))
                 .map_err(|mut error| {
                     error.request_id = Some(id);
                     error
@@ -170,10 +196,24 @@ impl<S: IngestionStore + Send + Sync + 'static> Tools<S> {
                     app.job(job_id)
                 })
                 .await
+                .map(|job| wire::receipt(&job))
                 .map_err(|mut error| {
                     error.job_id = Some(id);
                     error
                 })
+            }
+            SEARCH => {
+                let SearchArgs {
+                    query,
+                    mode: SearchMode::Lexical,
+                } = decode(arguments, op)?;
+                let query =
+                    SearchQuery::new(query).ok_or_else(|| invalid(op, "invalid_search_query"))?;
+                blocking(&self.search, op, CALL_DEADLINE, disconnected, move || {
+                    app.search(&query)
+                })
+                .await
+                .map(|result| wire::search(&result))
             }
             _ => Err(invalid(op, "unknown_tool")),
         }
@@ -184,13 +224,13 @@ fn decode<T: DeserializeOwned>(value: Value, operation: &'static str) -> Result<
     serde_json::from_value(value).map_err(|_| invalid(operation, "invalid_tool_arguments"))
 }
 
-async fn blocking(
+async fn blocking<T: Send + 'static>(
     pool: &OperationPool,
     operation: &'static str,
     budget: Duration,
     disconnected: &CancellationToken,
-    call: impl FnOnce() -> Result<AcceptedJob, DomainError> + Send + 'static,
-) -> Result<AcceptedJob, DomainError> {
+    call: impl FnOnce() -> Result<T, DomainError> + Send + 'static,
+) -> Result<T, DomainError> {
     let deadline = Instant::now() + budget;
     let overloaded = |cause| {
         DomainError::new(
@@ -262,8 +302,8 @@ async fn blocking(
     }
 }
 
-fn definitions() -> &'static [Tool; 2] {
-    static TOOLS: std::sync::LazyLock<[Tool; 2]> = std::sync::LazyLock::new(|| {
+fn definitions() -> &'static [Tool; 3] {
+    static TOOLS: std::sync::LazyLock<[Tool; 3]> = std::sync::LazyLock::new(|| {
         let schema = |value: Value| value.as_object().expect("object schema").clone();
         [
             Tool::new(
@@ -285,6 +325,15 @@ fn definitions() -> &'static [Tool; 2] {
                     "properties": {"job_id": {"type": "string"}},
                 })),
             ),
+            Tool::new(
+                SEARCH,
+                "Find memories by exact text in the active vault.",
+                schema(json!({
+                    "type": "object", "required": ["query", "mode"], "additionalProperties": false,
+                    "properties": {"query": {"type": "string", "maxLength": SearchQuery::MAX_BYTES},
+                        "mode": {"type": "string", "enum": ["lexical"]}},
+                })),
+            ),
         ]
     });
     &TOOLS
@@ -299,7 +348,7 @@ fn correlation(context: &RequestContext<RoleServer>) -> Uuid {
         .unwrap_or_else(Uuid::new_v4)
 }
 
-impl<S: IngestionStore + Send + Sync + 'static> ServerHandler for Tools<S> {
+impl<S: IngestionStore + SearchStore + Send + Sync + 'static> ServerHandler for Tools<S> {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("luggage", env!("CARGO_PKG_VERSION")))
@@ -323,7 +372,7 @@ impl<S: IngestionStore + Send + Sync + 'static> ServerHandler for Tools<S> {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let result = match self.execute(request, &context.ct).await {
-            Ok(job) => CallToolResult::structured(wire::receipt(&job)),
+            Ok(reply) => CallToolResult::structured(reply),
             Err(error) => failed(correlation(&context), &error),
         };
         Ok(result.into())
@@ -334,6 +383,7 @@ impl<S: IngestionStore + Send + Sync + 'static> ServerHandler for Tools<S> {
 mod tests {
     use super::*;
     use luggage_application::{PreparedSource, StoreError, StoreFailure};
+    use luggage_domain::AcceptedJob;
     use std::sync::{Mutex, mpsc};
     use tokio::{sync::oneshot, time::timeout};
 
@@ -363,10 +413,13 @@ mod tests {
     async fn operation_deadline_keeps_submission_slot_until_store_finishes() {
         let (entered, started) = oneshot::channel();
         let (release, stalled) = mpsc::channel();
-        let tools = Tools::new(StalledStore {
-            entered: Mutex::new(Some(entered)),
-            release: Mutex::new(stalled),
-        });
+        let tools = Tools::new(
+            StalledStore {
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(stalled),
+            },
+            |_| {},
+        );
         let app = tools.ingestion.clone();
         let pool = tools.submissions.clone();
         let running = tokio::spawn(async move {
@@ -401,7 +454,7 @@ mod tests {
                 EffectStatus::Unknown
             )
         );
-        let next = blocking(
+        let next = blocking::<AcceptedJob>(
             &tools.submissions,
             "ingest",
             Duration::from_millis(30),
@@ -438,10 +491,13 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_leaves_the_slot_to_a_request_still_being_served() {
-        let tools = Tools::new(StalledStore {
-            entered: Mutex::new(None),
-            release: Mutex::new(mpsc::channel().1),
-        });
+        let tools = Tools::new(
+            StalledStore {
+                entered: Mutex::new(None),
+                release: Mutex::new(mpsc::channel().1),
+            },
+            |_| {},
+        );
         let serving = async {
             tokio::task::yield_now().await;
             let app = tools.ingestion.clone();

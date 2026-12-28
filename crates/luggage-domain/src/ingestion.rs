@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::LexicalState;
+
 macro_rules! validated_string {
     ($name:ident, $valid:expr) => {
         #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -67,4 +69,71 @@ pub struct SourceReceipt {
     pub key: SourceKey,
     pub hash: ContentHash,
     pub bytes: u64,
+    pub lexical: LexicalState,
+}
+
+impl AcceptedJob {
+    pub fn lexical(&self) -> LexicalState {
+        let mut state = LexicalState::Ready;
+        for source in &self.sources {
+            match source.lexical {
+                LexicalState::Pending => return LexicalState::Pending,
+                LexicalState::Failed => state = LexicalState::Failed,
+                LexicalState::Ready => (),
+            }
+        }
+        state
+    }
+}
+
+validated_string!(SearchQuery, |value: &str| value.len()
+    <= SearchQuery::MAX_BYTES
+    && !value.trim().is_empty()
+    && !value.contains('\0'));
+
+impl SearchQuery {
+    pub const MAX_BYTES: usize = 4096;
+}
+
+/// Internal revision identity for durable work; not part of a public reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RevisionId(i64);
+
+impl RevisionId {
+    pub fn new(value: i64) -> Option<Self> {
+        (value > 0).then_some(Self(value))
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Memory<'a> {
+    pub text: &'a str,
+    pub heading: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct LexicalHit {
+    pub key: SourceKey,
+    pub hash: ContentHash,
+    pub heading: Option<String>,
+    pub position: u64,
+    pub excerpt: String,
+}
+
+impl LexicalHit {
+    pub const MAX_EXCERPT_BYTES: usize = 512;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SearchResult {
+    pub vault: VaultName,
+    pub hits: Vec<LexicalHit>,
+}
+
+impl SearchResult {
+    pub const MAX_HITS: usize = 10;
 }

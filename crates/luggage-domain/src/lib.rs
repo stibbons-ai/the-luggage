@@ -2,7 +2,8 @@ use std::{error::Error, fmt};
 
 mod ingestion;
 pub use ingestion::{
-    AcceptedJob, ContentHash, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, JobId, LexicalHit, Memory, RequestId, RevisionId, SearchQuery,
+    SearchResult, SourceKey, SourceReceipt, VaultName,
 };
 
 macro_rules! named_enum {
@@ -28,6 +29,12 @@ macro_rules! named_enum {
         }
     };
 }
+
+named_enum!(LexicalState {
+    Pending = "pending",
+    Ready = "ready",
+    Failed = "failed",
+});
 
 named_enum!(ErrorCode {
     InvalidRequest = "invalid_request",

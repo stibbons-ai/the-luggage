@@ -1,5 +1,5 @@
 use luggage_domain::{
-    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability,
+    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability, SearchResult,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub fn receipt(job: &AcceptedJob) -> Value {
     let sources = job.sources.iter().map(|source| json!({
         "key": source.key.as_str(), "sha256": source.hash.to_string(), "bytes": source.bytes,
+        "lexical": source.lexical.as_str(),
     })).collect::<Vec<_>>();
     let mut result = json!({
         "schema_version": 1,
@@ -15,10 +16,26 @@ pub fn receipt(job: &AcceptedJob) -> Value {
         "request_id": job.request_id.as_str(),
         "vault": job.vault.as_str(),
         "state": "accepted",
+        "lexical": job.lexical().as_str(),
         "accepted_at_unix_ms": job.accepted_at_unix_ms,
     });
     result["sources"] = Value::Array(sources);
     result
+}
+
+pub fn search(result: &SearchResult) -> Value {
+    let hits = result
+        .hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "source": {"key": hit.key.as_str(), "sha256": hit.hash.to_string()},
+                "heading": hit.heading, "position": hit.position, "excerpt": hit.excerpt,
+                "match_methods": ["lexical"],
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"schema_version": 1, "vault": result.vault.as_str(), "mode": "lexical", "hits": hits})
 }
 
 pub fn error(error: &DomainError) -> Value {

@@ -10,7 +10,7 @@ use std::{
 };
 
 use luggage_application::{PreparedSource, StoreError};
-use luggage_domain::{AcceptedJob, VaultName};
+use luggage_domain::{AcceptedJob, SearchQuery, SearchResult, VaultName};
 use rusqlite::Connection;
 
 use super::*;
@@ -54,6 +54,12 @@ impl IngestionStore for FaultStore {
             std::io::stdin().read_exact(&mut [0]).unwrap();
         }
         self.0.job(job)
+    }
+}
+
+impl SearchStore for FaultStore {
+    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
+        self.0.search(query)
     }
 }
 

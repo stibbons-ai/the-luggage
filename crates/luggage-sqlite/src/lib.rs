@@ -1,27 +1,34 @@
+mod lexical;
 mod vault;
 
 use std::{path::Path, sync::Mutex};
 
 use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure};
 use luggage_domain::{
-    AcceptedJob, ContentHash, DomainError, JobId, RequestId, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, DomainError, JobId, LexicalState, RequestId, SourceKey,
+    SourceReceipt, VaultName,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub struct SqliteStore {
     vault: VaultName,
     read: Mutex<Connection>,
+    extraction: Mutex<Connection>,
+    search: Mutex<Connection>,
+    // Drop read connections before the writer so SQLite can clean up the WAL.
     write: Mutex<Connection>,
 }
 
 impl SqliteStore {
     pub fn open(path: &Path, name: VaultName) -> Result<(Self, bool), DomainError> {
-        let (write, read, created) = vault::open(path, &name)?;
+        let (write, [read, extraction, search], created) = vault::open(path, &name)?;
         Ok((
             Self {
                 vault: name,
                 write: Mutex::new(write),
                 read: Mutex::new(read),
+                extraction: Mutex::new(extraction),
+                search: Mutex::new(search),
             },
             created,
         ))
@@ -46,7 +53,7 @@ impl SqliteStore {
             .ok_or_else(|| stage(StoreFailure::NotFound))?;
         let mut statement = db
             .prepare(
-                "SELECT s.key, r.hash, length(r.original), j.source_id IS r.source_id AND s.id IS NOT NULL
+                "SELECT s.key, r.hash, length(r.original), j.source_id IS r.source_id AND s.id IS NOT NULL, r.lexical
                  FROM job_revisions j
                  LEFT JOIN revisions r ON r.id=j.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id
@@ -63,10 +70,17 @@ impl SqliteStore {
             let key = SourceKey::new(key).ok_or_else(corrupt)?;
             let hash = row.get::<_, [u8; 32]>(1).map_err(|_| corrupt())?;
             let bytes: i64 = row.get(2).map_err(sql_error)?;
+            let lexical = LexicalState::parse(
+                row.get_ref(4)
+                    .and_then(|v| Ok(v.as_str()?))
+                    .map_err(|_| corrupt())?,
+            )
+            .ok_or_else(corrupt)?;
             sources.push(SourceReceipt {
                 key,
                 hash: ContentHash::new(hash),
                 bytes: bytes.try_into().map_err(|_| corrupt())?,
+                lexical,
             });
         }
         if sources.is_empty() {
@@ -131,7 +145,8 @@ impl IngestionStore for SqliteStore {
                 .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
                 .map_err(before_commit)?;
             let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash) SELECT id, ?2, ?3 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
-            let mut membership = tx.prepare("INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT ?1, r.source_id, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3").map_err(before_commit)?;
+            let mut membership = tx.prepare("INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT ?1, r.source_id, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3 RETURNING source_id").map_err(before_commit)?;
+            let mut refresh = tx.prepare(lexical::REFRESH_ACTIVE).map_err(before_commit)?;
             for input in sources {
                 let key = input.key.as_str();
                 let hash = input.hash.as_bytes();
@@ -139,13 +154,12 @@ impl IngestionStore for SqliteStore {
                 revision
                     .execute(params![key, input.content, hash])
                     .map_err(before_commit)?;
-                if membership
-                    .execute(params![job_id.as_str(), key, hash])
+                let source_id: i64 = membership
+                    .query_row(params![job_id.as_str(), key, hash], |row| row.get(0))
+                    .optional()
                     .map_err(before_commit)?
-                    != 1
-                {
-                    return Err(StoreError::submit(StoreFailure::Constraint));
-                }
+                    .ok_or_else(|| StoreError::submit(StoreFailure::Constraint))?;
+                refresh.execute([source_id]).map_err(before_commit)?;
             }
         }
         let result = self.receipt(&tx, job_id.clone(), StoreError::submit)?;
@@ -175,13 +189,14 @@ fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> Sto
         Some(OutOfMemory) => StoreFailure::OutOfMemory,
         _ => StoreFailure::Other,
     };
-    stage(kind).with_diagnostic_code(error.sqlite_error().map(|error| error.extended_code.get()))
+    stage(kind).with_diagnostic_code(error.sqlite_error().map(|error| error.extended_code))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luggage_application::Ingestion;
+    use luggage_application::{Ingestion, SearchStore};
+    use luggage_domain::{Retryability, SearchQuery};
 
     #[test]
     fn maps_distinct_sqlite_failures() {
@@ -214,6 +229,29 @@ mod tests {
                 "SQLite code {code}"
             );
             assert_eq!(actual.diagnostic_code, Some(code));
+            let extraction = DomainError::from(failure(
+                rusqlite::Error::SqliteFailure(Error::new(code), None),
+                StoreError::extract,
+            ));
+            let retryable = matches!(
+                code,
+                SQLITE_BUSY
+                    | SQLITE_LOCKED
+                    | SQLITE_PROTOCOL
+                    | SQLITE_FULL
+                    | SQLITE_IOERR
+                    | SQLITE_IOERR_FSYNC
+                    | SQLITE_IOERR_READ
+                    | SQLITE_NOMEM
+                    | SQLITE_CANTOPEN
+            );
+            assert_eq!(
+                extraction.retryability == Retryability::Retryable,
+                retryable,
+                "SQLite code {code}"
+            );
+            assert_eq!(extraction.cause, actual.cause);
+            assert_eq!(extraction.diagnostic_code, Some(code));
         }
     }
 
@@ -247,6 +285,57 @@ mod tests {
             let read = receive.recv_timeout(Duration::from_secs(3));
             drop(lock);
             assert_eq!(read.expect("job read blocked on writer").unwrap(), accepted);
+        });
+    }
+
+    #[test]
+    fn held_search_connection_does_not_block_submit_or_status() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let job = JobId::new("on-overlap".into()).unwrap();
+        let request = RequestId::new("on-overlap".into()).unwrap();
+        let source = PreparedSource {
+            key: SourceKey::new("source".into()).unwrap(),
+            hash: ContentHash::new([2; 32]),
+            content: vec![],
+        };
+        thread::scope(|scope| {
+            let held_search = store.search.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let (store, job) = (&store, &job);
+            scope.spawn(move || {
+                let accepted = store.submit(&request, job, &[source]).unwrap();
+                send.send((accepted, store.job(job).unwrap())).unwrap();
+            });
+            let receipts = receive.recv_timeout(Duration::from_secs(3));
+            drop(held_search);
+            let (accepted, lookup) = receipts.expect("search blocked submission or status");
+            assert_eq!(accepted, lookup);
+        });
+
+        thread::scope(|scope| {
+            let held_writer = store.write.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                send.send(store.search(&SearchQuery::new("missing".into()).unwrap()))
+                    .unwrap();
+            });
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(held_writer);
+            assert!(
+                result
+                    .expect("writer blocked search")
+                    .unwrap()
+                    .hits
+                    .is_empty()
+            );
         });
     }
 
@@ -295,7 +384,7 @@ mod tests {
                     db.execute_batch(&limit).unwrap();
                 }
             }
-            let error = Ingestion::new(store)
+            let error = Ingestion::new(store, |_: &JobId| {})
                 .submit(
                     RequestId::new("test".into()).unwrap(),
                     vec![(SourceKey::new("source".into()).unwrap(), content)],

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use luggage_domain::{
-    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey,
-    SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalHit, LexicalState, RequestId,
+    Retryability, SearchResult, SourceKey, SourceReceipt, VaultName,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -49,6 +49,7 @@ struct Receipt {
     request_id: String,
     vault: String,
     state: String,
+    lexical: String,
     accepted_at_unix_ms: i64,
     sources: Vec<Source>,
 }
@@ -58,6 +59,31 @@ struct Source {
     key: String,
     sha256: String,
     bytes: u64,
+    lexical: String,
+}
+
+#[derive(Deserialize)]
+struct SearchReply {
+    schema_version: u32,
+    vault: String,
+    mode: String,
+    hits: Vec<Hit>,
+}
+
+#[derive(Deserialize)]
+struct Hit {
+    source: Provenance,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    heading: Option<String>,
+    position: u64,
+    excerpt: String,
+    match_methods: [String; 1],
+}
+
+#[derive(Deserialize)]
+struct Provenance {
+    key: String,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -79,8 +105,13 @@ struct FailureBody {
     job_id: Option<String>,
 }
 
-/// Rebuilds a reply for `id` only from validated, non-secret peer fields.
-pub(super) fn decode(body: &[u8], http_ok: bool, id: &JobId, token: &str) -> Option<(bool, Value)> {
+/// Rebuilds a reply from validated peer fields; `None` selects lexical search.
+pub(super) fn decode(
+    body: &[u8],
+    http_ok: bool,
+    id: Option<&JobId>,
+    token: &str,
+) -> Option<(bool, Value)> {
     let envelope: Envelope = object(body)?;
     let (success, payload) = if let Some(version) = envelope.jsonrpc {
         if serde_json::from_str::<String>(version.get()).ok()? != "2.0" || envelope.id?.get() != "1"
@@ -106,10 +137,10 @@ pub(super) fn decode(body: &[u8], http_ok: bool, id: &JobId, token: &str) -> Opt
     } else {
         return None;
     };
-    let value = if success {
-        receipt(object(payload)?, id, token)?
-    } else {
-        failure(object(payload)?, id, token)?
+    let value = match (success, id) {
+        (true, Some(id)) => receipt(object(payload)?, id, token)?,
+        (true, None) => search(object(payload)?, token)?,
+        (false, _) => failure(object(payload)?, id, token)?,
     };
     Some((success, value))
 }
@@ -147,6 +178,7 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
                 key: SourceKey::new(source.key)?,
                 hash: hash(&source.sha256)?,
                 bytes: source.bytes,
+                lexical: LexicalState::parse(&source.lexical)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -154,12 +186,55 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
     if sources.iter().any(|source| !keys.insert(&source.key)) {
         return None;
     }
-    Some(wire::receipt(&AcceptedJob {
+    let job = AcceptedJob {
         job_id: id.clone(),
         request_id: RequestId::new(receipt.request_id)?,
         vault: VaultName::new(receipt.vault)?,
         accepted_at_unix_ms: receipt.accepted_at_unix_ms,
         sources,
+    };
+    (receipt.lexical == job.lexical().as_str()).then(|| wire::receipt(&job))
+}
+
+fn search(reply: SearchReply, token: &str) -> Option<Value> {
+    if reply.schema_version != 1
+        || reply.mode != "lexical"
+        || reply.vault.contains(token)
+        || reply.hits.len() > SearchResult::MAX_HITS
+    {
+        return None;
+    }
+    let mut keys = BTreeSet::new();
+    let hits = reply
+        .hits
+        .into_iter()
+        .map(|hit| {
+            if hit.source.key.contains(token)
+                || hit.source.sha256.contains(token)
+                || hit.excerpt.is_empty()
+                || hit.excerpt.len() > LexicalHit::MAX_EXCERPT_BYTES
+                || hit.match_methods != ["lexical"]
+            {
+                return None;
+            }
+            Some(LexicalHit {
+                key: SourceKey::new(hit.source.key)?,
+                hash: hash(&hit.source.sha256)?,
+                heading: hit.heading,
+                position: hit.position,
+                excerpt: hit.excerpt,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if hits
+        .iter()
+        .any(|hit| !keys.insert((&hit.key, hit.position)))
+    {
+        return None;
+    }
+    Some(wire::search(&SearchResult {
+        vault: VaultName::new(reply.vault)?,
+        hits,
     }))
 }
 
@@ -168,7 +243,7 @@ fn failure(
         schema_version,
         error,
     }: Failure,
-    id: &JobId,
+    id: Option<&JobId>,
     token: &str,
 ) -> Option<Value> {
     let valid = schema_version == 1
@@ -179,7 +254,10 @@ fn failure(
         && identifier(&error.cause)
         && !error.operation.contains(token)
         && !error.cause.contains(token)
-        && error.job_id.as_deref().is_none_or(|job| job == id.as_str())
+        && error
+            .job_id
+            .as_deref()
+            .is_none_or(|job| id.is_some_and(|id| job == id.as_str()))
         && error.request_id.as_ref().is_none_or(|request| {
             !request.contains(token) && RequestId::new(request.clone()).is_some()
         });

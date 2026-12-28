@@ -112,8 +112,8 @@ fn protocol(data: &Value) -> Value {
 fn receipt() -> Value {
     json!({
         "schema_version": 1, "job_id": "missing", "request_id": "request", "vault": "work",
-        "state": "accepted", "accepted_at_unix_ms": 1,
-        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3}],
+        "state": "accepted", "lexical": "pending", "accepted_at_unix_ms": 1,
+        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"}],
     })
 }
 
@@ -173,6 +173,10 @@ fn malformed_replies_are_refused_without_echoing_them() {
         without(receipt(), "", "vault"),
         without(receipt(), "", "accepted_at_unix_ms"),
         without(receipt(), "", "sources"),
+        without(receipt(), "", "lexical"),
+        without(receipt(), source, "lexical"),
+        with(receipt(), "/lexical", json!("ready")),
+        with(receipt(), "/sources/0/lexical", json!(MARKER)),
         without(receipt(), source, "sha256"),
         with(receipt(), "/schema_version", json!(2)),
         with(receipt(), "/state", json!(MARKER)),
@@ -246,9 +250,9 @@ fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
             receipt(),
             "/sources",
             json!([
-                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3},
-                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3},
-                {"key": "a", "sha256": hash, "bytes": 3},
+                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
+                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
+                {"key": "a", "sha256": hash, "bytes": 3, "lexical": "pending"},
             ]),
         );
         let body = envelope(structured(false, &reply)).to_string();

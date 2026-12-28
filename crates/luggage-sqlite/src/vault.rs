@@ -11,13 +11,13 @@ use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultNa
 use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(750);
 
 pub(crate) fn open(
     path: &Path,
     vault: &VaultName,
-) -> Result<(Connection, Connection, bool), DomainError> {
+) -> Result<(Connection, [Connection; 3], bool), DomainError> {
     open_with_wal_sync(path, vault, flush_wal)
 }
 
@@ -36,7 +36,7 @@ fn open_with_wal_sync(
     path: &Path,
     vault: &VaultName,
     sync_wal: impl FnOnce(&File) -> io::Result<()>,
-) -> Result<(Connection, Connection, bool), DomainError> {
+) -> Result<(Connection, [Connection; 3], bool), DomainError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -88,6 +88,11 @@ fn open_with_wal_sync(
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(file_error(error)),
     }
+    let extraction = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    let search = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    verify(&extraction, vault)?;
+    verify(&search, vault)?;
+    super::lexical::prepare(&search).map_err(sql_error)?;
     let write = open_writer(&path, identity, vault)?;
     let mode: String = write
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -100,7 +105,7 @@ fn open_with_wal_sync(
     File::open(path.parent().expect("canonical vault file has a parent"))
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
-    Ok((write, read, new))
+    Ok((write, [read, extraction, search], new))
 }
 
 fn orphaned_sidecar(path: &Path) -> Result<bool, DomainError> {
@@ -322,7 +327,7 @@ mod tests {
         assert!(expected.len() > 0);
 
         let mut synced = false;
-        let (_, read, _) = open_with_wal_sync(&path, &name, |file| {
+        let (_, [read, ..], _) = open_with_wal_sync(&path, &name, |file| {
             let actual = file.metadata().unwrap();
             assert_eq!(
                 (actual.dev(), actual.ino()),

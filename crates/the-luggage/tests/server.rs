@@ -17,6 +17,121 @@ use std::{
 use serde_json::{Value, json};
 use support::{Fixture, TOKEN};
 
+fn receipt_identity(receipt: &Value) -> Value {
+    let mut identity = receipt.clone();
+    identity.as_object_mut().unwrap().remove("lexical");
+    for source in identity["sources"].as_array_mut().unwrap() {
+        source.as_object_mut().unwrap().remove("lexical");
+    }
+    identity
+}
+
+#[test]
+fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
+    use luggage_application::{Extraction, ExtractionStore};
+    use luggage_domain::{JobId, VaultName};
+
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let original = format!("# {TOKEN}\nBilingual Grüße\u{1b}[0m\n");
+    let receipt = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id": "find-markdown", "sources": [{"key":"example", "content":original}]
+        }),
+    );
+    let receipt = &receipt["result"]["structuredContent"];
+    let job = JobId::new(receipt["job_id"].as_str().unwrap().into()).unwrap();
+    let (store, _) =
+        luggage_sqlite::SqliteStore::open(&fixture.vault, VaultName::new("work".into()).unwrap())
+            .unwrap();
+    let extraction = Extraction::new(&store, luggage_markdown::Markdown);
+    for revision in store.job_revisions(&job).unwrap() {
+        extraction.run(revision).unwrap();
+    }
+    let status = server.tool("luggage_job", json!({"job_id":job.as_str()}));
+    let status = &status["result"]["structuredContent"];
+    assert_eq!(status["state"], "accepted");
+    assert_eq!(status["lexical"], "ready");
+    assert_eq!(status["sources"][0]["lexical"], "ready");
+
+    let client = fixture.path().join("search.toml");
+    fs::write(
+        &client,
+        format!(
+            "url='http://{}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n",
+            server.address
+        ),
+    )
+    .unwrap();
+    let cli = |query: &str, json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_luggage"));
+        command
+            .args(["search", query, "--config"])
+            .arg(&client)
+            .env("LUGGAGE_TEST_TOKEN", TOKEN);
+        if json {
+            command.arg("--json");
+        }
+        support::run::output(&mut command)
+    };
+    let reply = server.tool(
+        "luggage_search",
+        json!({"query":"Gru\u{308}ße", "mode":"lexical"}),
+    );
+    let expected = json!({"schema_version":1,"vault":"work","mode":"lexical","hits":[{
+        "source":{"key":"example","sha256":status["sources"][0]["sha256"]},
+        "heading":TOKEN,"position":0,"excerpt":original,"match_methods":["lexical"]
+    }]});
+    assert_eq!(reply["result"]["structuredContent"], expected);
+    let output = cli("Gru\u{308}ße", true);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        expected
+    );
+    let output = cli("Grüße", false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.contains(&0x1b));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\\u{1b}"));
+    let private = format!("{TOKEN}{}", "x".repeat(4097));
+    let mut errors = Vec::new();
+    for query in [" \t", &private] {
+        let output = cli(query, true);
+        let reply = server.tool("luggage_search", json!({"query":query,"mode":"lexical"}));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reply["result"]["structuredContent"]
+        );
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["cause"],
+            "invalid_search_query"
+        );
+        errors.push(reply["result"]["structuredContent"]["error"].clone());
+    }
+    for args in [
+        json!({"query":"x"}),
+        json!({"query":"x","mode":"hybrid"}),
+        json!({"query":"nul\0","mode":"lexical"}),
+    ] {
+        let reply = server.tool("luggage_search", args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["operation"],
+            "search"
+        );
+        errors.push(reply["result"]["structuredContent"]["error"].clone());
+    }
+    let logs = server.stop_and_logs();
+    support::assert_attributed(&logs, &errors);
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains(TOKEN) || line.contains("Bilingual"))
+    );
+}
+
 #[test]
 fn cli_job_matches_mcp_and_ignores_environment_proxy() {
     let fixture = Fixture::new();
@@ -62,10 +177,13 @@ fn cli_job_matches_mcp_and_ignores_environment_proxy() {
         let cli = run(id, true, TOKEN);
         assert_eq!(cli.status.code(), Some(exit), "{cli:?}");
         assert!(cli.stderr.is_empty(), "{cli:?}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
-            tool["result"]["structuredContent"]
-        );
+        let actual: Value = serde_json::from_slice(&cli.stdout).unwrap();
+        let expected = &tool["result"]["structuredContent"];
+        if exit == 0 {
+            assert_eq!(receipt_identity(&actual), receipt_identity(expected));
+        } else {
+            assert_eq!(&actual, expected);
+        }
     }
     let text = run(id, false, TOKEN);
     assert!(text.status.success());
@@ -246,7 +364,7 @@ fn unknown_tool_arguments_are_refused_without_writes() {
 }
 
 #[test]
-fn tools_list_exposes_both_input_schemas() {
+fn tools_list_exposes_all_input_schemas() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let reply: Value = server
@@ -258,7 +376,7 @@ fn tools_list_exposes_both_input_schemas() {
         .json()
         .unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     let schemas = tools
         .iter()
         .map(|tool| (tool["name"].as_str().unwrap(), &tool["inputSchema"]))
@@ -281,6 +399,13 @@ fn tools_list_exposes_both_input_schemas() {
         json!({
             "type":"object","required":["job_id"],"additionalProperties":false,
             "properties":{"job_id":{"type":"string"}}
+        })
+    );
+    assert_eq!(
+        *schemas["luggage_search"],
+        json!({
+            "type":"object","required":["query","mode"],"additionalProperties":false,
+            "properties":{"query":{"type":"string","maxLength":4096},"mode":{"type":"string","enum":["lexical"]}}
         })
     );
 }
@@ -330,7 +455,7 @@ fn negotiated_stateless_mcp_discovers_tools_and_matches_legacy_receipts() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     names.sort_unstable();
-    assert_eq!(names, ["luggage_ingest", "luggage_job"]);
+    assert_eq!(names, ["luggage_ingest", "luggage_job", "luggage_search"]);
 
     let source = json!({
         "request_id": "negotiated-replay", "sources": [{"key":"example", "content":"original"}]
@@ -341,16 +466,19 @@ fn negotiated_stateless_mcp_discovers_tools_and_matches_legacy_receipts() {
     assert_eq!(receipt["state"], "accepted", "{accepted}");
     assert_eq!(receipt["request_id"], "negotiated-replay", "{accepted}");
     assert_eq!(
-        *receipt,
-        server.tool("luggage_ingest", source)["result"]["structuredContent"]
+        receipt_identity(receipt),
+        receipt_identity(&server.tool("luggage_ingest", source)["result"]["structuredContent"])
     );
     let lookup = json!({"job_id": receipt["job_id"].as_str().unwrap()});
     let found = negotiated(support::tool_request("luggage_job", lookup.clone()));
     assert_ne!(found["isError"], true, "{found}");
-    assert_eq!(found["structuredContent"], *receipt);
     assert_eq!(
-        server.tool("luggage_job", lookup)["result"]["structuredContent"],
-        *receipt
+        receipt_identity(&found["structuredContent"]),
+        receipt_identity(receipt)
+    );
+    assert_eq!(
+        receipt_identity(&server.tool("luggage_job", lookup)["result"]["structuredContent"]),
+        receipt_identity(receipt)
     );
 
     let missing = json!({"job_id": "private-negotiated-missing"});
@@ -397,7 +525,10 @@ fn mcp_replay_conflict_and_validation_have_safe_attribution() {
         job["result"]["structuredContent"]["state"], "accepted",
         "{job}"
     );
-    assert_eq!(submit("private-original"), job);
+    assert_eq!(
+        receipt_identity(&submit("private-original")["result"]["structuredContent"]),
+        receipt_identity(&job["result"]["structuredContent"]),
+    );
     let mut errors = Vec::new();
     let conflict = submit("private-changed");
     errors.push(conflict["result"]["structuredContent"]["error"].clone());
