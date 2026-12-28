@@ -81,6 +81,75 @@ async fn pool_rejects_replaced_vault_on_new_connection() {
 }
 
 #[tokio::test]
+async fn only_two_revisions_extract_at_once() {
+    struct Held {
+        entered: tokio::sync::mpsc::UnboundedSender<u8>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl luggage_application::MemoryExtractor for Held {
+        fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+            self.entered.send(original.as_bytes()[0]).unwrap();
+            let _ = self.release.lock().unwrap().recv();
+            Markdown.extract(original)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (release, permits) = std::sync::mpsc::channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Held {
+            entered,
+            release: Mutex::new(permits),
+        },
+        CancellationToken::new(),
+        |_| (),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("bounded".into()).unwrap(),
+            ["a", "b", "c"]
+                .map(|key| (SourceKey::new(key.into()).unwrap(), key.as_bytes().to_vec()))
+                .into(),
+        )
+        .unwrap();
+
+    let mut seen = [0; 3];
+    for arrival in &mut seen[..2] {
+        *arrival = timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let premature = timeout(Duration::from_secs(1), arrivals.recv()).await;
+    assert!(
+        premature.is_err(),
+        "third extraction entered before release: {premature:?}"
+    );
+    release.send(()).unwrap();
+    seen[2] = timeout(Duration::from_secs(5), arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, *b"abc");
+    drop(release);
+    assert_eq!(readiness(&store, &job.job_id).await, LexicalState::Ready);
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
 async fn stopped_native_dispatch_signals_abandonment() {
     let run = scripted(b"text", vec![], vec![], vec![]).await;
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
