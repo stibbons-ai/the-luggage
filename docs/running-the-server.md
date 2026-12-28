@@ -12,6 +12,8 @@ Save `$HOME/.config/luggage/server.toml`, replacing `/Users/me` with your absolu
 
 ```toml
 listen = "127.0.0.1:7414" # default
+ollama_url = "http://127.0.0.1:11434" # default
+qdrant_url = "http://127.0.0.1:6333" # default
 token_file = "/Users/me/.config/luggage/token"
 
 [vaults.personal]
@@ -22,9 +24,9 @@ The vault directory must already exist. A mistyped path to an absent file can cr
 
 Startup reports `unsupported_vault_schema` for vaults with an older or newer schema version. For a newer vault, run the version that made it instead of setting it aside. For an older vault, stop the server, move the vault file and any matching `-wal`, `-shm` or `-journal` files together to another directory, then restart to create a new vault. Copy the saved files together and keep their original names when moving or copying them. If you rename just the vault file, SQLite ignores the `-wal` and recovery can silently miss accepted originals.
 
-To recover originals from a version 1 or 2 vault, open the copy with SQLite. Use `job_revisions` to find each job's revisions: `revisions.original` holds the original bytes, and `revisions.source_id` matches `sources.id` to give you `sources.key`. Export each original with `writefile()` in the `sqlite3` shell or with a SQLite library; printing it in the shell adds a newline and can escape control characters. Never open a database and WAL from untrusted sources (see [ADR 0034](adr/0034-adopt-durare-after-vault-acceptance.md)).
+To recover originals from a version 1, 2 or 3 vault, open the copy with SQLite. Use `job_revisions` to find each job's revisions. In version 3, join `revisions.id` to `originals.revision_id` for the bytes in `originals.original`; in versions 1 and 2, read `revisions.original`. Match `revisions.source_id` to `sources.id` for `sources.key`. Export each original with `writefile()` in the `sqlite3` shell or with a SQLite library; printing it in the shell adds a newline and can escape control characters. Never open a database and WAL from untrusted sources (see [ADR 0034](adr/0034-adopt-durare-after-vault-acceptance.md)).
 
-Keep normal clients disconnected from the new server until the old jobs are recreated and checked. Recreate them in ascending `jobs.sequence` order for version 2, or `jobs.rowid` for version 1. Reuse each job's original `jobs.request_id`; receipts get new job IDs. If a historical job exceeds today's 16-source limit, divide it into consecutive batches. Use its original request ID for the first batch and stable new IDs that do not collide with any saved request ID for the others. Never put two revisions of the same source in the same request. After ingesting, compare each receipt's `sha256` to `lower(hex(revisions.hash))` and check `lexical` readiness. Replaying jobs out of order can make an older revision active. Do not sort by `revisions.id` (returning content reuses its revision) or `accepted_at_unix_ms` (times can tie or go backwards).
+Keep normal clients disconnected from the new server until the old jobs are recreated and checked. Recreate them in ascending `jobs.sequence` order for versions 2 and 3, or `jobs.rowid` for version 1. Reuse each job's original `jobs.request_id`; receipts get new job IDs. If a historical job exceeds today's 16-source limit, divide it into consecutive batches. Use its original request ID for the first batch and stable new IDs that do not collide with any saved request ID for the others. Never put two revisions of the same source in the same request. After ingesting, compare each receipt's `sha256` to `lower(hex(revisions.hash))` and wait for `succeeded`. Replaying jobs out of order can make an older revision active. Do not sort by `revisions.id` (returning content reuses its revision) or `accepted_at_unix_ms` (times can tie or go backwards).
 
 Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. `localhost`, `127.0.0.1` and `::1` remain allowed for the local CLI; any other loopback address, such as `127.0.0.2`, needs its own entry. Requests with an `Origin` header are refused.
 
@@ -36,6 +38,21 @@ token_file = "/Users/me/.config/luggage/token"
 ```
 
 The CLI only connects to plain HTTP on loopback. `serve`, `job` and `search` accept `--config P` to select a different file.
+
+## Run the semantic indexing peers
+
+Install [Ollama](https://ollama.com/download) and run it on loopback (for a CLI-only install, `OLLAMA_HOST=127.0.0.1:11434 ollama serve`). Pull `ollama pull qwen3-embedding:4b` against that instance. Check `/api/tags` on the configured Ollama URL: the tag must report digest `df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907`, with or without `sha256:`. The tag is mutable; do not replace the pinned model with another digest. If the registry's tag no longer matches, restore a copy of the pinned model. The vault cannot switch embedding models.
+
+Install [Qdrant 1.21.0 for Apple Silicon](https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aarch64-apple-darwin.tar.gz). Before extracting, verify SHA-256 `42fa18e85665494fa2df53581f7ef109a3a80b09ff3442e635ca7968cf1ee7b7` with `shasum -a 256`. Run its binary from a private working directory with persistent storage, for example:
+
+```sh
+QDRANT__SERVICE__HOST=127.0.0.1 QDRANT__SERVICE__HTTP_PORT=6333 \
+  QDRANT__STORAGE__STORAGE_PATH="$PWD/storage" /absolute/path/to/qdrant --disable-telemetry
+```
+
+The server manages its own cosine collection in Qdrant. Do not point Luggage at an incompatible collection or delete its points: the vault does not detect loss after confirmation. The Luggage CLI and both semantic peer settings require plain HTTP on loopback. The server does not start, stop or upgrade either peer.
+
+## Run and use Luggage
 
 Start with `luggage serve`. It logs JSON events to stderr; keep reading them, because events are dropped while stderr is full. Wait for `server_ready` or a successful request: a TCP connection can succeed while startup recovery is still running. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
 
@@ -53,7 +70,9 @@ An HTTP/1.x refusal that leaves an unread request body closes the connection. Op
 
 Read the job with `luggage job JOB_ID` or `luggage job JOB_ID --json`. JSON mode writes one versioned object to stdout; exit codes are 0 for success, 1 for operation failure, and 2 for usage. MCP `luggage_job` returns the same receipt or tool error.
 
-The job's `state` remains `accepted`. Each source has separate `lexical` readiness: `pending`, `ready` or `failed`. The job is pending while any source is pending. Otherwise it is failed if any source failed, and ready only when all are ready. Retry of a failed revision is not supported yet; accepting the same content does not reset it. Look for `extract` and `fail_revision` events to distinguish extraction errors from errors recording failure. Events tied to a specific revision include its fingerprint, without logging its content.
+Each source has separate `lexical` and `semantic` readiness: `pending`, `ready` or `failed`. Each job-level readiness is pending while any source is pending, then failed if any source failed, or ready when all are ready. The job's `state` is `succeeded` only when both are ready; otherwise it is `accepted`. Retry of a failed revision is not supported yet; accepting the same content does not reset it. Look for `extract` and `fail_revision` events to distinguish extraction errors from errors recording failure.
+
+When Ollama or Qdrant is unavailable, the server still starts, accepts originals, extracts and serves lexical search and job status. Semantic readiness stays pending and resumes without a restart once the peer returns. Check the `operation_failed` log event for `embedding_failed` or `vector_store_failed` and its `cause` (for example `embedding_digest_mismatch` or `vector_collection_mismatch`). Each distinct cause is logged once per running semantic workflow step. Events tied to a revision include its fingerprint, not its content. A vault opened with an incompatible model pin fails with `embedding_model_mismatch`; keep the files and use the matching binary. Semantic search is not yet a user-facing tool.
 
 Indexing a file with many Markdown sections can block new submissions. In one measurement, indexing 200,000 sections delayed a submission by 4.2 s; at 1.6 million sections a submission returned `deadline_exceeded` with effect `unknown` after 10 s. Replay the identical request with the same request ID afterwards. Re-ingesting a growing 2.3–3.7 MB transcript with 2,500–4,000 sections delayed small submissions by up to 6.6 s; none failed. If one extraction holds the vault's write lock long enough, Durare can exhaust its recovery claim retries, causing the server to exit as abandoned and the supervisor's restart to recover accepted work. [Issue #11](https://github.com/stibbons-ai/the-luggage/issues/11) tracks batched extraction.
 
