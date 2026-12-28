@@ -213,6 +213,10 @@ fn search(reply: SearchReply, token: &str) -> Option<Value> {
                 || hit.source.sha256.contains(token)
                 || hit.excerpt.is_empty()
                 || hit.excerpt.len() > LexicalHit::MAX_EXCERPT_BYTES
+                || hit
+                    .heading
+                    .as_ref()
+                    .is_some_and(|heading| heading.len() > LexicalHit::MAX_HEADING_BYTES)
                 || hit.match_methods != ["lexical"]
             {
                 return None;

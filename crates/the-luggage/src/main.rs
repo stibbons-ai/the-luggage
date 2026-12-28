@@ -54,8 +54,9 @@ fn client_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
 }
 
 fn serve(path: Option<PathBuf>) -> ExitCode {
-    let _log = server::logging::init();
-    match config::ServerConfig::load(path).and_then(server::serve) {
+    let abandoned = tokio_util::sync::CancellationToken::new();
+    let _log = server::logging::init(abandoned.clone());
+    match config::ServerConfig::load(path).and_then(|config| server::serve(config, abandoned)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             wire::log_failure(uuid::Uuid::new_v4(), &error);

@@ -212,6 +212,21 @@ impl Server {
         .unwrap()
     }
 
+    /// Polls the job until its sources are searchable.
+    pub fn ready(&self, job_id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = self.tool("luggage_job", json!({"job_id": job_id}));
+            let status = &reply["result"]["structuredContent"];
+            match status["lexical"].as_str() {
+                Some("ready") => return status.clone(),
+                Some("pending") => assert!(Instant::now() < deadline, "{reply}"),
+                _ => panic!("{reply}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn signal_term(&self) {
         let pid = self.child.id().to_string();
         let killed = run::output(Command::new("/bin/kill").args(["-TERM", &pid]));

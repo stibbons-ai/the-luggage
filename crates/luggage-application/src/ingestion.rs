@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{IngestionStore, PreparedSource, SearchStore};
 
+pub const MAX_JOB_SOURCES: usize = 16;
+
 /// Schedule durable work without blocking, after a job is accepted.
 pub trait WorkflowStart {
     fn start(&self, job_id: &JobId);
@@ -32,13 +34,16 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
         request_id: RequestId,
         mut sources: Vec<(SourceKey, Vec<u8>)>,
     ) -> Result<AcceptedJob, DomainError> {
-        sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let invalid = if sources.is_empty() {
+        let invalid = if sources.len() > MAX_JOB_SOURCES {
+            Some("too_many_sources")
+        } else if sources.is_empty() {
             Some("empty_sources")
-        } else if sources.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            Some("duplicate_source")
         } else {
-            None
+            sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            sources
+                .windows(2)
+                .any(|pair| pair[0].0 == pair[1].0)
+                .then_some("duplicate_source")
         };
         if let Some(cause) = invalid {
             let mut error = DomainError::new(

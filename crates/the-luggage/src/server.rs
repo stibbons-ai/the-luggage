@@ -3,7 +3,7 @@ mod egress;
 mod host_tests;
 pub(crate) mod logging;
 
-use std::{error::Error, future::IntoFuture, sync::Arc, time::Duration};
+use std::{error::Error, future::IntoFuture, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -14,7 +14,7 @@ use axum::{
 };
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use luggage_application::{IngestionStore, SearchStore};
+use luggage_application::{ExtractionStore, IngestionStore, SearchStore, WorkflowStart};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
@@ -56,21 +56,30 @@ struct Http<S> {
     body_deadline: Duration,
 }
 
-pub fn serve(config: ServerConfig) -> Result<(), DomainError> {
+pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
     if created {
         tracing::info!("vault_created");
     }
-    host(config.listen, config.allowed_hosts, token, store)
+    host(
+        config.listen,
+        config.allowed_hosts,
+        token,
+        store,
+        config.vault_path,
+        abandoned,
+    )
 }
 
-fn host<S: IngestionStore + SearchStore + Send + Sync + 'static>(
+fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: S,
+    path: PathBuf,
+    abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     install_panic_hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -78,7 +87,7 @@ fn host<S: IngestionStore + SearchStore + Send + Sync + 'static>(
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(listen, hosts, token, store));
+    let result = runtime.block_on(run(listen, hosts, token, Arc::new(store), path, abandoned));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -100,15 +109,31 @@ fn startup(cause: &'static str) -> DomainError {
     wire::failure(ErrorCode::Internal, "serve", cause)
 }
 
-async fn run<S: IngestionStore + SearchStore + Send + Sync + 'static>(
+async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
-    store: S,
+    store: Arc<S>,
+    path: PathBuf,
+    abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
     let mut interrupt =
         signal(SignalKind::interrupt()).map_err(|_| startup("signal_unavailable"))?;
+    let launch = luggage_durare::Workflows::launch(
+        path,
+        store.clone(),
+        luggage_markdown::Markdown,
+        abandoned.clone(),
+        |error| wire::log_failure(Uuid::new_v4(), error),
+    );
+    let workflows = tokio::select! {
+        biased;
+        _ = abandoned.cancelled() => return Err(startup("workflow_abandoned")),
+        _ = term.recv() => return Ok(()),
+        _ = interrupt.recv() => return Ok(()),
+        result = launch => result?,
+    };
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|_| startup("listen_failed"))?;
@@ -116,27 +141,43 @@ async fn run<S: IngestionStore + SearchStore + Send + Sync + 'static>(
         .local_addr()
         .map_err(|_| startup("listen_failed"))?;
     let stop = CancellationToken::new();
-    let tools = Tools::new(store, |_| {});
+    let scheduler = workflows.start_port();
+    let tools = Tools::new(store, move |job| scheduler.start(job));
     let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
     tokio::pin!(serving);
     tracing::info!(listen = %address, "server_ready");
-    tokio::select! {
-        result = &mut serving => return result.map_err(|_| startup("server_failed")),
-        _ = term.recv() => (),
-        _ = interrupt.recv() => (),
-    }
+    let ended = tokio::select! {
+        biased;
+        _ = abandoned.cancelled() => None,
+        result = &mut serving => Some(result),
+        _ = term.recv() => None,
+        _ = interrupt.recv() => None,
+    };
     stop.cancel();
     #[cfg(test)]
     tracing::info!("test_shutdown_started");
-    match timeout(SHUTDOWN_DEADLINE, finish(serving, &tools)).await {
-        Ok(result) => result.map_err(|_| startup("server_failed")),
-        Err(_) => {
-            tracing::warn!("shutdown_deadline");
-            Ok(())
-        }
+    let (result, ()) = tokio::join!(
+        async {
+            if let Some(result) = ended {
+                return result.map_err(|_| startup("server_failed"));
+            }
+            match timeout(SHUTDOWN_DEADLINE, finish(serving, &tools)).await {
+                Ok(result) => result.map_err(|_| startup("server_failed")),
+                Err(_) => {
+                    tracing::warn!("shutdown_deadline");
+                    Ok(())
+                }
+            }
+        },
+        workflows.shutdown()
+    );
+    if abandoned.is_cancelled() {
+        Err(startup("workflow_abandoned"))
+    } else {
+        result
     }
 }
 

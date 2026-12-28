@@ -10,7 +10,7 @@ use std::{
 };
 
 use luggage_application::{PreparedSource, StoreError};
-use luggage_domain::{AcceptedJob, SearchQuery, SearchResult, VaultName};
+use luggage_domain::{AcceptedJob, Memory, RevisionId, SearchQuery, SearchResult, VaultName};
 use rusqlite::Connection;
 
 use super::*;
@@ -18,13 +18,29 @@ use super::*;
 #[path = "../../tests/support/run.rs"]
 mod child_process;
 
+#[path = "host_workflows.rs"]
+mod workflows;
+
 const CHILD_VAULT: &str = "LUGGAGE_HOST_TEST_VAULT";
+const CHILD_CLEAN: &str = "LUGGAGE_HOST_TEST_CLEAN";
+const CHILD_DIAGNOSTIC: &str = "LUGGAGE_HOST_TEST_DIAGNOSTIC";
 const TOKEN: &str = "test-host-token";
 const MARKER: &str = "private-panic-payload";
 
 enum Fault {
+    Clean,
     Panic,
     Stall,
+    Committed,
+    ExtractionHold,
+    ExtractionCommitted,
+    EngineDiagnostic,
+    Startup,
+}
+
+fn hold(message: &'static str) {
+    tracing::info!("{message}");
+    std::io::stdin().read_exact(&mut [0]).unwrap();
 }
 
 struct FaultStore(SqliteStore, Fault);
@@ -39,13 +55,20 @@ impl IngestionStore for FaultStore {
         if request.as_str() == "fault" {
             match self.1 {
                 Fault::Panic => panic!("{MARKER}"),
-                Fault::Stall => {
-                    tracing::info!("test_store_entered");
-                    std::io::stdin().read_exact(&mut [0]).unwrap();
+                Fault::Stall => hold("test_store_entered"),
+                Fault::EngineDiagnostic => {
+                    hold("test_diagnostic_entered");
+                    let message = std::env::var(CHILD_DIAGNOSTIC).unwrap();
+                    tracing::error!(target: "durare::engine", details = MARKER, "{message}");
                 }
+                _ => (),
             }
         }
-        self.0.submit(request, job, sources)
+        let accepted = self.0.submit(request, job, sources)?;
+        if matches!(self.1, Fault::Committed) {
+            hold("test_vault_committed");
+        }
+        Ok(accepted)
     }
 
     fn job(&self, job: &JobId) -> Result<AcceptedJob, StoreError> {
@@ -54,6 +77,39 @@ impl IngestionStore for FaultStore {
             std::io::stdin().read_exact(&mut [0]).unwrap();
         }
         self.0.job(job)
+    }
+}
+
+impl ExtractionStore for FaultStore {
+    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+        self.0.unfinished_jobs()
+    }
+
+    fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
+        self.0.job_revisions(job)
+    }
+
+    fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
+        self.0.revision_is_pending(id)
+    }
+
+    fn pending_original(&self, id: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
+        if matches!(self.1, Fault::ExtractionHold) && id.get() == 2 {
+            hold("test_extraction_entered");
+        }
+        self.0.pending_original(id)
+    }
+
+    fn complete_revision(&self, id: RevisionId, memories: &[Memory<'_>]) -> Result<(), StoreError> {
+        self.0.complete_revision(id, memories)?;
+        if matches!(self.1, Fault::ExtractionCommitted) && id.get() == 1 {
+            hold("test_extraction_committed");
+        }
+        Ok(())
+    }
+
+    fn fail_revision(&self, id: RevisionId) -> Result<(), StoreError> {
+        self.0.fail_revision(id)
     }
 }
 
@@ -75,28 +131,49 @@ impl Host {
     // Re-exec the current test: the child owns the global hook and signal handlers.
     fn start(case: &str, path: &Path, fault: Fault) -> Option<Self> {
         if let Some(path) = std::env::var_os(CHILD_VAULT) {
-            let _log = logging::init();
+            let abandoned = CancellationToken::new();
+            let _log = logging::init(abandoned.clone());
+            let path = PathBuf::from(path);
             let (store, _) =
-                SqliteStore::open(&PathBuf::from(path), VaultName::new("work".into()).unwrap())
-                    .unwrap();
-            host(
+                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let fault = if std::env::var_os(CHILD_CLEAN).is_some() {
+                Fault::Clean
+            } else {
+                fault
+            };
+            if matches!(fault, Fault::Startup) {
+                hold("test_vault_verified");
+            }
+            if let Err(error) = host(
                 "127.0.0.1:0".parse().unwrap(),
                 None,
                 Sha256::digest(TOKEN).into(),
                 FaultStore(store, fault),
-            )
-            .unwrap();
+                path,
+                abandoned,
+            ) {
+                wire::log_failure(Uuid::new_v4(), &error);
+                drop(_log);
+                std::process::exit(1);
+            }
             return None;
         }
+        let mut host = Self::spawn(case, path, |_| ());
+        host.await_ready();
+        Some(host)
+    }
+
+    fn spawn(case: &str, path: &Path, configure: impl FnOnce(&mut Command)) -> Self {
         let stdout = tempfile::NamedTempFile::new().unwrap();
-        let mut child = child_process::spawn(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", case, "--nocapture"])
-                .env(CHILD_VAULT, path)
-                .stdin(Stdio::piped())
-                .stdout(stdout.reopen().unwrap())
-                .stderr(Stdio::piped()),
-        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", case, "--nocapture"])
+            .env(CHILD_VAULT, path)
+            .stdin(Stdio::piped())
+            .stdout(stdout.reopen().unwrap())
+            .stderr(Stdio::piped());
+        configure(&mut command);
+        let mut child = child_process::spawn(&mut command);
         let stderr = child.stderr.take().unwrap();
         let (send, logs) = mpsc::channel();
         thread::spawn(move || {
@@ -106,23 +183,25 @@ impl Host {
                 }
             }
         });
-        let mut host = Self {
+        Self {
             child,
             address: "127.0.0.1:0".parse().unwrap(),
             logs,
             seen: Vec::new(),
             stdout,
-        };
-        host.address = host.event("server_ready")["listen"]
+        }
+    }
+
+    fn await_ready(&mut self) {
+        self.address = self.event("server_ready")["listen"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        Some(host)
     }
 
     fn event(&mut self, message: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let line = self
                 .logs

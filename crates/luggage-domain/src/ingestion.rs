@@ -126,6 +126,7 @@ pub struct LexicalHit {
 
 impl LexicalHit {
     pub const MAX_EXCERPT_BYTES: usize = 512;
+    pub const MAX_HEADING_BYTES: usize = 512;
 }
 
 #[derive(Debug, Eq, PartialEq)]

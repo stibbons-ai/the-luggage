@@ -12,7 +12,8 @@ use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
 const SCHEMA_VERSION: i32 = 3;
-const BUSY_TIMEOUT: Duration = Duration::from_millis(750);
+// Workflow checkpoints share the write lock; stay below the server's call and shutdown deadlines.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) fn open(
     path: &Path,

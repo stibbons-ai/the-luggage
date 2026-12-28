@@ -1,9 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::request::Parts;
-use luggage_application::{Ingestion, IngestionStore, SearchStore};
+use luggage_application::{Ingestion, IngestionStore, MAX_JOB_SOURCES, SearchStore};
 use luggage_domain::{
-    DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SearchQuery, SourceKey,
+    DomainError, EffectStatus, ErrorCode, JobId, LexicalHit, RequestId, Retryability, SearchQuery,
+    SourceKey,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -311,7 +312,7 @@ fn definitions() -> &'static [Tool; 3] {
                 "Durably retain original text and accept an ingestion job.",
                 schema(json!({
                     "type": "object", "required": ["request_id", "sources"], "additionalProperties": false,
-                    "properties": {"request_id": {"type": "string"}, "sources": {"type": "array", "minItems": 1, "items": {
+                    "properties": {"request_id": {"type": "string"}, "sources": {"type": "array", "minItems": 1, "maxItems": MAX_JOB_SOURCES, "items": {
                         "type": "object", "required": ["key", "content"], "additionalProperties": false,
                         "properties": {"key": {"type": "string"}, "content": {"type": "string"}},
                     }}},
@@ -327,7 +328,10 @@ fn definitions() -> &'static [Tool; 3] {
             ),
             Tool::new(
                 SEARCH,
-                "Find memories by exact text in the active vault.",
+                format!(
+                    "Find memories by exact text in the active vault. Returned headings are limited to {} UTF-8 bytes.",
+                    LexicalHit::MAX_HEADING_BYTES,
+                ),
                 schema(json!({
                     "type": "object", "required": ["query", "mode"], "additionalProperties": false,
                     "properties": {"query": {"type": "string", "maxLength": SearchQuery::MAX_BYTES},

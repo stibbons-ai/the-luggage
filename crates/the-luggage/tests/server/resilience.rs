@@ -235,8 +235,10 @@ fn locked_vault_returns_no_acceptance_but_status_still_works() {
     let db = Connection::open(&fixture.vault).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id":accepted["job_id"]}))["result"]["structuredContent"],
-        accepted
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id":accepted["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(&accepted)
     );
     let failed = server.tool("luggage_ingest", input("blocked"));
     assert_eq!(failed["result"]["isError"], true);
@@ -264,8 +266,10 @@ fn stalled_large_uploads_leave_small_requests_and_sigterm_responsive() {
     assert_eq!(status(&mut b), 100);
     assert_eq!(status(&mut raw(&server, framing)), 503);
     assert_eq!(
-        server.tool("luggage_job", json!({"job_id":first["job_id"]}))["result"]["structuredContent"],
-        first
+        receipt_identity(
+            &server.tool("luggage_job", json!({"job_id":first["job_id"]}))["result"]["structuredContent"]
+        ),
+        receipt_identity(&first)
     );
     assert_eq!(
         server.tool("luggage_ingest", input("second"))["result"]["structuredContent"]["state"],

@@ -91,7 +91,8 @@ pub(super) fn read_call(reader: &mut BufReader<std::net::TcpStream>) -> Value {
     reader.read_exact(&mut body).unwrap();
     let call: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(call["method"], "tools/call");
-    assert_eq!(call["params"]["name"], "luggage_job");
+    let tool = call["params"]["name"].as_str().unwrap();
+    assert!(["luggage_job", "luggage_search"].contains(&tool), "{tool}");
     call
 }
 
@@ -459,5 +460,45 @@ fn additive_reply_fields_are_dropped() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn search_replies_beyond_the_published_bounds_are_refused() {
+    for (field, bytes, valid) in [
+        ("heading", 512, true),
+        ("heading", 513, false),
+        ("excerpt", 512, true),
+        ("excerpt", 513, false),
+    ] {
+        let mut hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32)}, "heading": null,
+            "position": 0, "excerpt": "text", "match_methods": ["lexical"]});
+        hit[field] = json!("x".repeat(bytes));
+        let reply = json!({"schema_version": 1, "vault": "work", "mode": "lexical", "hits": [hit]});
+        let port = peer(200, envelope(structured(false, &reply)).to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("client.toml");
+        fs::write(
+            &config,
+            format!("url='http://127.0.0.1:{port}/mcp'\ntoken_env='LUGGAGE_TEST_TOKEN'\n"),
+        )
+        .unwrap();
+        let output = run::output(
+            Command::new(env!("CARGO_BIN_EXE_luggage"))
+                .args(["search", "text", "--json", "--config"])
+                .arg(&config)
+                .env("LUGGAGE_TEST_TOKEN", "unrelated-token"),
+        );
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "{field} {bytes}: {output:?}"
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if valid {
+            assert_eq!(printed, reply);
+        } else {
+            assert_eq!(printed["error"]["cause"], "invalid_server_response");
+        }
     }
 }

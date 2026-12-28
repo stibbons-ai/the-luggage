@@ -1,10 +1,22 @@
 [graph]
 all-features = true
 
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "Durare 0.5 requires SQLx 0.8 and bundled SQLite 3.46; never open untrusted database/WAL files. Remove when Durare allows fixed SQLite." },
+]
+
 [licenses]
 allow = ["MIT", "Apache-2.0"]
 include-dev = true
 exceptions = [
+    # Durare 0.5 brings SQLx's hash table and TLS dependency tree. Remove these
+    # allowances when Durare allows fixed SQLite; review the upgraded tree anew.
+    { name = "foldhash", allow = ["Zlib"] }, # SQLx's hashbrown and hashlink
+    { name = "ring", allow = ["ISC"] }, # SQLx's rustls crypto provider
+    { name = "rustls-webpki", allow = ["ISC"] }, # SQLx's rustls certificate verifier
+    { name = "untrusted", allow = ["ISC"] }, # ring and rustls-webpki parsing
+    { name = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }, # SQLx's rustls trust roots
     { name = "icu_collections", allow = ["Unicode-3.0"] },
     { name = "icu_locale_core", allow = ["Unicode-3.0"] },
     { name = "icu_normalizer", allow = ["Unicode-3.0"] },

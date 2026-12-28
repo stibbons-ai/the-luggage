@@ -245,3 +245,41 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
     assert_eq!(observer.unfinished_jobs().unwrap(), [other.job_id]);
     assert_eq!(started.borrow().len(), 2);
 }
+
+#[test]
+fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let job = JobId::new("long".into()).unwrap();
+    store
+        .submit(
+            &RequestId::new("long".into()).unwrap(),
+            &job,
+            &[PreparedSource {
+                key: SourceKey::new("note".into()).unwrap(),
+                hash: ContentHash::new([1; 32]),
+                content: b"needle".to_vec(),
+            }],
+        )
+        .unwrap();
+    let heading = format!("x{}", "é".repeat(300));
+    store
+        .complete_revision(
+            store.job_revisions(&job).unwrap()[0],
+            &[Memory {
+                text: "needle",
+                heading: Some(heading.clone()),
+            }],
+        )
+        .unwrap();
+    let found = store
+        .search(&SearchQuery::new("needle".into()).unwrap())
+        .unwrap();
+    assert_eq!(found.hits[0].heading, Some(format!("x{}", "é".repeat(255))));
+    let stored: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT heading FROM memories", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, heading);
+}

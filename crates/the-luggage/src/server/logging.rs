@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
+use luggage_durare::EngineEvents;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
 
 const FLUSH_DEADLINE: Duration = Duration::from_millis(250);
 
@@ -14,7 +16,7 @@ pub(crate) struct LogGuard {
     finished: mpsc::Receiver<()>,
 }
 
-pub(crate) fn init() -> LogGuard {
+pub(crate) fn init(abandoned: CancellationToken) -> LogGuard {
     let (sender, events) = mpsc::sync_channel::<Vec<u8>>(256);
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
@@ -29,6 +31,17 @@ pub(crate) fn init() -> LogGuard {
         }
     });
     let sink = sender.clone();
+    let engine_sink = sender.clone();
+    let engine = EngineEvents::new(abandoned, move |meta: &tracing::Metadata<'_>, message| {
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "level": meta.level().as_str(),
+            "target": meta.target(),
+            "fields": {"message": message},
+        }))
+        .expect("static log fields serialize");
+        line.push(b'\n');
+        let _ = engine_sink.try_send(line);
+    });
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -36,11 +49,17 @@ pub(crate) fn init() -> LogGuard {
                 .with_writer(move || Event {
                     bytes: Vec::new(),
                     sink: sink.clone(),
-                }),
+                })
+                .with_filter(filter_fn(|metadata| {
+                    metadata.target().starts_with("luggage::")
+                        && *metadata.level() <= tracing::Level::INFO
+                })),
         )
-        .with(filter_fn(|metadata| {
-            metadata.target().starts_with("luggage::") && *metadata.level() <= tracing::Level::INFO
-        }))
+        .with(engine.with_filter(filter_fn(|metadata| {
+            metadata.is_event()
+                && *metadata.level() <= tracing::Level::INFO
+                && (metadata.target().starts_with("durare::") || metadata.target() == "durare")
+        })))
         .init();
     LogGuard { sender, finished }
 }

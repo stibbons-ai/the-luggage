@@ -4,7 +4,7 @@ members = [
     "crates/luggage-application",
     "crates/luggage-sqlite",
     "crates/luggage-markdown",
-    "crates/the-luggage",
+    "crates/the-luggage", "crates/luggage-durare",
 ]
 resolver = "3"
 

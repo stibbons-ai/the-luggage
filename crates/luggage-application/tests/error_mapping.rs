@@ -147,6 +147,12 @@ fn invalid_source_sets_never_reach_the_store() {
     for (sources, cause) in [
         (vec![], "empty_sources"),
         (
+            (0..=luggage_application::MAX_JOB_SOURCES)
+                .map(|i| (SourceKey::new(i.to_string()).unwrap(), vec![]))
+                .collect(),
+            "too_many_sources",
+        ),
+        (
             vec![(key.clone(), vec![]), (key, vec![1])],
             "duplicate_source",
         ),
@@ -156,6 +162,7 @@ fn invalid_source_sets_never_reach_the_store() {
             .unwrap_err();
         assert_eq!(error.code.as_str(), "invalid_request");
         assert_eq!(error.cause, cause);
+        assert_eq!(error.retryability, Retryability::Permanent);
         assert_eq!(error.effect, EffectStatus::NotApplied);
     }
 }

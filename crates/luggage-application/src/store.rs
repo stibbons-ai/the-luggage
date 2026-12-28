@@ -21,6 +21,21 @@ pub trait IngestionStore {
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError>;
 }
 
+impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
+    fn submit(
+        &self,
+        request_id: &RequestId,
+        job_id: &JobId,
+        sources: &[PreparedSource],
+    ) -> Result<AcceptedJob, StoreError> {
+        (**self).submit(request_id, job_id, sources)
+    }
+
+    fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {
+        (**self).job(job_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum StoreFailure {
     Conflict,

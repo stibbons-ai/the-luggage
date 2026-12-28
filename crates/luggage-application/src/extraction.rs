@@ -11,9 +11,16 @@ pub trait MemoryExtractor {
     fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>>;
 }
 
+impl<E: MemoryExtractor + ?Sized> MemoryExtractor for &E {
+    fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+        E::extract(*self, original)
+    }
+}
+
 pub trait ExtractionStore {
     fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError>;
     fn job_revisions(&self, job_id: &JobId) -> Result<Vec<RevisionId>, StoreError>;
+    fn revision_is_pending(&self, revision: RevisionId) -> Result<bool, StoreError>;
     /// Terminal revisions return None; a missing revision is an error.
     fn pending_original(&self, revision: RevisionId) -> Result<Option<Vec<u8>>, StoreError>;
     /// Atomically store memories and make a pending revision searchable.
@@ -28,6 +35,12 @@ pub trait ExtractionStore {
 
 pub trait SearchStore {
     fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError>;
+}
+
+impl<S: SearchStore + ?Sized> SearchStore for std::sync::Arc<S> {
+    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
+        (**self).search(query)
+    }
 }
 
 pub struct Extraction<'a, S, E> {

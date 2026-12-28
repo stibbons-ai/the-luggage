@@ -34,6 +34,21 @@ test('rollout exempts only the exact lock, not a new requirement', () => {
   expect(audit('tokio', new Set(), changed, [releases[0]], Date.parse(pubtime))).toEqual([]);
 });
 
+test('Durare interoperability exceptions permit only eligible exact minima', () => {
+  for (const [name, version] of [['rusqlite', '0.32.1'], ['sqlx', '0.8.6']]) {
+    const pinned = { vers: version, pubtime: old, yanked: false };
+    const index = [pinned, { ...pinned, vers: '1.0.0' }];
+    const changed = [['Cargo.toml', version]];
+    expect(audit(name, new Set([version]), changed, index, cutoff)).toEqual([]);
+    expect(audit('other', new Set(), changed, index, cutoff)).toHaveLength(1);
+    expect(audit(name, new Set(), [['Cargo.toml', `=${version}`]], index, cutoff)).toHaveLength(1);
+    expect(audit(name, new Set(), changed, [{ ...pinned, yanked: true }, index[1]], cutoff)).toHaveLength(1);
+    expect(audit(name, new Set([version]), changed, [
+      { ...pinned, pubtime: '2026-12-20T00:00:00Z' }, index[1],
+    ], cutoff)).toHaveLength(2);
+  }
+});
+
 test('latest stable ignores MSRV but respects age, yanks and prereleases', () => {
   for (const version of ['1', '1.10', '=1.10.0', '1.9.9', '2.0.0', undefined]) {
     expect(audit('demo', new Set(), [['Cargo.toml', version]], index, cutoff)[0]).toContain('1.10.0');

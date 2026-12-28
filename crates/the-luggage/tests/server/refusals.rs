@@ -410,6 +410,9 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     };
     let first = ingest("read-first", "private-text");
     let second = ingest("read-second", "private-revised");
+    // Extraction must not meet the damage below: an unreadable job stops the server.
+    server.ready(&first);
+    server.ready(&second);
     let db = Connection::open(&fixture.vault).unwrap();
     db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
         .unwrap();

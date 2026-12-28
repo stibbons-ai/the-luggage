@@ -27,10 +27,41 @@ fn receipt_identity(receipt: &Value) -> Value {
 }
 
 #[test]
-fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
-    use luggage_application::{Extraction, ExtractionStore};
-    use luggage_domain::{JobId, VaultName};
+fn ingestion_enforces_the_advertised_source_limit_before_writing() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let sources = (0..17)
+        .map(|i| json!({"key": format!("note-{i}"), "content": "text"}))
+        .collect::<Vec<_>>();
+    let submit = |sources: &[Value]| {
+        server.tool(
+            "luggage_ingest",
+            json!({
+                "request_id": "batch",
+                "sources": sources,
+            }),
+        )
+    };
+    let rejected = submit(&sources);
+    let error = &rejected["result"]["structuredContent"]["error"];
+    assert_eq!(
+        *error,
+        json!({
+            "code": "invalid_request", "operation": "ingest", "cause": "too_many_sources",
+            "retryability": "permanent", "effect": "not_applied", "request_id": "batch",
+        })
+    );
+    // Reusing the request ID with corrected input proves rejection did not commit custody.
+    let accepted = submit(&sources[..16]);
+    let job = &accepted["result"]["structuredContent"];
+    assert_eq!(job["state"], "accepted");
+    assert_eq!(job["sources"].as_array().unwrap().len(), 16);
+    server.ready(job["job_id"].as_str().unwrap());
+    support::assert_attributed(&server.stop_and_logs(), std::slice::from_ref(error));
+}
 
+#[test]
+fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let original = format!("# {TOKEN}\nBilingual Grüße\u{1b}[0m\n");
@@ -41,16 +72,8 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
         }),
     );
     let receipt = &receipt["result"]["structuredContent"];
-    let job = JobId::new(receipt["job_id"].as_str().unwrap().into()).unwrap();
-    let (store, _) =
-        luggage_sqlite::SqliteStore::open(&fixture.vault, VaultName::new("work".into()).unwrap())
-            .unwrap();
-    let extraction = Extraction::new(&store, luggage_markdown::Markdown);
-    for revision in store.job_revisions(&job).unwrap() {
-        extraction.run(revision).unwrap();
-    }
-    let status = server.tool("luggage_job", json!({"job_id":job.as_str()}));
-    let status = &status["result"]["structuredContent"];
+    let job_id = receipt["job_id"].as_str().unwrap();
+    let status = server.ready(job_id);
     assert_eq!(status["state"], "accepted");
     assert_eq!(status["lexical"], "ready");
     assert_eq!(status["sources"][0]["lexical"], "ready");
@@ -387,7 +410,7 @@ fn tools_list_exposes_all_input_schemas() {
             "type":"object", "required":["request_id","sources"], "additionalProperties":false,
             "properties":{
                 "request_id":{"type":"string"},
-                "sources":{"type":"array","minItems":1,"items":{
+                "sources":{"type":"array","minItems":1,"maxItems":16,"items":{
                     "type":"object","required":["key","content"],"additionalProperties":false,
                     "properties":{"key":{"type":"string"},"content":{"type":"string"}}
                 }}

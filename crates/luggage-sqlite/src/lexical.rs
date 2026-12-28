@@ -80,6 +80,23 @@ impl ExtractionStore for SqliteStore {
         Ok(ids)
     }
 
+    fn revision_is_pending(&self, revision: RevisionId) -> Result<bool, StoreError> {
+        let db = self
+            .extraction
+            .lock()
+            .map_err(|_| StoreError::extract(StoreFailure::Other))?;
+        let state: String = db
+            .query_row(
+                "SELECT lexical FROM revisions WHERE id=?1",
+                [revision.get()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(extraction_error)?
+            .ok_or_else(corrupt_extraction)?;
+        Ok(LexicalState::parse(&state).ok_or_else(corrupt_extraction)? == LexicalState::Pending)
+    }
+
     fn pending_original(&self, revision: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
         let db = self
             .extraction
@@ -273,11 +290,18 @@ impl SearchStore for SqliteStore {
                     .min(text.len().saturating_sub(size)),
             );
             let end = text.floor_char_boundary((start + size).min(text.len()));
+            let heading = row
+                .get_ref(2)
+                .and_then(|value| Ok(value.as_str_or_null()?))
+                .map_err(|_| corrupt_search())?
+                .map(|heading| {
+                    heading[..heading.floor_char_boundary(LexicalHit::MAX_HEADING_BYTES)].to_owned()
+                });
             result.hits.push(LexicalHit {
                 key: SourceKey::new(row.get(0).map_err(|_| corrupt_search())?)
                     .ok_or_else(corrupt_search)?,
                 hash: ContentHash::new(row.get(1).map_err(|_| corrupt_search())?),
-                heading: row.get(2).map_err(|_| corrupt_search())?,
+                heading,
                 position: row.get(3).map_err(|_| corrupt_search())?,
                 excerpt: text[start..end].to_owned(),
             });
