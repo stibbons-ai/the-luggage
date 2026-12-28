@@ -27,7 +27,7 @@ use sqlx::{
 use tokio::{
     runtime::{Handle, Runtime},
     task::{JoinHandle, spawn_blocking},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -205,7 +205,7 @@ impl Workflows {
             extraction: tokio::sync::Semaphore::new(2),
         });
         let launch = handle.spawn(async move {
-            let (engine, provider) = startup_bound(STARTUP_DEADLINE, async {
+            let (engine, provider) = startup_bound(Instant::now() + STARTUP_DEADLINE, async {
                 let (path, identity) = vault;
                 let pool = open_pool(&path, identity, 5)
                     .await
@@ -303,10 +303,10 @@ async fn watch_dispatch(scheduler: Arc<Scheduler>) {
 }
 
 async fn startup_bound<T>(
-    deadline: Duration,
+    deadline: Instant,
     operation: impl Future<Output = Result<T, DomainError>>,
 ) -> Result<T, DomainError> {
-    timeout(deadline, operation)
+    timeout_at(deadline, operation)
         .await
         .map_err(|_| failed("workflow_startup_deadline"))?
 }
@@ -320,12 +320,20 @@ enum Existing {
     Unowned,
 }
 
-async fn existing(provider: &SqliteProvider, id: &str, queue: &str) -> durare::Result<Existing> {
-    let Some(row) = provider.get_workflow_status(id).await? else {
+async fn existing(
+    provider: &SqliteProvider,
+    id: &str,
+    queue: &str,
+) -> Result<Existing, DomainError> {
+    let Some(row) = provider
+        .get_workflow_status(id)
+        .await
+        .map_err(engine_failed("workflow_reconciliation_failed"))?
+    else {
         return Ok(Existing::Missing);
     };
     if row.name != queue || row.app_version != VERSION {
-        return Err(Error::app("incompatible workflow identity"));
+        return Err(failed("workflow_identity_incompatible"));
     }
     match row.status.as_str() {
         STATUS_SUCCESS | STATUS_ERROR => Ok(Existing::Terminal),
@@ -337,7 +345,7 @@ async fn existing(provider: &SqliteProvider, id: &str, queue: &str) -> durare::R
         STATUS_ENQUEUED | STATUS_DELAYED if row.queue_name.as_deref() == Some(queue) => {
             Ok(Existing::Active)
         }
-        _ => Err(Error::app("incompatible workflow state")),
+        _ => Err(failed("workflow_state_incompatible")),
     }
 }
 
@@ -348,7 +356,7 @@ async fn read<S: Send + Sync + 'static, T: Send + 'static>(
     let store = store.clone();
     spawn_blocking(move || query(&store))
         .await
-        .map_err(|_| failed("workflow_reconciliation_failed"))?
+        .map_err(|_| failed("workflow_reconciliation_task_failed"))?
         .map_err(DomainError::from)
 }
 
@@ -360,8 +368,13 @@ async fn reconcile<S: ExtractionStore + Send + Sync + 'static>(
     store: &Arc<S>,
     deadline: Duration,
 ) -> Result<(), DomainError> {
-    for job in startup_bound(deadline, read(store, S::unfinished_jobs)).await? {
-        startup_bound(deadline, reconcile_job(engine, provider, store, job)).await?;
+    for job in startup_bound(Instant::now() + deadline, read(store, S::unfinished_jobs)).await? {
+        reconcile_job(engine, provider, store, &job, Instant::now() + deadline)
+            .await
+            .map_err(|mut error| {
+                error.job_id = Some(job);
+                error
+            })?;
     }
     Ok(())
 }
@@ -370,33 +383,51 @@ async fn reconcile_job<S: ExtractionStore + Send + Sync + 'static>(
     engine: &DurableEngine,
     provider: &SqliteProvider,
     store: &Arc<S>,
-    job: JobId,
+    job: &JobId,
+    deadline: Instant,
 ) -> Result<(), DomainError> {
     let failed = engine_failed("workflow_reconciliation_failed");
-    let options = job_options(&job);
+    let options = job_options(job);
     let id = options.workflow_id.as_deref().unwrap();
-    let parent = existing(provider, id, JOBS).await.map_err(&failed)?;
+    let parent = startup_bound(deadline, existing(provider, id, JOBS)).await?;
     let members = job.clone();
-    for revision in read(store, move |store| store.job_revisions(&members)).await? {
-        let options = revision_options(revision);
-        let id = options.workflow_id.as_deref().unwrap();
-        let state = existing(provider, id, REVISIONS).await.map_err(&failed)?;
-        // A new parent starts its missing children. An existing one may have
-        // checkpointed the start already, so replay would not repeat it.
-        if state == Existing::Active || (state == Existing::Missing && parent == Existing::Missing)
-        {
-            continue;
-        }
-        // Read the vault after the engine: a run finishing in between is not pending.
-        if read(store, move |store| store.revision_is_pending(revision)).await? {
-            repair(engine, state, REVISIONS, options, revision.get())
-                .await
-                .map_err(&failed)?;
-        }
-    }
-    repair(engine, parent, JOBS, options, job.as_str())
+    for revision in startup_bound(
+        deadline,
+        read(store, move |store| store.job_revisions(&members)),
+    )
+    .await?
+    {
+        startup_bound(deadline, async {
+            let options = revision_options(revision);
+            let id = options.workflow_id.as_deref().unwrap();
+            let state = existing(provider, id, REVISIONS).await?;
+            // A new parent starts its missing children. An existing one may have
+            // checkpointed the start already, so replay would not repeat it.
+            if state == Existing::Active
+                || (state == Existing::Missing && parent == Existing::Missing)
+            {
+                return Ok(());
+            }
+            // Read the vault after the engine: a run finishing in between is not pending.
+            if read(store, move |store| store.revision_is_pending(revision)).await? {
+                repair(engine, state, REVISIONS, options, revision.get())
+                    .await
+                    .map_err(&failed)?;
+            }
+            Ok(())
+        })
         .await
-        .map_err(&failed)
+        .map_err(|mut error| {
+            error.revision_id = Some(revision);
+            error
+        })?;
+    }
+    startup_bound(deadline, async {
+        repair(engine, parent, JOBS, options, job.as_str())
+            .await
+            .map_err(&failed)
+    })
+    .await
 }
 
 async fn repair(
@@ -461,7 +492,8 @@ async fn open_pool(
                 .create_if_missing(false)
                 .pragma("fullfsync", "ON")
                 .foreign_keys(true)
-                .busy_timeout(Duration::from_secs(5)),
+                // Give recovery claims longer under extraction without exceeding the 8 s host bound.
+                .busy_timeout(Duration::from_secs(7)),
         )
         .await
 }

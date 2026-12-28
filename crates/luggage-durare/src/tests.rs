@@ -22,7 +22,12 @@ async fn pool_rejects_replaced_vault_on_new_connection() {
     let mut held = pool.acquire().await.unwrap();
     let mut later = pool.acquire().await.unwrap();
     for connection in [&mut held, &mut later] {
-        for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
+        for (pragma, expected) in [
+            ("synchronous", 2),
+            ("fullfsync", 1),
+            ("foreign_keys", 1),
+            ("busy_timeout", 7000),
+        ] {
             let actual: i64 = sqlx::query_scalar(&format!("PRAGMA {pragma}"))
                 .fetch_one(&mut **connection)
                 .await
@@ -146,13 +151,14 @@ async fn seed_engine(pool: &SqlitePool) -> (DurableEngine, Arc<SqliteProvider>) 
 }
 
 async fn recovered(parent_state: Option<&str>, revision_state: Option<&str>) {
-    seeded_recovery(parent_state, revision_state, None).await;
+    seeded_recovery(parent_state, revision_state, None, None).await;
 }
 
 async fn seeded_recovery(
     parent_state: Option<&str>,
     revision_state: Option<&str>,
-    mutate: Option<(&str, bool)>,
+    mutate: Option<&str>,
+    reject: Option<(&str, bool)>,
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -211,7 +217,7 @@ async fn seeded_recovery(
                 );
             }
         }
-        if let Some((sql, _)) = mutate {
+        if let Some(sql) = mutate {
             assert_eq!(
                 sqlx::query(sql)
                     .execute(&pool)
@@ -232,11 +238,11 @@ async fn seeded_recovery(
         |e| panic!("{e}"),
     )
     .await;
-    if mutate.is_some_and(|(_, incompatible)| incompatible) {
-        assert_eq!(
-            launch.err().expect("incompatible row launched").cause,
-            "workflow_reconciliation_failed"
-        );
+    if let Some((cause, child)) = reject {
+        let error = launch.err().expect("incompatible row launched");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.job_id.as_ref(), Some(&job));
+        assert_eq!(error.revision_id, child.then_some(revision));
         return;
     }
     let workflows = launch.unwrap();
@@ -318,7 +324,7 @@ async fn resumes_revision_between_native_resume_and_enqueue() {
         "UPDATE workflow_status SET executor_id='', queue_name=NULL WHERE name='extraction'",
         "UPDATE workflow_status SET executor_id='local', queue_name=NULL WHERE name='extraction'",
     ] {
-        seeded_recovery(None, Some(STATUS_PENDING), Some((sql, false))).await;
+        seeded_recovery(None, Some(STATUS_PENDING), Some(sql), None).await;
     }
 }
 
@@ -328,8 +334,25 @@ async fn rejects_incompatible_workflow_name_or_version() {
         "UPDATE workflow_status SET name='other' WHERE name='jobs'",
         "UPDATE workflow_status SET application_version='other' WHERE name='jobs'",
     ] {
-        seeded_recovery(Some(STATUS_ENQUEUED), None, Some((sql, true))).await;
+        seeded_recovery(
+            Some(STATUS_ENQUEUED),
+            None,
+            Some(sql),
+            Some(("workflow_identity_incompatible", false)),
+        )
+        .await;
     }
+}
+
+#[tokio::test]
+async fn rejects_incompatible_revision_workflow_state() {
+    seeded_recovery(
+        None,
+        Some(STATUS_ENQUEUED),
+        Some("UPDATE workflow_status SET status='INCOMPATIBLE' WHERE name='extraction'"),
+        Some(("workflow_state_incompatible", true)),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -456,10 +479,28 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
         })
         .collect::<Vec<_>>();
     assert_eq!(store.unfinished_jobs().unwrap(), jobs);
+    let failed = Arc::new(Faulty {
+        revisions: Mutex::new(vec![StoreFailure::Corrupt]),
+        ..Faulty::new(store.clone())
+    });
+    let error = reconcile(&engine, &provider, &failed, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.operation, error.cause),
+        ("extract", "storage_corrupt")
+    );
+    assert_eq!(error.job_id.as_ref(), jobs.first());
+    assert_eq!(error.revision_id, None);
     let delayed = Arc::new(Faulty {
         member_delay: Duration::from_millis(125),
         ..Faulty::new(store)
     });
+    let error = reconcile(&engine, &provider, &delayed, Duration::from_millis(75))
+        .await
+        .unwrap_err();
+    assert_eq!(error.cause, "workflow_startup_deadline");
+    assert_eq!(error.job_id.as_ref(), jobs.first());
     let deadline = Duration::from_millis(500);
     let started = std::time::Instant::now();
     reconcile(&engine, &provider, &delayed, deadline)
@@ -571,6 +612,73 @@ async fn scripted(
         abandoned,
         causes,
     }
+}
+
+#[tokio::test]
+async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        abandoned.clone(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON operation_outputs
+        WHEN NEW.function_name='extract-revision' BEGIN SELECT RAISE(ABORT, 'test rejection'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("recover-checkpoint".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
+    let wait_for = |condition: &'static str| {
+        let pool = &pool;
+        let abandoned = &abandoned;
+        async move {
+            let query = format!(
+                "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE name='extraction' AND {condition})"
+            );
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = abandoned.cancelled() => panic!("engine abandoned after a checkpoint error"),
+                        found = sqlx::query_scalar::<_, bool>(&query).fetch_one(pool) => {
+                            if found.unwrap() { break; }
+                        }
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("workflow never reached {condition}"));
+        }
+    };
+    wait_for("recovery_attempts > 1").await;
+    sqlx::query("DROP TRIGGER reject_checkpoint")
+        .execute(&pool)
+        .await
+        .unwrap();
+    wait_for("status='SUCCESS'").await;
+    assert!(!abandoned.is_cancelled());
+    workflows.shutdown().await;
 }
 
 #[tokio::test]

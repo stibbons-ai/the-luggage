@@ -610,6 +610,52 @@ fn undrained_server_stderr_does_not_block_requests_or_shutdown() {
     assert!(status.success(), "{status}");
 }
 
+fn seed_revision(fixture: &Fixture) -> (Connection, String) {
+    let server = fixture.start();
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id": "seed-revision",
+            "sources": [{"key":"note", "content":"Original Markdown"}],
+        }),
+    );
+    let job = reply["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.ready(&job);
+    server.stop_and_logs();
+    (Connection::open(&fixture.vault).unwrap(), job)
+}
+
+#[test]
+fn native_recovery_claim_failure_abandons_shipped_binary() {
+    let fixture = Fixture::new();
+    let (db, _) = seed_revision(&fixture);
+    assert_eq!(db.execute(
+        "UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL WHERE workflow_uuid='revision-1'",
+        [],
+    ).unwrap(), 1);
+    db.execute_batch(
+        "CREATE TRIGGER reject_claim BEFORE UPDATE OF recovery_attempts ON workflow_status
+        WHEN OLD.workflow_uuid='revision-1'
+        BEGIN SELECT RAISE(ABORT, 'private-claim-marker'); END;",
+    )
+    .unwrap();
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(
+        &logs,
+        &[json!({
+            "code": "internal", "operation": "serve", "cause": "workflow_abandoned",
+            "retryability": "permanent", "effect": "not_applied",
+        })],
+    );
+    assert!(!stderr.contains("revision-1"), "{stderr}");
+}
+
 #[test]
 fn startup_failure_flushes_a_complete_log_event() {
     let fixture = Fixture::new();
@@ -623,6 +669,40 @@ fn startup_failure_flushes_a_complete_log_event() {
     let event: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(event["fields"]["cause"], "invalid_config");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
+
+    let fixture = Fixture::new();
+    let (db, job) = seed_revision(&fixture);
+    db.execute_batch(
+        "UPDATE revisions SET lexical='pending' WHERE id=1;
+        UPDATE workflow_status SET status='INCOMPATIBLE' WHERE workflow_uuid='revision-1';",
+    )
+    .unwrap();
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(
+        &logs,
+        &[json!({
+            "code": "internal", "operation": "serve", "cause": "workflow_state_incompatible",
+            "retryability": "permanent", "effect": "unknown", "job_id": job,
+        })],
+    );
+    let fields = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|mut event| event["fields"].take())
+        .find(|fields| fields["message"] == "operation_failed")
+        .unwrap();
+    assert_eq!(
+        fields["revision_id_sha256"],
+        "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    );
+    assert!(fields.get("revision_id").is_none());
+    assert!(
+        !stderr.contains(&job) && !stderr.contains("revision-1"),
+        "{stderr}"
+    );
 }
 
 #[test]
