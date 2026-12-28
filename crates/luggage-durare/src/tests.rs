@@ -881,6 +881,98 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
 }
 
 #[tokio::test]
+async fn background_failures_are_attributed_once_to_their_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = Arc::new(store);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let faulty = Arc::new(Faulty {
+        revisions: Mutex::new(vec![StoreFailure::Corrupt]),
+        ..Faulty::new(store.clone())
+    });
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        Markdown,
+        abandoned.clone(),
+        move |error| {
+            log.lock().unwrap().push((
+                error.cause,
+                error.operation,
+                error.retryability,
+                error.effect,
+                error.job_id.clone(),
+            ));
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"text".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), abandoned.cancelled())
+        .await
+        .unwrap();
+
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE test_attempts (n INTEGER NOT NULL);
+         INSERT INTO test_attempts VALUES (0);
+         CREATE TRIGGER reject_start BEFORE INSERT ON workflow_status
+         BEGIN
+             UPDATE test_attempts SET n = n + 1;
+             SELECT RAISE(FAIL, 'start rejected');
+         END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other = JobId::new("other".into()).unwrap();
+    workflows.start_port().start(&other);
+    // RAISE(FAIL) preserves the counter even though the workflow insert fails.
+    timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, i64>("SELECT n FROM test_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            < 3
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("start did not make three attempts");
+    workflows.shutdown().await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "storage_corrupt",
+                "extract",
+                Retryability::Permanent,
+                EffectStatus::NotApplied,
+                Some(job)
+            ),
+            (
+                "workflow_start_failed",
+                "schedule",
+                Retryability::Retryable,
+                EffectStatus::Unknown,
+                Some(other)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn terminal_workflow_errors_signal_abandonment() {
     use StoreFailure::Corrupt;
     for (content, revisions, fail) in [
