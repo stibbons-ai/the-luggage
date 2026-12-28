@@ -37,7 +37,7 @@ token_file = "/Users/me/.config/luggage/token"
 
 The CLI only connects to plain HTTP on loopback. `serve`, `job` and `search` accept `--config P` to select a different file.
 
-Start with `luggage serve`. It logs JSON events to stderr; keep reading them, because events are dropped while stderr is full. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
+Start with `luggage serve`. It logs JSON events to stderr; keep reading them, because events are dropped while stderr is full. Wait for `server_ready` or a successful request: a TCP connection can succeed while startup recovery is still running. Connect an MCP client to `/mcp` using `Authorization: Bearer <token>` and call `luggage_ingest` with a caller-generated request ID and the original text for every source. For example:
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
@@ -61,9 +61,9 @@ Search with `luggage search "hello world" --json` or call MCP `luggage_search` w
 
 ## Run under a supervisor
 
-A second server on the same vault is refused with `vault_in_use`. Find and stop the other process before starting a replacement. The empty `<vault file>.lock` stays behind after a stop; this is normal. Never delete it while a server runs. The lock does not protect against hard links to the vault or file systems without working locks.
+A second server on the same vault is refused with `vault_in_use` until the first process exits, even while it is stopping. The empty `<vault file>.lock` stays behind after a stop; this is normal. Never delete it while a server runs. The lock does not protect against hard links to the vault or file systems without working locks.
 
-On detected workflow abandonment, the server stops accepting requests, shuts down within its deadline and exits non-zero. The next process recovers pending work without needing clients to repeat accepted requests. Run it under a supervisor that restarts failures with a delay. A normal SIGTERM exits zero unless abandonment is also detected.
+On detected workflow abandonment, the server stops accepting requests, shuts down within its deadline and exits non-zero. The next process recovers pending work without needing clients to repeat accepted requests. Run it under a supervisor that restarts failures with a delay. Requests sent before recovery finishes wait; if no reply arrives, replay the identical ingestion request with the same request ID. A normal SIGTERM exits zero unless abandonment is also detected.
 
 For macOS, save this as `~/Library/LaunchAgents/local.luggage.plist`. Adjust the absolute binary, config and log paths. Create the private log directory first.
 

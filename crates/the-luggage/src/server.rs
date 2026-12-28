@@ -59,8 +59,9 @@ struct Http<S> {
 pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
-    let (mut store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
-    store.lock()?;
+    let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    // Engine threads can write after the store drops; the kernel releases the lock at process exit.
+    std::mem::forget(store.lock()?);
     if created {
         tracing::info!("vault_created");
     }

@@ -226,15 +226,22 @@ impl Host {
     }
 
     fn event(&mut self, message: &str) -> Value {
+        self.event_matching(&[message])
+    }
+
+    fn event_matching(&mut self, messages: &[&str]) -> Value {
         let deadline = Instant::now() + Duration::from_secs(32);
         loop {
             let line = self
                 .logs
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("missing {message}: {error}; {:?}", self.seen));
+                .unwrap_or_else(|error| panic!("missing {messages:?}: {error}; {:?}", self.seen));
             let fields = serde_json::from_str::<Value>(&line).unwrap_or_default()["fields"].take();
             self.seen.push(line);
-            if fields["message"] == message {
+            if fields["message"]
+                .as_str()
+                .is_some_and(|message| messages.contains(&message))
+            {
                 return fields;
             }
         }

@@ -81,18 +81,7 @@ fn assert_start_refused(fixture: &Fixture, error: Value) {
 
 #[test]
 fn second_server_cannot_take_live_vault_work() {
-    fn listen(fixture: &Fixture, address: SocketAddr) {
-        let config = fixture.path().join("server.toml");
-        let text = fs::read_to_string(&config)
-            .unwrap()
-            .replace("127.0.0.1:0", &address.to_string());
-        fs::write(config, text).unwrap();
-    }
-
     let fixture = Fixture::new();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap();
-    listen(&fixture, port.local_addr().unwrap());
-    drop(port);
     let server = fixture.start();
     let db = Connection::open(&fixture.vault).unwrap();
     // Hold starts rather than rely on a backlog that might drain before the refusals.
@@ -110,10 +99,14 @@ fn second_server_cannot_take_live_vault_work() {
     };
     let backlog = submit("backlog");
     let other = Fixture::new();
-    let text = fs::read_to_string(fixture.path().join("server.toml"))
-        .unwrap()
-        .replace(&server.address.to_string(), "127.0.0.1:0");
-    fs::write(other.path().join("server.toml"), text).unwrap();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(other.path().join("server.toml"), &text).unwrap();
+    fs::write(
+        config,
+        text.replace("127.0.0.1:0", &server.address.to_string()),
+    )
+    .unwrap();
     for contender in [&fixture, &other] {
         assert_start_refused(
             contender,

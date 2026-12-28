@@ -22,7 +22,6 @@ pub struct SqliteStore {
     search: Mutex<Connection>,
     // Drop read connections before the writer so SQLite can clean up the WAL.
     write: Mutex<Connection>,
-    _server_lock: Option<File>,
 }
 
 impl SqliteStore {
@@ -36,16 +35,14 @@ impl SqliteStore {
                 read: Mutex::new(read),
                 extraction: Mutex::new(extraction),
                 search: Mutex::new(search),
-                _server_lock: None,
             },
             created,
         ))
     }
 
-    /// Hold the exclusive server lock until this store and its connections are dropped.
-    pub fn lock(&mut self) -> Result<(), DomainError> {
-        self._server_lock = Some(vault::lock(&self.location.0)?);
-        Ok(())
+    /// Take the exclusive server lock; the returned file holds it until closed.
+    pub fn lock(&self) -> Result<File, DomainError> {
+        vault::lock(&self.location.0)
     }
 
     /// Canonical path and (device, inode) of the vault verified at open.

@@ -22,10 +22,11 @@ fn server_lock_is_exclusive_through_a_symlink_and_released_on_drop() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let alias = dir.path().join("alias");
-    let mut first = open(&path);
+    let first = open(&path);
     std::os::unix::fs::symlink(&path, &alias).unwrap();
     assert!(!dir.path().join("vault.lock").exists());
-    first.lock().unwrap();
+    let lock = first.lock().unwrap();
+    drop(first);
     for path in [&path, &alias] {
         let error = open(path).lock().unwrap_err();
         assert_eq!(
@@ -45,14 +46,14 @@ fn server_lock_is_exclusive_through_a_symlink_and_released_on_drop() {
             ),
         );
     }
-    drop(first);
+    drop(lock);
     open(&alias).lock().unwrap();
 }
 
 #[test]
 fn server_lock_file_error_is_not_contention() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = open(&dir.path().join("vault"));
+    let store = open(&dir.path().join("vault"));
     fs::create_dir(dir.path().join("vault.lock")).unwrap();
     let error = store.lock().unwrap_err();
     assert_eq!(

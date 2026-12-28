@@ -611,6 +611,85 @@ fn locked_vault_bounds_startup_and_shutdown() {
 }
 
 #[test]
+fn server_keeps_vault_lock_until_process_exit() {
+    const CASE: &str = "server::host_tests::workflows::server_keeps_vault_lock_until_process_exit";
+    if let Some(path) = std::env::var_os(CHILD_VAULT) {
+        let abandoned = CancellationToken::new();
+        let log = logging::init(abandoned.clone());
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: None,
+            token: TOKEN.into(),
+            vault: VaultName::new("work".into()).unwrap(),
+            vault_path: path.into(),
+        };
+        if let Err(error) = serve(config, abandoned) {
+            wire::log_failure(Uuid::new_v4(), &error);
+            drop(log);
+            std::process::exit(1);
+        }
+        // Hold the real post-serve, pre-exit window open without racing the log deadline.
+        hold("test_serve_returned");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let mut first = Host::spawn(CASE, &path, |_| ());
+    first.await_ready();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+         BEGIN SELECT RAISE(ABORT, 'hold start'); END;",
+    )
+    .unwrap();
+
+    let accepted = receipt(first.tool("luggage_ingest", note("shutdown", SOURCES)));
+    assert_eq!(accepted["state"], "accepted", "{accepted}");
+    assert_eq!(accepted["lexical"], "pending", "{accepted}");
+    assert_eq!(
+        first.event("operation_failed")["cause"],
+        "workflow_start_failed"
+    );
+    db.execute_batch("BEGIN IMMEDIATE; DROP TRIGGER hold_start;")
+        .unwrap();
+    let blocked = first.event("operation_failed");
+    assert_eq!(blocked["cause"], "workflow_start_failed", "{blocked}");
+    assert_eq!(
+        blocked["diagnostic_code"],
+        rusqlite::ffi::SQLITE_BUSY,
+        "{blocked}"
+    );
+
+    first.signal_term();
+    first.event("test_serve_returned");
+    assert!(first.child.try_wait().unwrap().is_none());
+    db.execute_batch("COMMIT").unwrap();
+
+    let mut contender = Host::spawn(CASE, &path, |_| ());
+    let event = contender.event_matching(&["server_ready", "operation_failed"]);
+    first.release();
+    first.finish(Duration::from_secs(3));
+    assert_ne!(
+        event["message"], "server_ready",
+        "contender admitted before first process exited"
+    );
+    assert_eq!(event["cause"], "vault_in_use", "{event}");
+    assert_eq!(
+        child_process::wait(&mut contender.child, Duration::from_secs(3)).code(),
+        Some(1)
+    );
+
+    let mut recovered = restart(CASE, &path);
+    ready(&recovered, &accepted["job_id"]);
+    assert_eq!(memories(&path), exact());
+    recovered.signal_term();
+    recovered.event("test_serve_returned");
+    recovered.release();
+    recovered.finish(Duration::from_secs(3));
+}
+
+#[test]
 fn receipt_does_not_wait_for_a_locked_engine() {
     let case = "server::host_tests::workflows::receipt_does_not_wait_for_a_locked_engine";
     let dir = tempfile::tempdir().unwrap();
