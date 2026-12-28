@@ -131,7 +131,7 @@ fn replay_and_revision_contract_survive_reopen() {
     assert_eq!(app.job(original.job_id.clone()).unwrap(), original);
     let db = Connection::open(&path).unwrap();
     let revisions = db
-        .prepare("SELECT original, hash FROM revisions ORDER BY source_id")
+        .prepare("SELECT original, hash FROM revisions r JOIN originals o ON o.revision_id=r.id ORDER BY source_id")
         .unwrap()
         .query_map([], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -235,11 +235,12 @@ fn replay_leaves_the_job_row_and_table_counts_unchanged() {
     let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
     let job = submit(&app, "req", &[("a", b"abc"), ("b", b"def")]).unwrap();
-    let snapshot = || -> (i64, String, String, i64, [i64; 4]) {
+    let snapshot = || -> (i64, String, String, i64, [i64; 5]) {
         db.query_row(
             "SELECT sequence, id, request_id, accepted_at_unix_ms,
                     (SELECT count(*) FROM jobs), (SELECT count(*) FROM sources),
-                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions)
+                    (SELECT count(*) FROM revisions), (SELECT count(*) FROM job_revisions),
+                    (SELECT count(*) FROM originals)
              FROM jobs WHERE id=?1",
             [job.job_id.as_str()],
             |row| {
@@ -248,7 +249,13 @@ fn replay_leaves_the_job_row_and_table_counts_unchanged() {
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    [row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?],
+                    [
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ],
                 ))
             },
         )
@@ -260,23 +267,6 @@ fn replay_leaves_the_job_row_and_table_counts_unchanged() {
         job
     );
     assert_eq!(snapshot(), before);
-}
-
-#[test]
-fn revision_hash_precedes_original_in_the_vault_format() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault");
-    let _store = open(&path);
-    let db = Connection::open(&path).unwrap();
-    let columns = db
-        .prepare("SELECT name FROM pragma_table_info('revisions') ORDER BY cid")
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let position = |name| columns.iter().position(|column| column == name).unwrap();
-    assert!(position("hash") < position("original"));
 }
 
 fn assert_rejects_job_membership(source_key: &str, expected_code: i32) {
@@ -435,7 +425,13 @@ fn later_source_failure_rolls_back_every_original_and_job() {
     let path = dir.path().join("vault.sqlite");
     let app = ingestion(open(&path));
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON sources WHEN new.key = 'z' BEGIN SELECT RAISE(FAIL, 'private'); END;").unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_second BEFORE INSERT ON originals
+         WHEN EXISTS (SELECT 1 FROM revisions r JOIN sources s ON s.id=r.source_id
+                      WHERE r.id=new.revision_id AND s.key='z')
+         BEGIN SELECT RAISE(FAIL, 'private'); END;",
+    )
+    .unwrap();
     let error = submit(&app, "req", &[("a", b"abc"), ("z", b"fail")]).unwrap_err();
     assert_eq!(
         (error.cause, error.effect),
@@ -474,6 +470,7 @@ fn assert_empty_ingestion_tables(db: &Connection) {
     for sql in [
         "SELECT count(*) FROM sources",
         "SELECT count(*) FROM revisions",
+        "SELECT count(*) FROM originals",
         "SELECT count(*) FROM jobs",
         "SELECT count(*) FROM job_revisions",
     ] {
@@ -553,7 +550,7 @@ fn receipt_byte_count_comes_from_the_stored_original() {
     assert_eq!(job.sources[0].bytes, 7);
 
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE revisions SET original=x'616263'")
+    db.execute_batch("UPDATE originals SET original=x'616263'")
         .unwrap();
     assert_eq!(app.job(job.job_id).unwrap().sources[0].bytes, 3);
 }
@@ -564,6 +561,7 @@ fn malformed_stored_jobs_never_produce_a_receipt() {
         "UPDATE jobs SET request_id=''",
         "UPDATE sources SET key=char(10)",
         "UPDATE revisions SET hash=x'00'",
+        "DELETE FROM originals",
         "DELETE FROM job_revisions",
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -592,6 +590,7 @@ fn a_broken_entry_invalidates_the_entire_receipt() {
          WHERE source_id=(SELECT id FROM sources WHERE key='a')",
         "UPDATE revisions SET source_id=999 WHERE source_id=(SELECT id FROM sources WHERE key='a')",
         "DELETE FROM revisions WHERE source_id=(SELECT id FROM sources WHERE key='a')",
+        "DELETE FROM originals WHERE revision_id=(SELECT r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key='a')",
         "DELETE FROM sources WHERE key='a'",
     ] {
         for sources in [single, multiple] {

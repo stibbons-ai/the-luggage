@@ -72,10 +72,12 @@ impl SqliteStore {
             .ok_or_else(|| stage(StoreFailure::NotFound))?;
         let mut statement = db
             .prepare(
-                "SELECT s.key, r.hash, length(r.original), j.source_id IS r.source_id AND s.id IS NOT NULL, r.lexical
+                "SELECT s.key, r.hash, length(o.original),
+                        j.source_id IS r.source_id AND s.id IS NOT NULL AND o.revision_id IS NOT NULL, r.lexical
                  FROM job_revisions j
                  LEFT JOIN revisions r ON r.id=j.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id
+                 LEFT JOIN originals o ON o.revision_id=r.id
                  WHERE j.job_id=?1 ORDER BY s.key",
             )
             .map_err(sql_error)?;
@@ -163,16 +165,25 @@ impl IngestionStore for SqliteStore {
             let mut source = tx
                 .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
                 .map_err(before_commit)?;
-            let mut revision = tx.prepare("INSERT INTO revisions(source_id, original, hash) SELECT id, ?2, ?3 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING").map_err(before_commit)?;
+            let mut revision = tx.prepare("INSERT INTO revisions(source_id, hash) SELECT id, ?2 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING RETURNING id").map_err(before_commit)?;
+            let mut original = tx
+                .prepare("INSERT INTO originals(revision_id, original) VALUES (?1, ?2)")
+                .map_err(before_commit)?;
             let mut membership = tx.prepare("INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT ?1, r.source_id, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3 RETURNING source_id").map_err(before_commit)?;
             let mut refresh = tx.prepare(lexical::REFRESH_ACTIVE).map_err(before_commit)?;
             for input in sources {
                 let key = input.key.as_str();
                 let hash = input.hash.as_bytes();
                 source.execute([key]).map_err(before_commit)?;
-                revision
-                    .execute(params![key, input.content, hash])
+                let new_revision: Option<i64> = revision
+                    .query_row(params![key, hash], |row| row.get(0))
+                    .optional()
                     .map_err(before_commit)?;
+                if let Some(id) = new_revision {
+                    original
+                        .execute(params![id, input.content])
+                        .map_err(before_commit)?;
+                }
                 let source_id: i64 = membership
                     .query_row(params![job_id.as_str(), key, hash], |row| row.get(0))
                     .optional()

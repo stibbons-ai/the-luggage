@@ -532,7 +532,7 @@ fn disconnect_cancels_waiter_but_preserves_dispatched_write() {
     let db = Connection::open(path).unwrap();
     let (id, original): (String, Vec<u8>) = db
         .query_row(
-            "SELECT request_id, original FROM jobs CROSS JOIN revisions",
+            "SELECT request_id, original FROM jobs CROSS JOIN originals",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

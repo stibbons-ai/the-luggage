@@ -25,6 +25,51 @@ fn submit_revision(store: &SqliteStore, id: &str, hash: u8) -> (JobId, luggage_d
 }
 
 #[test]
+fn pending_revision_without_original_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (_, revision) = submit_revision(&store, "orphan", 1);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "DELETE FROM originals WHERE revision_id=?1",
+        [revision.get()],
+    )
+    .unwrap();
+    let error = luggage_domain::DomainError::from(store.pending_original(revision).unwrap_err());
+    assert_eq!(
+        (error.operation, error.cause),
+        ("extract", "storage_corrupt")
+    );
+}
+
+#[test]
+fn duplicate_memory_position_in_one_revision_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (_, revision) = submit_revision(&store, "duplicate", 1);
+    store
+        .complete_revision(
+            revision,
+            &[Memory {
+                text: "first",
+                heading: None,
+            }],
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let second = db.execute(
+        "INSERT INTO memories(revision_id, position, body) VALUES (?1, 0, 'second')",
+        [revision.get()],
+    );
+    assert_eq!(
+        second.map_err(|error| error.sqlite_error().map(|error| error.extended_code)),
+        Err(Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)),
+    );
+}
+
+#[test]
 fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revision() {
     use luggage_domain::{DomainError, EffectStatus, Retryability};
     for (setup, effect) in [

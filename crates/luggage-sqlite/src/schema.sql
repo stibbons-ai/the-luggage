@@ -13,12 +13,15 @@ CREATE TABLE revisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id INTEGER NOT NULL REFERENCES sources(id),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
-    original BLOB NOT NULL,
     lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)
 ) STRICT;
 CREATE INDEX pending_revisions ON revisions(source_id, id) WHERE lexical='pending';
+CREATE TABLE originals (
+    revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
+    original BLOB NOT NULL
+) STRICT;
 CREATE TABLE jobs (
     -- Sequence defines job order; acceptance time is informational only.
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,

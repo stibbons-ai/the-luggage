@@ -172,7 +172,7 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
         )
         .unwrap();
     let original: Vec<u8> = db
-        .query_row("SELECT original FROM revisions", [], |row| row.get(0))
+        .query_row("SELECT original FROM originals", [], |row| row.get(0))
         .unwrap();
     assert_eq!(original, "original: Grüße\n".as_bytes());
     drop(db);
@@ -194,7 +194,7 @@ fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     );
     let db = Connection::open(&fixture.vault).unwrap();
     assert_eq!(
-        db.query_row("SELECT original FROM revisions", [], |row| row
+        db.query_row("SELECT original FROM originals", [], |row| row
             .get::<_, Vec<u8>>(0))
             .unwrap(),
         original

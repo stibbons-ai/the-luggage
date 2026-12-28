@@ -144,8 +144,8 @@ impl ExtractionStore for SqliteStore {
             .lock()
             .map_err(|_| StoreError::extract(StoreFailure::Other))?;
         db.query_row(
-            "SELECT lexical, CASE WHEN lexical='pending' THEN original END
-            FROM revisions WHERE id=?1",
+            "SELECT lexical, CASE WHEN lexical='pending' THEN o.original END
+            FROM revisions r JOIN originals o ON o.revision_id=r.id WHERE r.id=?1",
             [revision.get()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
         )
