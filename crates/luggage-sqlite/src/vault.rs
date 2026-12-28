@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -15,10 +15,9 @@ const SCHEMA_VERSION: i32 = 3;
 // Workflow checkpoints share the write lock; stay below the server's call and shutdown deadlines.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(crate) fn open(
-    path: &Path,
-    vault: &VaultName,
-) -> Result<(Connection, [Connection; 3], bool), DomainError> {
+type Opened = (Connection, [Connection; 3], bool, (PathBuf, (u64, u64)));
+
+pub(crate) fn open(path: &Path, vault: &VaultName) -> Result<Opened, DomainError> {
     open_with_wal_sync(path, vault, flush_wal)
 }
 
@@ -37,7 +36,7 @@ fn open_with_wal_sync(
     path: &Path,
     vault: &VaultName,
     sync_wal: impl FnOnce(&File) -> io::Result<()>,
-) -> Result<(Connection, [Connection; 3], bool), DomainError> {
+) -> Result<Opened, DomainError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -106,7 +105,7 @@ fn open_with_wal_sync(
     File::open(path.parent().expect("canonical vault file has a parent"))
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
-    Ok((write, [read, extraction, search], new))
+    Ok((write, [read, extraction, search], new, (path, identity)))
 }
 
 fn orphaned_sidecar(path: &Path) -> Result<bool, DomainError> {
@@ -328,7 +327,7 @@ mod tests {
         assert!(expected.len() > 0);
 
         let mut synced = false;
-        let (_, [read, ..], _) = open_with_wal_sync(&path, &name, |file| {
+        let (_, [read, ..], _, _) = open_with_wal_sync(&path, &name, |file| {
             let actual = file.metadata().unwrap();
             assert_eq!(
                 (actual.dev(), actual.ino()),

@@ -63,12 +63,14 @@ pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), D
     if created {
         tracing::info!("vault_created");
     }
+    let (path, identity) = store.location();
+    let vault = (path.to_owned(), identity);
     host(
         config.listen,
         config.allowed_hosts,
         token,
         store,
-        config.vault_path,
+        vault,
         abandoned,
     )
 }
@@ -78,7 +80,7 @@ fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'stati
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: S,
-    path: PathBuf,
+    vault: (PathBuf, (u64, u64)),
     abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     install_panic_hook();
@@ -87,7 +89,7 @@ fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'stati
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(listen, hosts, token, Arc::new(store), path, abandoned));
+    let result = runtime.block_on(run(listen, hosts, token, Arc::new(store), vault, abandoned));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -114,14 +116,14 @@ async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + '
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: Arc<S>,
-    path: PathBuf,
+    vault: (PathBuf, (u64, u64)),
     abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
     let mut interrupt =
         signal(SignalKind::interrupt()).map_err(|_| startup("signal_unavailable"))?;
     let launch = luggage_durare::Workflows::launch(
-        path,
+        vault,
         store.clone(),
         luggage_markdown::Markdown,
         abandoned.clone(),

@@ -1,7 +1,10 @@
 mod lexical;
 mod vault;
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure};
 use luggage_domain::{
@@ -12,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub struct SqliteStore {
     vault: VaultName,
+    location: (PathBuf, (u64, u64)),
     read: Mutex<Connection>,
     extraction: Mutex<Connection>,
     search: Mutex<Connection>,
@@ -21,10 +25,11 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     pub fn open(path: &Path, name: VaultName) -> Result<(Self, bool), DomainError> {
-        let (write, [read, extraction, search], created) = vault::open(path, &name)?;
+        let (write, [read, extraction, search], created, location) = vault::open(path, &name)?;
         Ok((
             Self {
                 vault: name,
+                location,
                 write: Mutex::new(write),
                 read: Mutex::new(read),
                 extraction: Mutex::new(extraction),
@@ -32,6 +37,11 @@ impl SqliteStore {
             },
             created,
         ))
+    }
+
+    /// Canonical path and (device, inode) of the vault verified at open.
+    pub fn location(&self) -> (&Path, (u64, u64)) {
+        (&self.location.0, self.location.1)
     }
 
     fn receipt(

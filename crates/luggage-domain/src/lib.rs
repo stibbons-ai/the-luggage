@@ -70,6 +70,8 @@ pub struct DomainError {
     pub effect: EffectStatus,
     pub request_id: Option<RequestId>,
     pub job_id: Option<JobId>,
+    /// Private vault-local attribution; never serialize in a public reply.
+    pub revision_id: Option<RevisionId>,
     /// Private adapter diagnostic; never serialize in a public reply.
     pub diagnostic_code: Option<i32>,
 }
@@ -90,6 +92,7 @@ impl DomainError {
             effect,
             request_id: None,
             job_id: None,
+            revision_id: None,
             diagnostic_code: None,
         }
     }

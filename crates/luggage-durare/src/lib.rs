@@ -7,6 +7,7 @@ pub use events::EngineEvents;
 
 use std::{
     collections::BTreeSet,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,19 +22,24 @@ use luggage_application::{ExtractionStore, MemoryExtractor, StoreError, Workflow
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use sqlx::{
     Connection, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
 use tokio::{
     runtime::{Handle, Runtime},
-    task::spawn_blocking,
+    task::{JoinHandle, spawn_blocking},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 const VERSION: &str = "luggage-v1";
 const EXECUTOR: &str = "local";
-// Reconciliation keeps what it already stored, so a backlog larger than this converges over restarts.
+// Bound engine launch, the pending scan and each repair separately, not the whole backlog.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
+const HEALTH_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(25)
+} else {
+    Duration::from_secs(5)
+};
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
 const JOBS: &str = "jobs";
 const REVISIONS: &str = "extraction";
@@ -89,6 +95,7 @@ impl Drop for EngineRuntime {
 pub struct Workflows {
     runtime: EngineRuntime,
     start: Start,
+    health: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -98,6 +105,7 @@ struct Scheduler {
     handle: Handle,
     engine: DurableEngine,
     stop: CancellationToken,
+    abandoned: CancellationToken,
     starting: Mutex<BTreeSet<JobId>>,
     log: Log,
 }
@@ -106,7 +114,8 @@ impl WorkflowStart for Start {
     fn start(&self, job: &JobId) {
         let start = self.0.clone();
         let job = job.clone();
-        self.0.handle.spawn(async move {
+        let abandoned = start.abandoned.clone();
+        let task = self.0.handle.spawn(async move {
             if !start.starting.lock().unwrap().insert(job.clone()) {
                 return;
             }
@@ -145,6 +154,11 @@ impl WorkflowStart for Start {
             }
             start.starting.lock().unwrap().remove(&job);
         });
+        self.0.handle.spawn(async move {
+            if task.await.is_err_and(|error| error.is_panic()) {
+                abandoned.cancel();
+            }
+        });
     }
 }
 
@@ -155,7 +169,7 @@ fn next_delay(delay: Duration) -> Duration {
 impl Workflows {
     /// Launch against an already verified vault and reconcile before exposing the start port.
     pub async fn launch<S, E>(
-        path: PathBuf,
+        vault: (PathBuf, (u64, u64)),
         store: Arc<S>,
         extractor: E,
         abandoned: CancellationToken,
@@ -185,63 +199,71 @@ impl Workflows {
         let work = Arc::new(work::Work {
             store,
             extractor,
-            abandoned,
+            abandoned: abandoned.clone(),
             stop: stop.clone(),
             log: log.clone(),
             extraction: tokio::sync::Semaphore::new(2),
         });
         let launch = handle.spawn(async move {
-            let pool = open_pool(&path, 5)
-                .await
-                .map_err(|error| engine_failed("workflow_pool_failed")(error.into()))?;
-            let provider = Arc::new(SqliteProvider::from_pool(pool));
-            let mut builder = DurableEngine::builder(provider.clone());
-            let jobs = work.clone();
-            let extraction = work.clone();
-            builder
-                .app_version(VERSION)
-                .executor_id(EXECUTOR)
-                .recover_on_launch(true)
-                .max_recovery_attempts(i32::MAX)
-                .register(JOBS, move |ctx, job: String| jobs.clone().job(ctx, job))
-                .register(REVISIONS, move |ctx, id: i64| {
-                    extraction.clone().revision(ctx, id)
-                });
-            for (name, workers) in [(JOBS, 1), (REVISIONS, 2)] {
-                builder.register_queue(
-                    WorkflowQueue::new(name)
-                        .worker_concurrency(workers)
-                        .base_polling_interval(Duration::from_millis(100))
-                        .max_polling_interval(Duration::from_secs(1)),
-                );
-            }
-            let engine = builder
-                .build()
-                .await
-                .map_err(engine_failed("workflow_build_failed"))?;
-            if engine.app_version() != VERSION || engine.executor_id() != EXECUTOR {
-                return Err(failed("workflow_identity_changed"));
-            }
-            engine
-                .launch()
-                .await
-                .map_err(engine_failed("workflow_launch_failed"))?;
-            reconcile(&engine, provider.as_ref(), &work.store).await?;
+            let (engine, provider) = startup_bound(STARTUP_DEADLINE, async {
+                let (path, identity) = vault;
+                let pool = open_pool(&path, identity, 5)
+                    .await
+                    .map_err(|error| engine_failed("workflow_pool_failed")(error.into()))?;
+                let provider = Arc::new(SqliteProvider::from_pool(pool));
+                let mut builder = DurableEngine::builder(provider.clone());
+                let jobs = work.clone();
+                let extraction = work.clone();
+                builder
+                    .app_version(VERSION)
+                    .executor_id(EXECUTOR)
+                    .recover_on_launch(true)
+                    .max_recovery_attempts(i32::MAX)
+                    .register(JOBS, move |ctx, job: String| jobs.clone().job(ctx, job))
+                    .register(REVISIONS, move |ctx, id: i64| {
+                        extraction.clone().revision(ctx, id)
+                    });
+                for (name, workers) in [(JOBS, 1), (REVISIONS, 2)] {
+                    builder.register_queue(
+                        WorkflowQueue::new(name)
+                            .worker_concurrency(workers)
+                            .base_polling_interval(Duration::from_millis(100))
+                            .max_polling_interval(Duration::from_secs(1)),
+                    );
+                }
+                let engine = builder
+                    .build()
+                    .await
+                    .map_err(engine_failed("workflow_build_failed"))?;
+                if engine.app_version() != VERSION || engine.executor_id() != EXECUTOR {
+                    return Err(failed("workflow_identity_changed"));
+                }
+                engine
+                    .launch()
+                    .await
+                    .map_err(engine_failed("workflow_launch_failed"))?;
+                Ok((engine, provider))
+            })
+            .await?;
+            reconcile(&engine, provider.as_ref(), &work.store, STARTUP_DEADLINE).await?;
             Ok::<_, DomainError>(engine)
         });
-        let engine = timeout(STARTUP_DEADLINE, launch)
+        let engine = launch
             .await
-            .map_err(|_| failed("workflow_startup_deadline"))?
             .map_err(|_| failed("workflow_startup_task_failed"))??;
+        let scheduler = Arc::new(Scheduler {
+            handle,
+            stop,
+            abandoned,
+            engine,
+            starting: Mutex::default(),
+            log,
+        });
+        let health = scheduler.handle.spawn(watch_dispatch(scheduler.clone()));
         Ok(Self {
             runtime,
-            start: Start(Arc::new(Scheduler {
-                handle,
-                stop,
-                engine,
-                starting: Mutex::default(),
-                log,
-            })),
+            health,
+            start: Start(scheduler),
         })
     }
 
@@ -252,14 +274,41 @@ impl Workflows {
     pub async fn shutdown(self) {
         let start = self.start.0.clone();
         start.stop.cancel();
-        let shutdown = self
-            .start
-            .0
-            .handle
-            .spawn(async move { start.engine.shutdown(SHUTDOWN_DEADLINE).await });
+        let health = self.health;
+        let shutdown = self.start.0.handle.spawn(async move {
+            let _ = health.await;
+            let _ = start.engine.shutdown(SHUTDOWN_DEADLINE).await;
+        });
         let _ = timeout(SHUTDOWN_DEADLINE, shutdown).await;
         drop(self.runtime);
     }
+}
+
+async fn watch_dispatch(scheduler: Arc<Scheduler>) {
+    // Observe native dispatch health only; never discover or dispatch work.
+    let watch = async {
+        loop {
+            sleep(HEALTH_INTERVAL).await;
+            if scheduler.engine.health().await.dispatch.is_some() {
+                scheduler.abandoned.cancel();
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = scheduler.stop.cancelled() => (),
+        _ = watch => (),
+    }
+}
+
+async fn startup_bound<T>(
+    deadline: Duration,
+    operation: impl Future<Output = Result<T, DomainError>>,
+) -> Result<T, DomainError> {
+    timeout(deadline, operation)
+        .await
+        .map_err(|_| failed("workflow_startup_deadline"))?
 }
 
 #[derive(PartialEq, Eq)]
@@ -309,36 +358,45 @@ async fn reconcile<S: ExtractionStore + Send + Sync + 'static>(
     engine: &DurableEngine,
     provider: &SqliteProvider,
     store: &Arc<S>,
+    deadline: Duration,
 ) -> Result<(), DomainError> {
-    let failed = engine_failed("workflow_reconciliation_failed");
-    for job in read(store, S::unfinished_jobs).await? {
-        let options = job_options(&job);
-        let id = options.workflow_id.as_deref().unwrap();
-        let parent = existing(provider, id, JOBS).await.map_err(&failed)?;
-        let members = job.clone();
-        for revision in read(store, move |store| store.job_revisions(&members)).await? {
-            let options = revision_options(revision);
-            let id = options.workflow_id.as_deref().unwrap();
-            let state = existing(provider, id, REVISIONS).await.map_err(&failed)?;
-            // A new parent starts its missing children. An existing one may have
-            // checkpointed the start already, so replay would not repeat it.
-            if state == Existing::Active
-                || (state == Existing::Missing && parent == Existing::Missing)
-            {
-                continue;
-            }
-            // Read the vault after the engine: a run finishing in between is not pending.
-            if read(store, move |store| store.revision_is_pending(revision)).await? {
-                repair(engine, state, REVISIONS, options, revision.get())
-                    .await
-                    .map_err(&failed)?;
-            }
-        }
-        repair(engine, parent, JOBS, options, job.as_str())
-            .await
-            .map_err(&failed)?;
+    for job in startup_bound(deadline, read(store, S::unfinished_jobs)).await? {
+        startup_bound(deadline, reconcile_job(engine, provider, store, job)).await?;
     }
     Ok(())
+}
+
+async fn reconcile_job<S: ExtractionStore + Send + Sync + 'static>(
+    engine: &DurableEngine,
+    provider: &SqliteProvider,
+    store: &Arc<S>,
+    job: JobId,
+) -> Result<(), DomainError> {
+    let failed = engine_failed("workflow_reconciliation_failed");
+    let options = job_options(&job);
+    let id = options.workflow_id.as_deref().unwrap();
+    let parent = existing(provider, id, JOBS).await.map_err(&failed)?;
+    let members = job.clone();
+    for revision in read(store, move |store| store.job_revisions(&members)).await? {
+        let options = revision_options(revision);
+        let id = options.workflow_id.as_deref().unwrap();
+        let state = existing(provider, id, REVISIONS).await.map_err(&failed)?;
+        // A new parent starts its missing children. An existing one may have
+        // checkpointed the start already, so replay would not repeat it.
+        if state == Existing::Active || (state == Existing::Missing && parent == Existing::Missing)
+        {
+            continue;
+        }
+        // Read the vault after the engine: a run finishing in between is not pending.
+        if read(store, move |store| store.revision_is_pending(revision)).await? {
+            repair(engine, state, REVISIONS, options, revision.get())
+                .await
+                .map_err(&failed)?;
+        }
+    }
+    repair(engine, parent, JOBS, options, job.as_str())
+        .await
+        .map_err(&failed)
 }
 
 async fn repair(
@@ -366,16 +424,36 @@ async fn repair(
     Ok(())
 }
 
-async fn open_pool(path: &Path, connections: u32) -> sqlx::Result<SqlitePool> {
+async fn open_pool(
+    path: &Path,
+    identity: (u64, u64),
+    connections: u32,
+) -> sqlx::Result<SqlitePool> {
+    let checked = path.to_owned();
     SqlitePoolOptions::new()
         .max_connections(connections)
+        .acquire_timeout(if cfg!(test) {
+            Duration::from_secs(2)
+        } else {
+            STARTUP_DEADLINE
+        })
+        .after_connect(move |_, _| {
+            let result = std::fs::symlink_metadata(&checked).and_then(|metadata| {
+                if metadata.is_file() && (metadata.dev(), metadata.ino()) == identity {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("verified vault file replaced"))
+                }
+            });
+            Box::pin(async move { result.map_err(sqlx::Error::Io) })
+        })
         // SQLite can auto-rollback on FULL while SQLx 0.8.6 retains stale transaction depth.
         .after_release(|connection, _| Box::pin(async move { Ok(!connection.is_in_transaction()) }))
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(path)
+                // WAL is persistent; do not change journal mode before checking identity.
                 .create_if_missing(false)
-                .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Full)
                 .pragma("fullfsync", "ON")
                 .foreign_keys(true)

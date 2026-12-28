@@ -18,6 +18,7 @@ CREATE TABLE revisions (
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)
 ) STRICT;
+CREATE INDEX pending_revisions ON revisions(source_id, id) WHERE lexical='pending';
 CREATE TABLE jobs (
     -- Sequence defines job order; acceptance time is informational only.
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -69,9 +69,13 @@ pub fn log_failure(correlation: Uuid, error: &DomainError) {
     let fingerprint = |id: &str| ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string();
     let request_id_sha256 = error.request_id.as_ref().map(|id| fingerprint(id.as_str()));
     let job_id_sha256 = error.job_id.as_ref().map(|id| fingerprint(id.as_str()));
+    let revision_id_sha256 = error
+        .revision_id
+        .map(|id| fingerprint(&id.get().to_string()));
     tracing::warn!(correlation_id = %correlation, code = error.code.as_str(), operation = error.operation,
         cause = error.cause, retryability = error.retryability.as_str(), effect = error.effect.as_str(),
         diagnostic_code = error.diagnostic_code,
         request_id_sha256 = request_id_sha256.as_deref(),
-        job_id_sha256 = job_id_sha256.as_deref(), "operation_failed");
+        job_id_sha256 = job_id_sha256.as_deref(),
+        revision_id_sha256 = revision_id_sha256.as_deref(), "operation_failed");
 }

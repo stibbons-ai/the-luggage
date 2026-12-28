@@ -36,6 +36,8 @@ enum Fault {
     ExtractionCommitted,
     EngineDiagnostic,
     Startup,
+    Reconcile,
+    ExtractionFailures(std::sync::Barrier, std::sync::atomic::AtomicBool),
 }
 
 fn hold(message: &'static str) {
@@ -82,6 +84,9 @@ impl IngestionStore for FaultStore {
 
 impl ExtractionStore for FaultStore {
     fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+        if matches!(self.1, Fault::Reconcile) {
+            hold("test_reconciliation_entered");
+        }
         self.0.unfinished_jobs()
     }
 
@@ -97,6 +102,10 @@ impl ExtractionStore for FaultStore {
         if matches!(self.1, Fault::ExtractionHold) && id.get() == 2 {
             hold("test_extraction_entered");
         }
+        if let Fault::ExtractionFailures(barrier, _) = &self.1 {
+            barrier.wait();
+            return Ok(Some(vec![0xff]));
+        }
         self.0.pending_original(id)
     }
 
@@ -109,6 +118,12 @@ impl ExtractionStore for FaultStore {
     }
 
     fn fail_revision(&self, id: RevisionId) -> Result<(), StoreError> {
+        if let Fault::ExtractionFailures(_, failed) = &self.1
+            && id.get() == 1
+            && !failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(StoreError::extract(luggage_application::StoreFailure::Full));
+        }
         self.0.fail_revision(id)
     }
 }
@@ -144,12 +159,14 @@ impl Host {
             if matches!(fault, Fault::Startup) {
                 hold("test_vault_verified");
             }
+            let (path, identity) = store.location();
+            let vault = (path.to_owned(), identity);
             if let Err(error) = host(
                 "127.0.0.1:0".parse().unwrap(),
                 None,
                 Sha256::digest(TOKEN).into(),
                 FaultStore(store, fault),
-                path,
+                vault,
                 abandoned,
             ) {
                 wire::log_failure(Uuid::new_v4(), &error);

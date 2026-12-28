@@ -30,20 +30,59 @@ fn corrupt_search() -> StoreError {
     StoreError::search(StoreFailure::Corrupt)
 }
 
+const UNFINISHED_JOBS: &str = "SELECT DISTINCT j.id FROM revisions r INDEXED BY pending_revisions
+    CROSS JOIN job_revisions jr INDEXED BY job_revisions_source_revision
+        ON jr.source_id=r.source_id AND jr.revision_id=r.id
+    CROSS JOIN jobs j ON j.id=jr.job_id
+    WHERE r.lexical='pending' ORDER BY j.sequence";
+
+#[cfg(test)]
+#[test]
+fn reconciliation_plan_starts_with_pending_revisions_and_seeks_membership_and_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        luggage_domain::VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let db = store.extraction.lock().unwrap();
+    let details = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {UNFINISHED_JOBS}"))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.starts_with("SCAN r ") && detail.contains("pending_revisions")),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().any(|detail| detail.starts_with("SEARCH jr ")
+            && detail.contains("job_revisions_source_revision")),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().any(|detail| detail.starts_with("SEARCH j ")),
+        "{details:?}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|detail| detail.starts_with("SCAN j ") || detail.starts_with("SCAN jr ")),
+        "{details:?}"
+    );
+}
+
 impl ExtractionStore for SqliteStore {
     fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
         let db = self
             .extraction
             .lock()
             .map_err(|_| StoreError::extract(StoreFailure::Other))?;
-        let mut stmt = db
-            .prepare(
-                "SELECT j.id FROM jobs j WHERE EXISTS (
-            SELECT 1 FROM job_revisions jr JOIN revisions r ON r.id=jr.revision_id
-            WHERE jr.job_id=j.id AND r.lexical='pending'
-        ) ORDER BY j.sequence",
-            )
-            .map_err(extraction_error)?;
+        let mut stmt = db.prepare(UNFINISHED_JOBS).map_err(extraction_error)?;
         let mut rows = stmt.query([]).map_err(extraction_error)?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next().map_err(extraction_error)? {

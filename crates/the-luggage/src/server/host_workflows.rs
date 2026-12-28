@@ -1,5 +1,223 @@
 use super::*;
 
+#[test]
+fn symlink_retarget_after_verification_does_not_redirect_durare() {
+    let case = "server::host_tests::workflows::symlink_retarget_after_verification_does_not_redirect_durare";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("configured");
+    if std::env::var_os(CHILD_VAULT).is_some() {
+        Host::start(case, &path, Fault::Startup);
+        return;
+    }
+    let verified = dir.path().join("verified");
+    let other = dir.path().join("other");
+    for vault in [&verified, &other] {
+        SqliteStore::open(vault, VaultName::new("work".into()).unwrap()).unwrap();
+    }
+    let original = fs::read(&other).unwrap();
+    std::os::unix::fs::symlink(&verified, &path).unwrap();
+    let mut host = Host::spawn(case, &path, |_| ());
+    host.event("test_vault_verified");
+    let next = dir.path().join("next");
+    std::os::unix::fs::symlink(&other, &next).unwrap();
+    fs::rename(next, &path).unwrap();
+    host.release();
+    host.await_ready();
+    let job = receipt(host.submit("verified"));
+    ready(&host, &job["job_id"]);
+    host.terminate(Duration::from_secs(3));
+    let db = Connection::open(&verified).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM workflow_status", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(fs::read(other).unwrap(), original);
+    assert!(!dir.path().join("other-wal").exists());
+}
+
+#[test]
+fn sigterm_during_reconciliation_exits_successfully() {
+    let case = "server::host_tests::workflows::sigterm_during_reconciliation_exits_successfully";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    if std::env::var_os(CHILD_VAULT).is_some() {
+        Host::start(case, &path, Fault::Reconcile);
+        return;
+    }
+    let mut host = Host::spawn(case, &path, |_| ());
+    host.event("test_reconciliation_entered");
+    host.terminate(Duration::from_secs(3));
+    assert!(
+        !host
+            .seen
+            .iter()
+            .any(|line| line.contains("operation_failed") || line.contains("server_ready"))
+    );
+}
+
+#[test]
+fn extraction_failures_are_attributed_by_revision_and_stage() {
+    let case =
+        "server::host_tests::workflows::extraction_failures_are_attributed_by_revision_and_stage";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(
+        case,
+        &path,
+        Fault::ExtractionFailures(
+            std::sync::Barrier::new(2),
+            std::sync::atomic::AtomicBool::new(false),
+        ),
+    ) else {
+        return;
+    };
+    let accepted = receipt(host.tool(
+        "luggage_ingest",
+        note("failures", &[("a", MARKER), ("b", TOKEN)]),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = receipt(host.tool("luggage_job", json!({"job_id": accepted["job_id"]})));
+        if status["lexical"] == "failed" {
+            assert!(
+                status["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|source| source["lexical"] == "failed")
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(search(&host, MARKER).is_empty());
+    host.terminate(Duration::from_secs(3));
+    assert!(
+        !host
+            .seen
+            .iter()
+            .any(|line| line.contains(MARKER) || line.contains(TOKEN))
+    );
+    let mut actual = host
+        .seen
+        .iter()
+        .filter_map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let fields = &event["fields"];
+            (fields["message"] == "operation_failed").then(|| {
+                assert!(fields.get("revision_id").is_none());
+                (
+                    fields["operation"].as_str().unwrap().to_owned(),
+                    fields["cause"].as_str().unwrap().to_owned(),
+                    fields["revision_id_sha256"].as_str().unwrap().to_owned(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    let fingerprint = |id: &str| {
+        luggage_domain::ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string()
+    };
+    let mut expected = [
+        (
+            "extract".into(),
+            "invalid_original_utf8".into(),
+            fingerprint("1"),
+        ),
+        (
+            "extract".into(),
+            "invalid_original_utf8".into(),
+            fingerprint("2"),
+        ),
+        (
+            "fail_revision".into(),
+            "storage_full".into(),
+            fingerprint("1"),
+        ),
+    ];
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn native_recovery_claim_failure_abandons_process_without_leaking() {
+    let case = "server::host_tests::workflows::native_recovery_claim_failure_abandons_process_without_leaking";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(case, &path, Fault::Clean) else {
+        return;
+    };
+    let job = receipt(host.submit("seed"));
+    ready(&host, &job["job_id"]);
+    let db = Connection::open(&path).unwrap();
+    wait_for_workflow_success(&db, &format!("job-{}", job["job_id"].as_str().unwrap()), 1);
+    host.terminate(Duration::from_secs(4));
+    db.execute_batch(&format!("
+        UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL WHERE workflow_uuid='revision-1';
+        CREATE TRIGGER reject_claim BEFORE UPDATE OF recovery_attempts ON workflow_status
+        WHEN OLD.workflow_uuid='revision-1' BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;
+    ")).unwrap();
+    let mut host = Host::spawn(case, &path, |_| ());
+    let status = child_process::wait(&mut host.child, Duration::from_secs(4));
+    host.seen.extend(host.logs.iter());
+    assert_eq!(status.code(), Some(1), "{:?}", host.seen);
+    let events = host
+        .seen
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["target"] == "durare::engine"
+                && event["fields"]["message"] == "workflow_abandoned")
+            .count(),
+        1
+    );
+    let failures = events
+        .iter()
+        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["fields"]["cause"], "workflow_abandoned");
+    assert!(!host.seen.iter().any(|line| line.contains(MARKER)
+        || line.contains("revision-1")
+        || line.contains("recover-on-launch failed")));
+}
+
+#[test]
+fn identity_environment_overrides_are_refused() {
+    let case = "server::host_tests::workflows::identity_environment_overrides_are_refused";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    if std::env::var_os(CHILD_VAULT).is_some() {
+        Host::start(case, &path, Fault::Clean);
+        return;
+    }
+    for variable in ["DBOS__APPVERSION", "DBOS__VMID"] {
+        let mut host = Host::spawn(case, &path, |command| {
+            command.env(variable, MARKER);
+        });
+        let status = child_process::wait(&mut host.child, Duration::from_secs(3));
+        host.seen.extend(host.logs.iter());
+        assert_eq!(status.code(), Some(1), "{:?}", host.seen);
+        let failures = host
+            .seen
+            .iter()
+            .filter(|line| line.contains("operation_failed"))
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("\"cause\":\"workflow_identity_changed\""));
+        assert!(
+            !host
+                .seen
+                .iter()
+                .any(|line| line.contains(MARKER) || line.contains("server_ready"))
+        );
+    }
+}
+
 fn note(id: &str, sources: &[(&str, &str)]) -> Value {
     json!({"request_id": id, "sources": sources.iter()
         .map(|(key, content)| json!({"key": key, "content": content})).collect::<Vec<_>>()})
@@ -66,7 +284,57 @@ fn exact() -> Vec<(i64, i64, String)> {
     .into()
 }
 
+fn workflow_status(db: &Connection, id: &str) -> String {
+    db.query_row(
+        "SELECT status FROM workflow_status WHERE workflow_uuid=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn checkpoints(db: &Connection, id: &str) -> Vec<(String, Option<String>)> {
+    db.prepare("SELECT function_name, child_workflow_id FROM operation_outputs WHERE workflow_uuid=?1 ORDER BY function_id")
+        .unwrap().query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn wait_for_workflow_success(db: &Connection, parent: &str, children: usize) {
+    let ids = (1..=children)
+        .map(|id| format!("revision-{id}"))
+        .collect::<Vec<_>>();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::iter::once(parent)
+        .chain(ids.iter().map(String::as_str))
+        .all(|id| {
+            db.query_row(
+                "SELECT status FROM workflow_status WHERE workflow_uuid=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .is_ok_and(|status| status == "SUCCESS")
+        })
+    {
+        assert!(
+            Instant::now() < deadline,
+            "native workflows did not all reach SUCCESS: {parent}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        checkpoints(db, parent)
+            .into_iter()
+            .filter_map(|(_, child)| child)
+            .collect::<Vec<_>>(),
+        ids
+    );
+    for id in &ids {
+        assert_eq!(checkpoints(db, id), [("extract-revision".into(), None)]);
+    }
+}
+
 fn recovers_after_kill(case: &str, fault: Fault, event: &str) {
+    let check_native = matches!(fault, Fault::ExtractionCommitted);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let Some(mut host) = Host::start(case, &path, fault) else {
@@ -75,14 +343,26 @@ fn recovers_after_kill(case: &str, fault: Fault, event: &str) {
     let _reply = host.tool("luggage_ingest", note("batch", SOURCES));
     host.event(event);
     kill(host);
-    let job: String = Connection::open(&path)
-        .unwrap()
+    let db = Connection::open(&path).unwrap();
+    let job: String = db
         .query_row("SELECT id FROM jobs WHERE request_id='batch'", [], |row| {
             row.get(0)
         })
         .unwrap();
+    if check_native {
+        assert_eq!(workflow_status(&db, "revision-1"), "PENDING");
+        assert!(checkpoints(&db, "revision-1").is_empty());
+        assert_eq!(
+            memories(&path)[0].0,
+            1,
+            "vault commit preceded the checkpoint"
+        );
+    }
     let mut host = restart(case, &path);
     ready(&host, &json!(job));
+    if check_native {
+        wait_for_workflow_success(&db, &format!("job-{job}"), SOURCES.len());
+    }
     let replay = receipt(host.tool("luggage_ingest", note("batch", SOURCES)));
     assert_eq!(replay["job_id"], job);
     assert_eq!(replay["lexical"], "ready");
@@ -136,9 +416,18 @@ fn kill_during_fan_out_recovers() {
         thread::sleep(Duration::from_millis(5));
     }
     kill(host);
+    assert_eq!(workflow_status(&db, &parent), "PENDING");
+    assert_eq!(
+        checkpoints(&db, &parent)
+            .into_iter()
+            .filter_map(|(_, child)| child)
+            .collect::<Vec<_>>(),
+        ["revision-1"]
+    );
     db.execute_batch("DROP TRIGGER stall_fan_out").unwrap();
     let mut host = restart(case, &path);
     ready(&host, &job);
+    wait_for_workflow_success(&db, &parent, SOURCES.len());
     assert_eq!(search(&host, "harbour").len(), 4);
     host.terminate(Duration::from_secs(4));
     assert_eq!(memories(&path), exact());
@@ -166,17 +455,45 @@ fn held_extraction_leaves_search_status_and_submission_useful() {
     ready(&host, &first["job_id"]);
     let held = receipt(host.tool("luggage_ingest", note("held", &[("b", "findable two")])));
     host.event("test_extraction_entered");
+    let shared = receipt(host.tool("luggage_ingest", note("shared", &[("b", "findable two")])));
+    assert_ne!(shared["job_id"], held["job_id"]);
+    assert_eq!(shared["lexical"], "pending");
     assert_eq!(search(&host, "findable").len(), 1);
     let third = receipt(host.tool("luggage_ingest", note("third", &[("c", "findable three")])));
     ready(&host, &third["job_id"]);
     assert_eq!(search(&host, "findable").len(), 2);
     let status = receipt(host.tool("luggage_job", json!({"job_id": held["job_id"]})));
     assert_eq!(status["lexical"], "pending");
+    let db = Connection::open(&path).unwrap();
+    let parents =
+        [&held, &shared].map(|receipt| format!("job-{}", receipt["job_id"].as_str().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !parents.iter().all(|id| {
+        checkpoints(&db, id)
+            .iter()
+            .any(|(_, child)| child.as_deref() == Some("revision-2"))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "both jobs must start the same held revision"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(workflow_status(&db, "revision-2"), "PENDING");
+    assert!(checkpoints(&db, "revision-2").is_empty());
     // A blocked extraction must not hold up a clean stop, and the next start finishes it.
     assert!(host.terminate(Duration::from_secs(4)) < Duration::from_secs(3));
     let host = restart(case, &path);
     ready(&host, &held["job_id"]);
-    assert_eq!(search(&host, "findable").len(), 3);
+    ready(&host, &shared["job_id"]);
+    let hits = search(&host, "findable");
+    assert_eq!(hits.len(), 3);
+    assert_eq!(
+        hits.iter()
+            .filter(|hit| hit["source"]["key"] == "b")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -203,7 +520,7 @@ fn locked_vault_bounds_startup_and_shutdown() {
         .collect::<Vec<_>>();
     assert_eq!(failures.len(), 1, "{:?}", host.seen);
     assert!(
-        failures[0].contains("\"cause\":\"workflow_"),
+        failures[0].contains("\"cause\":\"workflow_build_failed\""),
         "{failures:?}"
     );
     lock.execute_batch("ROLLBACK").unwrap();
