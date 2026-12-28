@@ -84,6 +84,45 @@ fn second_server_cannot_take_live_vault_work() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let db = Connection::open(&fixture.vault).unwrap();
+    let submit = |args| {
+        let reply = server.tool("luggage_ingest", args);
+        let job = &reply["result"]["structuredContent"];
+        assert_eq!(job["state"], "accepted", "{reply}");
+        job["job_id"].as_str().unwrap().to_owned()
+    };
+    let seed = submit(json!({
+        "request_id": "seed-revision",
+        "sources": [{"key":"note", "content":"Original Markdown"}],
+    }));
+    server.ready(&seed);
+    let revision = || -> (String, Option<String>, Option<String>, i64, i64) {
+        db.query_row(
+            "SELECT status, executor_id, queue_name, recovery_attempts, updated_at
+             FROM workflow_status WHERE workflow_uuid='revision-1'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    // Readiness precedes Durare's final checkpoint. Let the live executor finish first.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while revision().0 != "SUCCESS" {
+        assert!(Instant::now() < deadline, "seed workflow did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(db.execute(
+        "UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL WHERE workflow_uuid='revision-1'",
+        [],
+    ).unwrap(), 1);
+    let pending = revision();
     // Hold starts rather than rely on a backlog that might drain before the refusals.
     db.execute_batch(
         "CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
@@ -91,13 +130,7 @@ fn second_server_cannot_take_live_vault_work() {
     )
     .unwrap();
 
-    let submit = |id| {
-        let reply = server.tool("luggage_ingest", input(id));
-        let job = &reply["result"]["structuredContent"];
-        assert_eq!(job["state"], "accepted", "{reply}");
-        job["job_id"].as_str().unwrap().to_owned()
-    };
-    let backlog = submit("backlog");
+    let backlog = submit(input("backlog"));
     let other = Fixture::new();
     let config = fixture.path().join("server.toml");
     let text = fs::read_to_string(&config).unwrap();
@@ -115,12 +148,13 @@ fn second_server_cannot_take_live_vault_work() {
                 "retryability": "retryable", "effect": "not_applied",
             }),
         );
+        assert_eq!(revision(), pending, "refused server changed revision-1");
         let reply = server.tool("luggage_job", json!({"job_id": backlog}));
         assert_eq!(reply["result"]["structuredContent"]["lexical"], "pending");
     }
     db.execute_batch("DROP TRIGGER hold_start").unwrap();
     server.ready(&backlog);
-    server.ready(&submit("after-refusal"));
+    server.ready(&submit(input("after-refusal")));
 }
 
 #[test]

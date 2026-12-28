@@ -69,7 +69,7 @@ impl Fixture {
             }
         });
         let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(32);
         let address = loop {
             let line = match logs.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => line,

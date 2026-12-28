@@ -149,7 +149,12 @@ impl SearchStore for FaultStore {
                     )
                     .is_ok() =>
             {
-                Instant::now()
+                let now = Instant::now();
+                assert!(
+                    deadline <= now + Duration::from_secs(10),
+                    "search deadline exceeds the tool's 10 s budget"
+                );
+                now
             }
             _ => deadline,
         };
