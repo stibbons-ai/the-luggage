@@ -9,7 +9,9 @@ use std::{
     time::Instant,
 };
 
-use luggage_application::{PreparedSource, StoreError};
+use luggage_application::{
+    EmbedError, Embedder, PreparedSource, SemanticMemory, SemanticStoreError, StoreError,
+};
 use luggage_domain::{AcceptedJob, Memory, RevisionId, SearchQuery, SearchResult, VaultName};
 use rusqlite::Connection;
 
@@ -134,6 +136,45 @@ impl ExtractionStore for FaultStore {
     }
 }
 
+impl SemanticStore for FaultStore {
+    fn pending_memory(
+        &self,
+        id: RevisionId,
+        position: u64,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<SemanticMemory>, SemanticStoreError> {
+        self.0.pending_memory(id, position, offset, max_bytes)
+    }
+
+    fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.0.mark_semantic_ready(id)
+    }
+
+    fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.0.mark_semantic_failed(id)
+    }
+
+    fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
+        self.0.semantic_is_pending(id)
+    }
+}
+
+struct HostEmbedder;
+
+impl Embedder for HostEmbedder {
+    fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+        Ok(input.len())
+    }
+
+    fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        Ok(vec![
+            vec![0.1; luggage_ollama::model().dimensions() as usize];
+            inputs.len()
+        ])
+    }
+}
+
 impl SearchStore for FaultStore {
     fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
         if matches!(self.1, Fault::SearchHold) {
@@ -193,12 +234,18 @@ impl Host {
             }
             let (path, identity) = store.location();
             let vault = (path.to_owned(), identity);
+            let peers = Arc::new(SemanticPeers::new(
+                HostEmbedder,
+                luggage_contracts::FakeVectorStore::default(),
+                luggage_ollama::model(),
+            ));
             if let Err(error) = host(
                 "127.0.0.1:0".parse().unwrap(),
                 None,
                 Sha256::digest(TOKEN).into(),
                 FaultStore(store, fault),
                 vault,
+                &peers,
                 abandoned,
             ) {
                 wire::log_failure(Uuid::new_v4(), &error);

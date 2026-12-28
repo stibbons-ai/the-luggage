@@ -25,6 +25,10 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_peers("http://127.0.0.1:0", "http://127.0.0.1:0")
+    }
+
+    pub fn with_peers(ollama: &str, qdrant: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let token = root.path().join("token");
         let vault = root.path().join("vault.sqlite");
@@ -32,7 +36,7 @@ impl Fixture {
         fs::write(
             root.path().join("server.toml"),
             format!(
-                "listen = '127.0.0.1:0'\ntoken_file = '{}'\n[vaults.work]\npath = '{}'\n",
+                "listen = '127.0.0.1:0'\ntoken_file = '{}'\nollama_url = '{ollama}'\nqdrant_url = '{qdrant}'\n[vaults.work]\npath = '{}'\n",
                 token.display(),
                 vault.display()
             ),
@@ -149,12 +153,19 @@ pub fn lookup(port: u16, json: bool) -> Output {
     job(port, "missing", json)
 }
 
-/// Requires exactly one event per error, in order, with the same decision and its own correlation.
+/// Requires exactly one foreground event per error, in order, with the same decision and correlation.
 pub fn assert_attributed(logs: &[String], errors: &[Value]) {
     let events = logs
         .iter()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["fields"]["message"] == "operation_failed")
+        .filter(|event| {
+            let fields = &event["fields"];
+            fields["message"] == "operation_failed"
+                && !matches!(
+                    fields["operation"].as_str(),
+                    Some("semantic" | "embed" | "vector_missing" | "vector_upsert")
+                )
+        })
         .map(|event| event["fields"].clone())
         .collect::<Vec<_>>();
     assert_eq!(events.len(), errors.len(), "{logs:?}");
@@ -238,6 +249,21 @@ impl Server {
                 _ => panic!("{reply}"),
             }
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn wait_for_cause(&mut self, cause: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let line = self
+                .logs
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("missing {cause}: {error}; logs: {:?}", self.seen));
+            let fields = serde_json::from_str::<Value>(&line).unwrap()["fields"].clone();
+            self.seen.push(line);
+            if fields["cause"] == cause {
+                return fields;
+            }
         }
     }
 

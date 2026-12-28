@@ -10,6 +10,8 @@ use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultNa
 use serde::{Deserialize, de::DeserializeOwned};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7414";
+const DEFAULT_OLLAMA: &str = "http://127.0.0.1:11434";
+const DEFAULT_QDRANT: &str = "http://127.0.0.1:6333";
 
 pub struct ClientConfig {
     pub url: reqwest::Url,
@@ -47,6 +49,8 @@ pub struct ServerConfig {
     pub token: String,
     pub vault: VaultName,
     pub vault_path: PathBuf,
+    pub ollama_url: reqwest::Url,
+    pub qdrant_url: reqwest::Url,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +58,8 @@ pub struct ServerConfig {
 struct ServerFile {
     listen: Option<SocketAddr>,
     allowed_hosts: Option<Vec<String>>,
+    ollama_url: Option<String>,
+    qdrant_url: Option<String>,
     token_file: Option<PathBuf>,
     token_env: Option<String>,
     vaults: BTreeMap<String, VaultFile>,
@@ -104,6 +110,14 @@ impl ServerConfig {
             token,
             vault: name,
             vault_path: vault.path,
+            ollama_url: luggage_local_http::loopback_url(
+                file.ollama_url.as_deref().unwrap_or(DEFAULT_OLLAMA),
+            )
+            .ok_or_else(|| config_error("serve", "invalid_ollama_url"))?,
+            qdrant_url: luggage_local_http::loopback_url(
+                file.qdrant_url.as_deref().unwrap_or(DEFAULT_QDRANT),
+            )
+            .ok_or_else(|| config_error("serve", "invalid_qdrant_url"))?,
         })
     }
 }
@@ -192,7 +206,16 @@ mod tests {
         fs::write(&token_path, "secret-file-value\r\n").unwrap();
         let config = parse(&token_file).ok().unwrap();
         assert_eq!(config.listen.to_string(), "127.0.0.1:7414");
+        assert_eq!(config.ollama_url.as_str(), "http://127.0.0.1:11434/");
+        assert_eq!(config.qdrant_url.as_str(), "http://127.0.0.1:6333/");
         assert_eq!(config.token, "secret-file-value");
+        let explicit = parse(&format!(
+            "{token_file}ollama_url='http://localhost:49152'\nqdrant_url='http://[::1]:49153'"
+        ))
+        .ok()
+        .unwrap();
+        assert_eq!(explicit.ollama_url.port(), Some(49152));
+        assert_eq!(explicit.qdrant_url.port(), Some(49153));
         let client_path = dir.path().join("client.toml");
         fs::write(&client_path, &token_file).unwrap();
         let client = ClientConfig::load(Some(client_path), "job").ok().unwrap();
@@ -228,6 +251,14 @@ mod tests {
                 "vault_path_not_absolute",
             ),
             (format!("{token}\n[vaults]"), "expected_one_vault"),
+            (
+                format!("{token}\nollama_url='https://localhost:11434'\n{vault}"),
+                "invalid_ollama_url",
+            ),
+            (
+                format!("{token}\nqdrant_url='http://private-remote.example:6333'\n{vault}"),
+                "invalid_qdrant_url",
+            ),
             (
                 format!("{token}\n{vault}\n[vaults.private-other]\npath='/other'"),
                 "expected_one_vault",

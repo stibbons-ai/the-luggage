@@ -1,11 +1,152 @@
 use std::fs;
 
-use luggage_application::{Ingestion, IngestionStore, SearchStore, StoreFailure};
+use luggage_application::{
+    Ingestion, IngestionStore, SearchStore, SemanticMemory, SemanticStoreError, StoreError,
+    StoreFailure,
+};
 use luggage_domain::{LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName};
 use luggage_markdown::Markdown;
 use luggage_sqlite::SqliteStore;
 
 use super::*;
+
+#[tokio::test]
+async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{JobState, SemanticState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let vectors = FakeVectorStore::default();
+    let held = vectors.hold_next_upsert();
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        vectors,
+        luggage_contracts::model(),
+    ));
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("hold-vector".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    held.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let receipt = store.job(&job).unwrap();
+    assert_eq!(receipt.lexical(), LexicalState::Ready);
+    assert_eq!(receipt.semantic(), SemanticState::Pending);
+    assert_eq!(receipt.state(), JobState::Accepted);
+    held.release.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_input_fails_only_its_revision() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{JobState, SemanticState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder {
+            refused: Some("bad input".into()),
+            ..FakeEmbedder::default()
+        },
+        FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("refused".into()).unwrap(),
+            [("a", "bad input"), ("b", "good note"), ("c", " \n")]
+                .map(|(key, content)| {
+                    (
+                        SourceKey::new(key.into()).unwrap(),
+                        content.as_bytes().to_vec(),
+                    )
+                })
+                .into(),
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), async {
+        assert_eq!(seen.recv().await, Some("embedding_input_refused"));
+        loop {
+            let receipt = store.job(&id).unwrap();
+            if receipt.semantic() == SemanticState::Failed {
+                assert_eq!(receipt.state(), JobState::Accepted);
+                assert_eq!(
+                    receipt
+                        .sources
+                        .iter()
+                        .map(|source| source.semantic)
+                        .collect::<Vec<_>>(),
+                    [
+                        SemanticState::Failed,
+                        SemanticState::Ready,
+                        SemanticState::Ready
+                    ],
+                );
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    workflows.shutdown().await;
+}
+
+fn test_peers() -> &'static Arc<SemanticPeers> {
+    static PEERS: std::sync::LazyLock<Arc<SemanticPeers>> = std::sync::LazyLock::new(|| {
+        Arc::new(SemanticPeers::new(
+            luggage_contracts::FakeEmbedder::default(),
+            luggage_contracts::FakeVectorStore::default(),
+            luggage_contracts::model(),
+        ))
+    });
+    &PEERS
+}
 
 fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
     let (path, identity) = store.location();
@@ -117,6 +258,7 @@ async fn only_two_revisions_extract_at_once() {
             entered,
             release: Mutex::new(permits),
         },
+        test_peers(),
         CancellationToken::new(),
         |_| (),
     )
@@ -178,9 +320,14 @@ async fn panicked_start_signals_abandonment() {
     .unwrap();
     let vault = location(&store);
     let abandoned = CancellationToken::new();
-    let workflows = Workflows::launch(vault, Arc::new(store), Markdown, abandoned.clone(), |_| {
-        panic!("start callback panic")
-    })
+    let workflows = Workflows::launch(
+        vault,
+        Arc::new(store),
+        Markdown,
+        test_peers(),
+        abandoned.clone(),
+        |_| panic!("start callback panic"),
+    )
     .await
     .unwrap();
     let mut db = sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
@@ -199,6 +346,57 @@ async fn panicked_start_signals_abandonment() {
     timeout(Duration::from_secs(2), abandoned.cancelled())
         .await
         .unwrap();
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn semantic_store_failures_never_fail_a_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let faulty = Arc::new(Faulty {
+        semantic_reads: Mutex::new(vec![Some(StoreFailure::Corrupt), None]),
+        ..Faulty::new(store.clone())
+    });
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let abandoned = CancellationToken::new();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        Markdown,
+        test_peers(),
+        abandoned.clone(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("semantic-store-failure".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), async {
+        assert_eq!(seen.recv().await, Some("workflow_blocking_task_failed"));
+        assert_eq!(seen.recv().await, Some("storage_corrupt"));
+        loop {
+            let receipt = store.job(&id).unwrap();
+            if receipt.state() == luggage_domain::JobState::Succeeded {
+                break;
+            }
+            assert_eq!(receipt.semantic(), luggage_domain::SemanticState::Pending);
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!abandoned.is_cancelled());
     workflows.shutdown().await;
 }
 
@@ -223,11 +421,87 @@ async fn seed_engine(pool: &SqlitePool) -> (DurableEngine, Arc<SqliteProvider>) 
         .app_version(VERSION)
         .executor_id(EXECUTOR)
         .register(JOBS, |_, _: String| async { Ok(()) })
-        .register(REVISIONS, |_, _: i64| async { Ok(()) });
-    for name in [JOBS, REVISIONS] {
+        .register(REVISIONS, |_, _: i64| async { Ok(()) })
+        .register(SEMANTIC, |_, _: i64| async { Ok(()) });
+    for name in [JOBS, REVISIONS, SEMANTIC] {
         builder.register_queue(WorkflowQueue::new(name));
     }
     (builder.build().await.unwrap(), provider)
+}
+
+#[tokio::test]
+async fn reconciles_semantic_only_work_without_scheduling_extraction() {
+    for state in [
+        None,
+        Some(STATUS_ERROR),
+        Some(STATUS_SUCCESS),
+        Some(STATUS_CANCELLED),
+        Some(STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED),
+        Some(STATUS_PENDING),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault");
+        let (store, _) = SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap();
+        let store = Arc::new(store);
+        let id = Ingestion::new(store.clone(), |_: &JobId| ())
+            .submit(
+                RequestId::new("reconcile-semantic".into()).unwrap(),
+                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        let revision = store.job_revisions(&id).unwrap()[0];
+        luggage_application::Extraction::new(store.as_ref(), &Markdown)
+            .run(revision)
+            .unwrap();
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        if let Some(state) = state {
+            let (engine, _) = seed_engine(&pool).await;
+            engine
+                .start::<_, ()>(SEMANTIC, revision.get(), semantic_options(revision))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE workflow_status SET status=?, executor_id='', queue_name=NULL")
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let workflows = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            test_peers(),
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while store.job(&id).unwrap().semantic() == luggage_domain::SemanticState::Pending {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.job(&id).unwrap().state(),
+            luggage_domain::JobState::Succeeded,
+            "{state:?}"
+        );
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM workflow_status")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(names, [SEMANTIC], "{state:?}");
+        workflows.shutdown().await;
+    }
 }
 
 async fn recovered(parent_state: Option<&str>, revision_state: Option<&str>) {
@@ -319,6 +593,7 @@ async fn seeded_recovery(
         location(&store),
         store.clone(),
         Markdown,
+        test_peers(),
         abandoned.clone(),
         |e| panic!("{e}"),
     )
@@ -427,8 +702,8 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
     // Lose the child after repair deleted it but before repair could restart it.
     for sql in [
         "UPDATE workflow_status SET status='CANCELLED' WHERE name='jobs'",
-        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%'",
-        "DELETE FROM workflow_status WHERE name='extraction'",
+        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%' OR workflow_uuid LIKE 'semantic-%'",
+        "DELETE FROM workflow_status WHERE name IN ('extraction', 'semantic')",
         "UPDATE sources SET active_revision_id=NULL",
         "INSERT INTO memory_fts(memory_fts, rowid, body) SELECT 'delete', id, body FROM memories",
         "DELETE FROM memories",
@@ -442,6 +717,7 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
         location(&run.store),
         run.store.clone(),
         Markdown,
+        test_peers(),
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -575,6 +851,7 @@ struct Faulty {
     scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
+    semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
 }
 
 impl Faulty {
@@ -588,6 +865,7 @@ impl Faulty {
             scan_gate: None,
             member_gate: None,
             member_delay: Duration::ZERO,
+            semantic_reads: Mutex::default(),
         }
     }
 
@@ -728,6 +1006,36 @@ impl ExtractionStore for Faulty {
     }
 }
 
+impl SemanticStore for Faulty {
+    fn pending_memory(
+        &self,
+        id: RevisionId,
+        position: u64,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<SemanticMemory>, SemanticStoreError> {
+        let scripted = self.semantic_reads.lock().unwrap().pop();
+        match scripted {
+            Some(None) => panic!("semantic vault read panicked"),
+            Some(Some(cause)) => return Err(StoreError::extract(cause).into()),
+            None => (),
+        }
+        self.inner.pending_memory(id, position, offset, max_bytes)
+    }
+
+    fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.inner.mark_semantic_ready(id)
+    }
+
+    fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.inner.mark_semantic_failed(id)
+    }
+
+    fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
+        self.inner.semantic_is_pending(id)
+    }
+}
+
 struct Run {
     _root: tempfile::TempDir,
     store: Arc<SqliteStore>,
@@ -766,6 +1074,7 @@ async fn scripted(
         location(&store),
         faulty.clone(),
         Markdown,
+        test_peers(),
         abandoned.clone(),
         move |e| seen.lock().unwrap().push(e.cause),
     )
@@ -804,6 +1113,7 @@ async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
         location(&store),
         store.clone(),
         Markdown,
+        test_peers(),
         abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -886,6 +1196,7 @@ async fn transient_failures_retry_and_log_each_cause_once() {
         location(&run.store),
         run.faulty.clone(),
         Markdown,
+        test_peers(),
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -934,6 +1245,7 @@ async fn background_failures_are_attributed_once_to_their_jobs() {
         location(&store),
         faulty,
         Markdown,
+        test_peers(),
         abandoned.clone(),
         move |error| {
             log.lock().unwrap().push((
@@ -1046,6 +1358,7 @@ async fn shutdown_interrupts_endless_retry_and_the_next_launch_finishes() {
         location(&run.store),
         run.store.clone(),
         Markdown,
+        test_peers(),
         run.abandoned,
         |e| panic!("{e}"),
     )

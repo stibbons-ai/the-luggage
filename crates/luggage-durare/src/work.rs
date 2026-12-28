@@ -1,30 +1,49 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use durare::{DurableContext, Error};
-use luggage_application::{Extraction, ExtractionStore, MemoryExtractor};
+use luggage_application::{
+    EmbedError, Extraction, ExtractionStore, IndexBatch, IndexCursor, IndexError, Indexing,
+    MemoryExtractor, SemanticStore,
+};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use tokio::{sync::Semaphore, task::spawn_blocking, time::sleep};
 use tokio_util::sync::CancellationToken;
 
-use super::{Log, REVISIONS, next_delay, revision_options};
+use super::{
+    Log, REVISIONS, SEMANTIC, SemanticPeers, failed, next_delay, revision_options, semantic_options,
+};
 
 pub(super) struct Work<S, E> {
     pub store: Arc<S>,
     pub extractor: E,
     pub abandoned: CancellationToken,
     pub stop: CancellationToken,
+    pub reconciled: CancellationToken,
     pub log: Log,
+    pub jobs: Semaphore,
     pub extraction: Semaphore,
+    pub semantic: Semaphore,
+    pub peers: Weak<SemanticPeers>,
 }
 
 impl<S, E> Work<S, E>
 where
-    S: ExtractionStore + Send + Sync + 'static,
+    S: ExtractionStore + SemanticStore + Send + Sync + 'static,
     E: MemoryExtractor + Send + Sync + 'static,
 {
     pub async fn job(self: Arc<Self>, ctx: DurableContext, input: String) -> durare::Result<()> {
         let result = async {
             let job = Arc::new(JobId::new(input).ok_or_else(|| Error::app("invalid job id"))?);
+            // Launch recovery can run a job outside its native queue.
+            let slot = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Err(stopped(&ctx)),
+                slot = self.jobs.acquire() => slot.expect("job slot is never closed"),
+            };
             let revisions = self
                 .retry(&ctx, None, {
                     let work = self.clone();
@@ -39,6 +58,7 @@ where
                 })
                 .await?
                 .map_err(|_| Error::app("job revisions read failed"))?;
+            drop(slot);
             for id in revisions {
                 ctx.start_workflow::<_, ()>(REVISIONS, id.get(), revision_options(id))
                     .await?;
@@ -70,9 +90,132 @@ where
                     }).await?.map_err(|_| Error::app("revision failure could not be recorded"))?;
                 }
                 Ok(())
-            }).await
+            }).await?;
+            ctx.start_workflow::<_, ()>(SEMANTIC, id.get(), semantic_options(id)).await?;
+            Ok(())
         }.await;
         self.conclude(&ctx, result)
+    }
+
+    pub async fn semantic(self: Arc<Self>, ctx: DurableContext, input: i64) -> durare::Result<()> {
+        let result = async {
+            let id = RevisionId::new(input).ok_or_else(|| Error::app("invalid revision id"))?;
+            ctx.step("index-revision", || async {
+                // Reconciliation can schedule work; defer peer calls until it finishes.
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => return Err(stopped(&ctx)),
+                    _ = self.reconciled.cancelled() => (),
+                }
+                // A recovered run can enter without a queue, just like extraction.
+                let _slot = tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => return Err(stopped(&ctx)),
+                    slot = self.semantic.acquire() => slot.expect("semantic slots are never closed"),
+                };
+                let mut seen = BTreeSet::new();
+                let pending = self.semantic_retry(&ctx, id, &mut seen, {
+                    let work = self.clone();
+                    move || work.store.semantic_is_pending(id).map_err(Into::into)
+                }).await?;
+                if !pending {
+                    return Ok(());
+                }
+                let mut cursor = IndexCursor::default();
+                let refused = loop {
+                    let batch = self.semantic_retry(&ctx, id, &mut seen, {
+                        let work = self.clone();
+                        move || {
+                            // Upgrade only here: the last blocking-client drop must not run on Tokio.
+                            let peers = work.peers.upgrade().ok_or_else(|| failed("semantic_peers_dropped"))?;
+                            match Indexing::new(
+                                work.store.as_ref(),
+                                peers.embedder.as_ref(),
+                                peers.vectors.as_ref(),
+                                peers.model,
+                            )
+                            .index_batch(id, cursor)
+                            {
+                                Ok(batch) => Ok(Ok(batch)),
+                                Err(IndexError::Embed(error @ (EmbedError::InputRefused | EmbedError::Unsplittable))) => {
+                                    Ok(Err(error))
+                                }
+                                Err(error) => Err(error.into()),
+                            }
+                        }
+                    })
+                    .await?;
+                    match batch {
+                        Ok(IndexBatch::More(next)) => cursor = next,
+                        Ok(IndexBatch::Done) => break false,
+                        Err(error) => {
+                            self.log_semantic(id, &mut seen, error.into());
+                            break true;
+                        }
+                    }
+                };
+                self.semantic_retry(&ctx, id, &mut seen, {
+                    let work = self.clone();
+                    move || {
+                        if refused {
+                            work.store.mark_semantic_failed(id)
+                        } else {
+                            work.store.mark_semantic_ready(id)
+                        }
+                        .map_err(Into::into)
+                    }
+                })
+                .await
+            })
+            .await
+        }
+        .await;
+        self.conclude(&ctx, result)
+    }
+
+    async fn semantic_retry<T: Send + 'static>(
+        &self,
+        ctx: &DurableContext,
+        id: RevisionId,
+        seen: &mut BTreeSet<(&'static str, Option<i32>)>,
+        attempt: impl Fn() -> Result<T, DomainError> + Clone + Send + 'static,
+    ) -> durare::Result<T> {
+        let mut delay = Duration::from_millis(50);
+        loop {
+            if self.stop.is_cancelled() {
+                return Err(stopped(ctx));
+            }
+            let task = spawn_blocking(attempt.clone());
+            let result = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Err(stopped(ctx)),
+                result = task => result.unwrap_or_else(|_| Err(DomainError::new(
+                    ErrorCode::Internal, "semantic", "workflow_blocking_task_failed",
+                    Retryability::Retryable, EffectStatus::Unknown,
+                ))),
+            };
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => self.log_semantic(id, seen, error),
+            }
+            // Reset the backoff for each batch; retry the same cursor until it confirms.
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err(stopped(ctx)),
+                _ = sleep(delay) => delay = (delay * 2).min(Duration::from_secs(30)),
+            }
+        }
+    }
+
+    fn log_semantic(
+        &self,
+        id: RevisionId,
+        seen: &mut BTreeSet<(&'static str, Option<i32>)>,
+        mut error: DomainError,
+    ) {
+        error.revision_id = Some(id);
+        if seen.insert((error.cause, error.diagnostic_code)) {
+            (self.log)(&error);
+        }
     }
 
     fn conclude(&self, ctx: &DurableContext, result: durare::Result<()>) -> durare::Result<()> {
