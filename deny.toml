@@ -10,9 +10,10 @@ ignore = [
 allow = ["MIT", "Apache-2.0"]
 include-dev = true
 exceptions = [
-    # Durare 0.5 brings SQLx's hash table and TLS dependency tree. Remove these
-    # allowances when Durare allows fixed SQLite; review the upgraded tree anew.
-    { name = "foldhash", allow = ["Zlib"] }, # SQLx's hashbrown and hashlink
+    # Durare 0.5 brings SQLx's hash tables and TLS tree and enables serde_json's
+    # preserve_order. Remove these allowances when Durare allows fixed SQLite;
+    # review the upgraded tree anew.
+    { name = "foldhash", allow = ["Zlib"] }, # SQLx's hashbrown/hashlink and serde_json's preserve_order
     { name = "ring", allow = ["ISC"] }, # SQLx's rustls crypto provider
     { name = "rustls-webpki", allow = ["ISC"] }, # SQLx's rustls certificate verifier
     { name = "untrusted", allow = ["ISC"] }, # ring and rustls-webpki parsing

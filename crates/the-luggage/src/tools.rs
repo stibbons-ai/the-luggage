@@ -303,7 +303,7 @@ fn definitions() -> &'static [Tool; 3] {
         [
             Tool::new(
                 INGEST,
-                "Durably retain original text and accept an ingestion job.",
+                "Durably accept original text; Markdown sections become searchable in the background.",
                 schema(json!({
                     "type": "object", "required": ["request_id", "sources"], "additionalProperties": false,
                     "properties": {"request_id": {"type": "string"}, "sources": {"type": "array", "minItems": 1, "maxItems": MAX_JOB_SOURCES, "items": {
@@ -314,7 +314,7 @@ fn definitions() -> &'static [Tool; 3] {
             ),
             Tool::new(
                 JOB,
-                "Read an accepted ingestion job.",
+                "Read an accepted ingestion job, including job and source lexical readiness.",
                 schema(json!({
                     "type": "object", "required": ["job_id"], "additionalProperties": false,
                     "properties": {"job_id": {"type": "string"}},
@@ -323,7 +323,8 @@ fn definitions() -> &'static [Tool; 3] {
             Tool::new(
                 SEARCH,
                 format!(
-                    "Find memories by exact text in the active vault. Returned headings are limited to {} UTF-8 bytes.",
+                    "Find memories matching all words in the active vault. Punctuation separates words (C++ finds C); case and diacritics are ignored. Query: at most {} UTF-8 bytes. Returned headings: at most {} UTF-8 bytes.",
+                    SearchQuery::MAX_BYTES,
                     LexicalHit::MAX_HEADING_BYTES,
                 ),
                 schema(json!({
