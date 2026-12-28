@@ -386,6 +386,66 @@ async fn replaces_successful_child_with_pending_vault_effect() {
 }
 
 #[tokio::test]
+async fn restarts_missing_child_despite_parent_start_checkpoint() {
+    let run = scripted(b"needle", vec![], vec![], vec![]).await;
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    let (path, identity) = location(&run.store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM operation_outputs o
+             JOIN workflow_status parent ON parent.workflow_uuid=o.workflow_uuid
+             JOIN workflow_status child ON child.workflow_uuid=o.child_workflow_id
+             WHERE parent.status='SUCCESS' AND child.status='SUCCESS')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent did not checkpoint the child start");
+    run.workflows.shutdown().await;
+    // Lose the child after repair deleted it but before repair could restart it.
+    for sql in [
+        "UPDATE workflow_status SET status='CANCELLED' WHERE name='jobs'",
+        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%'",
+        "DELETE FROM workflow_status WHERE name='extraction'",
+        "UPDATE sources SET active_revision_id=NULL",
+        "INSERT INTO memory_fts(memory_fts, rowid, body) SELECT 'delete', id, body FROM memories",
+        "DELETE FROM memories",
+        "UPDATE revisions SET lexical='pending'",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let next = Workflows::launch(
+        location(&run.store),
+        run.store.clone(),
+        Markdown,
+        run.abandoned.clone(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
+    let found = run
+        .store
+        .search(
+            &SearchQuery::new("needle".into()).unwrap(),
+            std::time::Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].excerpt, "needle");
+    next.shutdown().await;
+    assert!(!run.abandoned.is_cancelled());
+}
+
+#[tokio::test]
 async fn resumes_cancelled_revision() {
     recovered(None, Some(STATUS_CANCELLED)).await;
 }
