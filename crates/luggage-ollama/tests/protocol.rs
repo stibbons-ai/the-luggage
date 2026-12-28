@@ -109,6 +109,52 @@ fn refuses_wrong_digest_before_sending_input() {
 }
 
 #[test]
+fn successful_fallback_preserves_input_order_and_excludes_probe() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let dimensions = model().dimensions() as usize;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for (inputs, value) in [
+                (json!(["first", "second"]), None),
+                (json!(["test"]), Some(0.1_f32)),
+                (json!(["first"]), Some(0.2)),
+                (json!(["second"]), Some(0.3)),
+            ] {
+                serve_once(&listener, |request| {
+                    assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+                    (200, tags(model().digest()))
+                });
+                serve_once(&listener, |request| {
+                    assert_eq!(request.line.trim_end(), "POST /api/embed HTTP/1.1");
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["input"], inputs);
+                    match value {
+                        Some(value) => (
+                            200,
+                            json!({"embeddings": [vec![value; dimensions]]}).to_string(),
+                        ),
+                        None => (413, String::new()),
+                    }
+                });
+            }
+        });
+        let vectors = adapter.embed(&["first", "second"]).unwrap();
+        assert_eq!(vectors.len(), 2);
+        for (vector, expected) in vectors.iter().zip([0.2, 0.3]) {
+            assert!(
+                vector
+                    .iter()
+                    .copied()
+                    .eq(std::iter::repeat_n(expected, dimensions)),
+                "expected {dimensions} components of {expected}; first is {:?}",
+                vector.first()
+            );
+        }
+    });
+}
+
+#[test]
 fn distinguishes_refused_inputs_from_outages_and_overflow() {
     for (outcomes, expected) in [
         (vec![(503, "fail")], EmbedError::Http),

@@ -105,7 +105,7 @@ fn redirect_does_not_contact_its_destination() {
     let server = serve(peer, move |mut socket| {
         write!(socket, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/secret\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
-    let reply = client.request(Method::POST, "/", None, None, Duration::from_millis(500), 8);
+    let reply = client.request(Method::POST, "/", None, None, WAIT, 8);
     server.join().unwrap();
     target.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -139,14 +139,12 @@ fn distinguishes_deadlines_oversize_and_truncated_bodies() {
                 let _ = held.recv_timeout(WAIT);
             }
         });
-        let reply = client.request(
-            Method::GET,
-            "/",
-            None,
-            None,
-            Duration::from_millis(300),
-            limit,
-        );
+        let deadline = if stall {
+            Duration::from_millis(300)
+        } else {
+            WAIT
+        };
+        let reply = client.request(Method::GET, "/", None, None, deadline, limit);
         drop(release);
         server.join().unwrap();
         assert_eq!(

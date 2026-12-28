@@ -105,6 +105,9 @@ impl SemanticStore for SqliteStore {
             return Ok(None);
         };
         // Incremental reads avoid copying an entire long memory for each chunk or cursor retry.
+        // shortcut: SQLite walks the overflow-page chain for each window, making a full memory
+        // read quadratic (32 MiB: 6.9 s, or 21.5 s with a 32 MiB heading, release build).
+        // Upgrade when the request limit grows.
         let blob = tx
             .blob_open(DatabaseName::Main, "memories", "body", rowid, true)
             .map_err(sql)?;

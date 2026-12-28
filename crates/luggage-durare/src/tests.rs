@@ -64,7 +64,7 @@ async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
 }
 
 #[tokio::test]
-async fn transient_refusals_do_not_fail_a_revision() {
+async fn revision_fails_on_eight_consecutive_refusals() {
     use luggage_application::{EmbedError, Embedder};
     use luggage_contracts::FakeVectorStore;
     use luggage_domain::SemanticState;
@@ -88,7 +88,21 @@ async fn transient_refusals_do_not_fail_a_revision() {
         }
     }
 
-    for interrupted in [false, true] {
+    for (interrupted, last_refusal, expected, expected_attempts) in [
+        (false, None, SemanticState::Ready, 8),
+        (
+            true,
+            Some(EmbedError::ContextLimit),
+            SemanticState::Ready,
+            10,
+        ),
+        (
+            false,
+            Some(EmbedError::ContextLimit),
+            SemanticState::Failed,
+            8,
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = SqliteStore::open(
             &dir.path().join("vault"),
@@ -100,8 +114,8 @@ async fn transient_refusals_do_not_fail_a_revision() {
         let mut script = VecDeque::from([EmbedError::InputRefused; 7]);
         if interrupted {
             script.insert(4, EmbedError::Connect);
-            script.push_back(EmbedError::ContextLimit);
         }
+        script.extend(last_refusal);
         let attempts = Arc::new(AtomicUsize::new(0));
         let peers = Arc::new(SemanticPeers::new(
             Script(attempts.clone(), Mutex::new(script)),
@@ -120,25 +134,25 @@ async fn transient_refusals_do_not_fail_a_revision() {
         .unwrap();
         let job = Ingestion::new(store.clone(), workflows.start_port())
             .submit(
-                RequestId::new("transient-refusal".into()).unwrap(),
+                RequestId::new("refusal-streak".into()).unwrap(),
                 vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
             )
             .unwrap()
             .job_id;
-        timeout(Duration::from_secs(30), async {
+        let actual = timeout(Duration::from_secs(30), async {
             loop {
-                match store.job(&job).unwrap().semantic() {
-                    SemanticState::Pending => sleep(Duration::from_millis(20)).await,
-                    SemanticState::Ready => break,
-                    SemanticState::Failed => panic!("a transient refusal failed the revision"),
+                let state = store.job(&job).unwrap().semantic();
+                if state != SemanticState::Pending {
+                    break state;
                 }
+                sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
         assert_eq!(
-            attempts.load(Ordering::Relaxed),
-            if interrupted { 10 } else { 8 }
+            (actual, attempts.load(Ordering::Relaxed)),
+            (expected, expected_attempts)
         );
         workflows.shutdown().await;
     }
