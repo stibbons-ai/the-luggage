@@ -21,8 +21,8 @@ use durare::{
 use luggage_application::{ExtractionStore, MemoryExtractor, StoreError, WorkflowStart};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use sqlx::{
-    Connection, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
+    Connection, Executor, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -437,7 +437,7 @@ async fn open_pool(
         } else {
             STARTUP_DEADLINE
         })
-        .after_connect(move |_, _| {
+        .after_connect(move |connection, _| {
             let result = std::fs::symlink_metadata(&checked).and_then(|metadata| {
                 if metadata.is_file() && (metadata.dev(), metadata.ino()) == identity {
                     Ok(())
@@ -445,16 +445,20 @@ async fn open_pool(
                     Err(std::io::Error::other("verified vault file replaced"))
                 }
             });
-            Box::pin(async move { result.map_err(sqlx::Error::Io) })
+            Box::pin(async move {
+                result.map_err(sqlx::Error::Io)?;
+                connection.execute("PRAGMA synchronous=FULL").await?;
+                Ok(())
+            })
         })
         // SQLite can auto-rollback on FULL while SQLx 0.8.6 retains stale transaction depth.
         .after_release(|connection, _| Box::pin(async move { Ok(!connection.is_in_transaction()) }))
+        // SQLx applies these options before the identity check. A schema-reading pragma
+        // here could open a replacement's WAL and checkpoint it on rejection.
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(path)
-                // WAL is persistent; do not change journal mode before checking identity.
                 .create_if_missing(false)
-                .synchronous(SqliteSynchronous::Full)
                 .pragma("fullfsync", "ON")
                 .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(5)),

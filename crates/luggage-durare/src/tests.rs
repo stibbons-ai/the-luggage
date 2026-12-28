@@ -1,3 +1,5 @@
+use std::fs;
+
 use luggage_application::{Ingestion, IngestionStore, SearchStore, StoreFailure};
 use luggage_domain::{LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName};
 use luggage_markdown::Markdown;
@@ -17,14 +19,59 @@ async fn pool_rejects_replaced_vault_on_new_connection() {
     let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
     let (path, identity) = location(&store);
     let pool = open_pool(&path, identity, 2).await.unwrap();
-    let held = pool.acquire().await.unwrap();
-    pool.acquire().await.unwrap().close().await.unwrap();
-    std::fs::rename(&path, dir.path().join("displaced")).unwrap();
-    std::fs::File::create(&path).unwrap();
+    let mut held = pool.acquire().await.unwrap();
+    let mut later = pool.acquire().await.unwrap();
+    for connection in [&mut held, &mut later] {
+        for (pragma, expected) in [("synchronous", 2), ("fullfsync", 1), ("foreign_keys", 1)] {
+            let actual: i64 = sqlx::query_scalar(&format!("PRAGMA {pragma}"))
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+    later.close().await.unwrap();
+
+    let wal = dir.path().join("vault-wal");
+    for suffix in ["", "-wal", "-shm"] {
+        fs::rename(
+            dir.path().join(format!("vault{suffix}")),
+            dir.path().join(format!("displaced{suffix}")),
+        )
+        .unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    let mut replacement = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&scratch)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE sentinel(x)")
+        .execute(&mut replacement)
+        .await
+        .unwrap();
+    // Copy before SQLite checkpoints on close; the copies have no open handles.
+    fs::copy(&scratch, &path).unwrap();
+    assert!(fs::copy(dir.path().join("scratch-wal"), &wal).unwrap() > 0);
+    replacement.close().await.unwrap();
+    let main_before = fs::read(&path).unwrap();
+    let wal_before = fs::read(&wal).unwrap();
+
     assert!(matches!(
         pool.acquire().await,
         Err(sqlx::Error::PoolTimedOut)
     ));
+    assert!(
+        fs::read(&path).unwrap() == main_before,
+        "replacement main file changed"
+    );
+    assert!(
+        fs::read(&wal).expect("replacement WAL disappeared") == wal_before,
+        "replacement WAL changed"
+    );
     drop(held);
 }
 
