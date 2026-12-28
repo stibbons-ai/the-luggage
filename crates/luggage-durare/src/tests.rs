@@ -420,6 +420,7 @@ struct Faulty {
     fail: Mutex<Vec<StoreFailure>>,
     scans: std::sync::atomic::AtomicUsize,
     scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
 }
 
@@ -432,6 +433,7 @@ impl Faulty {
             fail: Mutex::default(),
             scans: std::sync::atomic::AtomicUsize::new(0),
             scan_gate: None,
+            member_gate: None,
             member_delay: Duration::ZERO,
         }
     }
@@ -492,15 +494,22 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     );
     assert_eq!(error.job_id.as_ref(), jobs.first());
     assert_eq!(error.revision_id, None);
-    let delayed = Arc::new(Faulty {
-        member_delay: Duration::from_millis(125),
-        ..Faulty::new(store)
+    let (release, gate) = std::sync::mpsc::channel();
+    let blocked = Arc::new(Faulty {
+        member_gate: Some(Mutex::new(gate)),
+        ..Faulty::new(store.clone())
     });
-    let error = reconcile(&engine, &provider, &delayed, Duration::from_millis(75))
+    let error = reconcile(&engine, &provider, &blocked, Duration::from_secs(1))
         .await
         .unwrap_err();
     assert_eq!(error.cause, "workflow_startup_deadline");
     assert_eq!(error.job_id.as_ref(), jobs.first());
+    drop(release);
+
+    let delayed = Arc::new(Faulty {
+        member_delay: Duration::from_millis(125),
+        ..Faulty::new(store)
+    });
     let deadline = Duration::from_millis(500);
     let started = std::time::Instant::now();
     reconcile(&engine, &provider, &delayed, deadline)
@@ -536,6 +545,9 @@ impl ExtractionStore for Faulty {
         self.inner.unfinished_jobs()
     }
     fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
+        if let Some(gate) = &self.member_gate {
+            let _ = gate.lock().unwrap().recv();
+        }
         if !self.member_delay.is_zero() {
             std::thread::sleep(self.member_delay);
         }

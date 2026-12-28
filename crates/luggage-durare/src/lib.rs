@@ -492,7 +492,7 @@ async fn open_pool(
                 .create_if_missing(false)
                 .pragma("fullfsync", "ON")
                 .foreign_keys(true)
-                // Give recovery claims longer under extraction without exceeding the 8 s host bound.
+                // Allow longer recovery claims while leaving room in the host test's 8 s wait.
                 .busy_timeout(Duration::from_secs(7)),
         )
         .await

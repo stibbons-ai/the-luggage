@@ -38,6 +38,7 @@ enum Fault {
     EngineDiagnostic,
     Startup,
     Reconcile,
+    ReconciliationPanic,
     ExtractionFailures(std::sync::Barrier, std::sync::atomic::AtomicBool),
 }
 
@@ -96,6 +97,9 @@ impl ExtractionStore for FaultStore {
     }
 
     fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
+        if matches!(self.1, Fault::ReconciliationPanic) {
+            panic!("{MARKER}");
+        }
         self.0.revision_is_pending(id)
     }
 

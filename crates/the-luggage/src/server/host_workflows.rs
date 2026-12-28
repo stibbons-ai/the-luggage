@@ -56,6 +56,86 @@ fn sigterm_during_reconciliation_exits_successfully() {
 }
 
 #[test]
+fn reconciliation_panic_is_redacted_and_attributed_to_job_and_revision() {
+    let case = "server::host_tests::workflows::reconciliation_panic_is_redacted_and_attributed_to_job_and_revision";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(case, &path, Fault::ReconciliationPanic) else {
+        return;
+    };
+    let revision = 7_294_816_352_937_405_i64;
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO sqlite_sequence(name, seq) VALUES ('revisions', ?1)",
+        [revision - 1],
+    )
+    .unwrap();
+    let job = receipt(host.tool("luggage_ingest", note("seed", &[("a", " \n")])))["job_id"].take();
+    ready(&host, &job);
+    host.terminate(Duration::from_secs(3));
+
+    // Leave a terminal workflow for a pending revision with no memories.
+    let workflow = format!("revision-{revision}");
+    assert_eq!(
+        db.execute(
+            "UPDATE workflow_status SET status='SUCCESS' WHERE workflow_uuid=?1",
+            [&workflow],
+        )
+        .unwrap(),
+        1
+    );
+    db.execute_batch(
+        "UPDATE sources SET active_revision_id=NULL;
+         UPDATE revisions SET lexical='pending';",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut host = Host::spawn(case, &path, |_| ());
+    let status = child_process::wait(&mut host.child, Duration::from_secs(4));
+    host.seen.extend(host.logs.iter());
+    assert_eq!(status.code(), Some(1), "{:?}", host.seen);
+    let events = host
+        .seen
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+        .collect::<Vec<_>>();
+    let failures = events
+        .iter()
+        .filter(|fields| fields["message"] == "operation_failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let job = job.as_str().unwrap();
+    let revision = revision.to_string();
+    let fingerprint = |id: &str| {
+        luggage_domain::ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string()
+    };
+    let failure = failures[0];
+    assert_eq!(failure["cause"], "workflow_reconciliation_task_failed");
+    assert_eq!(failure["code"], "internal");
+    assert_eq!(failure["operation"], "serve");
+    assert_eq!(failure["retryability"], "permanent");
+    assert_eq!(failure["effect"], "unknown");
+    assert_eq!(failure["job_id_sha256"], fingerprint(job));
+    assert_eq!(failure["revision_id_sha256"], fingerprint(&revision));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|fields| fields["message"] == "panicked")
+            .count(),
+        1
+    );
+    for output in [
+        host.seen.join("\n"),
+        fs::read_to_string(host.stdout.path()).unwrap(),
+    ] {
+        for private in [MARKER, job, &revision] {
+            assert!(!output.contains(private), "{output}");
+        }
+    }
+}
+
+#[test]
 fn extraction_failures_are_attributed_by_revision_and_stage() {
     let case =
         "server::host_tests::workflows::extraction_failures_are_attributed_by_revision_and_stage";
