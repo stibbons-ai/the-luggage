@@ -35,6 +35,7 @@ enum Fault {
     ExtractionHold,
     ExtractionCommitted,
     SearchHold,
+    SearchInterrupts(std::sync::atomic::AtomicUsize),
     EngineDiagnostic,
     Startup,
     Reconcile,
@@ -134,11 +135,25 @@ impl ExtractionStore for FaultStore {
 }
 
 impl SearchStore for FaultStore {
-    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
         if matches!(self.1, Fault::SearchHold) {
             hold("test_search_entered");
         }
-        self.0.search(query)
+        let deadline = match &self.1 {
+            Fault::SearchInterrupts(remaining)
+                if remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |count| count.checked_sub(1),
+                    )
+                    .is_ok() =>
+            {
+                Instant::now()
+            }
+            _ => deadline,
+        };
+        self.0.search(query, deadline)
     }
 }
 

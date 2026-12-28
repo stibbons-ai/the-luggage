@@ -323,6 +323,94 @@ fn ready(host: &Host, job: &Value) -> Value {
     }
 }
 
+#[test]
+fn interrupted_search_agrees_over_mcp_and_cli_and_releases_connection() {
+    const CASE: &str = "server::host_tests::workflows::interrupted_search_agrees_over_mcp_and_cli_and_releases_connection";
+    const CLI_CONFIG: &str = "LUGGAGE_HOST_TEST_CLI_CONFIG";
+    const QUERY: &str = "private-needle";
+
+    if let Some(config) = std::env::var_os(CLI_CONFIG) {
+        let exit = crate::search(&QUERY.into(), &["--config".into(), config, "--json".into()]);
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        std::process::exit(1);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(
+        CASE,
+        &dir.path().join("vault"),
+        Fault::SearchInterrupts(2.into()),
+    ) else {
+        return;
+    };
+    let accepted = receipt(host.tool("luggage_ingest", note("ready", &[("note", QUERY)])));
+    ready(&host, &accepted["job_id"]);
+    let mcp = receipt(host.tool("luggage_search", json!({"query": QUERY, "mode":"lexical"})));
+    assert_eq!(
+        mcp["error"],
+        json!({
+            "code":"deadline_exceeded", "operation":"search", "cause":"operation_deadline",
+            "retryability":"retryable", "effect":"not_applied"
+        })
+    );
+
+    let config = dir.path().join("client.toml");
+    let token = dir.path().join("token");
+    fs::write(&token, TOKEN).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "url='http://{}/mcp'\ntoken_file='{}'\n",
+            host.address,
+            token.display()
+        ),
+    )
+    .unwrap();
+    let cli = child_process::output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CLI_CONFIG, config),
+    );
+    assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+    assert!(cli.stderr.is_empty(), "{cli:?}");
+    let stdout = std::str::from_utf8(&cli.stdout).unwrap();
+    let cli_json = stdout.lines().find(|line| line.starts_with('{')).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(cli_json).unwrap(), mcp);
+
+    let hits = search(&host, QUERY);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["excerpt"], QUERY);
+    host.terminate(Duration::from_secs(3));
+
+    let mut correlations = std::collections::BTreeSet::new();
+    for event in host
+        .seen
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let fields = &event["fields"];
+        if fields["message"] != "operation_failed" {
+            continue;
+        }
+        assert!(
+            correlations
+                .insert(Uuid::parse_str(fields["correlation_id"].as_str().unwrap()).unwrap())
+        );
+        for (key, value) in mcp["error"].as_object().unwrap() {
+            assert_eq!(fields[key], *value, "{fields}");
+        }
+        assert_eq!(fields["diagnostic_code"], rusqlite::ffi::SQLITE_INTERRUPT);
+    }
+    assert_eq!(correlations.len(), 2, "{:?}", host.seen);
+    assert!(
+        !host
+            .seen
+            .iter()
+            .any(|line| line.contains(QUERY) || line.contains(TOKEN)),
+        "{:?}",
+        host.seen
+    );
+}
+
 fn restart(case: &str, path: &Path) -> Host {
     let mut host = Host::spawn(case, path, |command| {
         command.env(CHILD_CLEAN, "1");

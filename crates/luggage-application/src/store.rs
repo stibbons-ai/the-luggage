@@ -47,6 +47,8 @@ pub enum StoreFailure {
     Corrupt,
     Constraint,
     OutOfMemory,
+    SearchTermTooLong,
+    Deadline,
     Other,
 }
 
@@ -113,7 +115,9 @@ impl StoreError {
 
 impl From<StoreError> for DomainError {
     fn from(error: StoreError) -> Self {
-        use ErrorCode::{JobNotFound, RequestConflict, StorageFailed};
+        use ErrorCode::{
+            DeadlineExceeded, InvalidRequest, JobNotFound, RequestConflict, StorageFailed,
+        };
         use Retryability::{Permanent, Retryable};
         let (code, cause, retryability) = match error.failure {
             StoreFailure::Conflict => (RequestConflict, "source_set_changed", Permanent),
@@ -128,6 +132,8 @@ impl From<StoreError> for DomainError {
             StoreFailure::Corrupt => (StorageFailed, "storage_corrupt", Permanent),
             StoreFailure::Constraint => (StorageFailed, "storage_constraint", Permanent),
             StoreFailure::OutOfMemory => (StorageFailed, "storage_out_of_memory", Retryable),
+            StoreFailure::SearchTermTooLong => (InvalidRequest, "search_term_too_long", Permanent),
+            StoreFailure::Deadline => (DeadlineExceeded, "operation_deadline", Retryable),
             StoreFailure::Other => (StorageFailed, "storage_other", Permanent),
         };
         let (retryability, effect) = if error.commit {

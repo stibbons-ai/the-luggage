@@ -317,7 +317,10 @@ async fn seeded_recovery(
     let workflows = launch.unwrap();
     assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
     let found = store
-        .search(&SearchQuery::new("needle".into()).unwrap())
+        .search(
+            &SearchQuery::new("needle".into()).unwrap(),
+            std::time::Instant::now() + Duration::from_secs(3),
+        )
         .unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].excerpt, "# Title\nDurable needle\n");

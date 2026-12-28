@@ -351,8 +351,11 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let store = &store;
             scope.spawn(move || {
-                send.send(store.search(&SearchQuery::new("missing".into()).unwrap()))
-                    .unwrap();
+                send.send(store.search(
+                    &SearchQuery::new("missing".into()).unwrap(),
+                    std::time::Instant::now() + Duration::from_secs(3),
+                ))
+                .unwrap();
             });
             let result = receive.recv_timeout(Duration::from_secs(3));
             drop(held_writer);

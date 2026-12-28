@@ -1,9 +1,11 @@
+use std::time::Instant;
+
 use luggage_application::{ExtractionStore, SearchStore, StoreError, StoreFailure};
 use luggage_domain::{
     ContentHash, JobId, LexicalHit, LexicalState, Memory, RevisionId, SearchQuery, SearchResult,
     SourceKey,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{SqliteStore, failure};
 
@@ -25,6 +27,10 @@ fn corrupt_extraction() -> StoreError {
 }
 
 fn search_error(error: rusqlite::Error) -> StoreError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        return StoreError::search(StoreFailure::Deadline)
+            .with_diagnostic_code(error.sqlite_error().map(|error| error.extended_code));
+    }
     failure(error, StoreError::search)
 }
 
@@ -239,13 +245,31 @@ pub(super) fn prepare(db: &Connection) -> rusqlite::Result<()> {
 }
 
 impl SearchStore for SqliteStore {
-    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
         let mut db = self
             .search
             .lock()
             .map_err(|_| StoreError::search(StoreFailure::Other))?;
-        // Rollback clears the private temporary terms, leaving the vault read-only.
         let tx = db.transaction().map_err(search_error)?;
+        // SQLite checks between VM operations, not within one FTS5 step.
+        tx.progress_handler(64, Some(move || Instant::now() >= deadline));
+        let result = self.search_in(&tx, query);
+        // Rollback clears the temporary terms; it must not be interrupted.
+        tx.progress_handler(0, None::<fn() -> bool>);
+        drop(tx);
+        if result.is_ok() && Instant::now() >= deadline {
+            return Err(StoreError::search(StoreFailure::Deadline));
+        }
+        result
+    }
+}
+
+impl SqliteStore {
+    fn search_in(
+        &self,
+        tx: &Transaction<'_>,
+        query: &SearchQuery,
+    ) -> Result<SearchResult, StoreError> {
         let terms: Vec<_> = query.as_str().split_whitespace().collect();
         {
             let mut insert = tx
@@ -261,14 +285,20 @@ impl SearchStore for SqliteStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT min(doc) FROM (
-                        SELECT doc, group_concat(term, ' ' ORDER BY offset) AS tokens
+                    "SELECT min(doc), max(token_count) FROM (
+                        SELECT doc, count(*) AS token_count,
+                               group_concat(term, ' ' ORDER BY offset) AS tokens
                         FROM temp.search_tokens GROUP BY doc
                     ) GROUP BY tokens ORDER BY min(doc)",
                 )
                 .map_err(search_error)?;
             let mut tokens = stmt.query([]).map_err(search_error)?;
             while let Some(token) = tokens.next().map_err(search_error)? {
+                if token.get::<_, usize>(1).map_err(search_error)?
+                    > SearchQuery::MAX_TOKENS_PER_PHRASE
+                {
+                    return Err(StoreError::search(StoreFailure::SearchTermTooLong));
+                }
                 let index: usize = token.get(0).map_err(search_error)?;
                 if !expression.is_empty() {
                     expression.push_str(" AND ");

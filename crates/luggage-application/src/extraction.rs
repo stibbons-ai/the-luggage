@@ -1,4 +1,7 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::Instant,
+};
 
 use luggage_domain::{
     DomainError, EffectStatus, ErrorCode, JobId, Memory, Retryability, RevisionId, SearchQuery,
@@ -34,12 +37,12 @@ pub trait ExtractionStore {
 }
 
 pub trait SearchStore {
-    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError>;
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError>;
 }
 
 impl<S: SearchStore + ?Sized> SearchStore for std::sync::Arc<S> {
-    fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
-        (**self).search(query)
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
+        (**self).search(query, deadline)
     }
 }
 

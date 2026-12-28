@@ -466,6 +466,29 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
 }
 
 #[test]
+fn oversize_search_phrase_agrees_over_mcp_and_cli_without_echoes() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let query = "private-query-".repeat(33);
+    let reply = server.tool("luggage_search", json!({"query":query,"mode":"lexical"}));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let tool = &reply["result"]["structuredContent"];
+    assert_eq!(
+        tool["error"],
+        json!({
+            "code":"invalid_request", "operation":"search", "cause":"search_term_too_long",
+            "retryability":"permanent", "effect":"not_applied"
+        })
+    );
+    let cli = search(server.address.port(), &query, TOKEN);
+    assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+    assert!(cli.stderr.is_empty());
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), *tool);
+    let logs = server.stop_and_logs();
+    assert_attributed(&logs, &[tool["error"].clone(), tool["error"].clone()]);
+}
+
+#[test]
 fn search_storage_failures_agree_over_mcp_and_cli_without_echoes() {
     let fixture = Fixture::new();
     let server = fixture.start();

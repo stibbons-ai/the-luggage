@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, LexicalState, RequestId,
     Retryability, SearchQuery, SearchResult, SourceKey,
@@ -79,11 +81,15 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
         Ok(accepted)
     }
 
-    pub fn search(&self, query: &SearchQuery) -> Result<SearchResult, DomainError>
+    pub fn search(
+        &self,
+        query: &SearchQuery,
+        deadline: Instant,
+    ) -> Result<SearchResult, DomainError>
     where
         S: SearchStore,
     {
-        Ok(self.store.search(query)?)
+        Ok(self.store.search(query, deadline)?)
     }
 
     pub fn job(&self, job_id: JobId) -> Result<AcceptedJob, DomainError> {

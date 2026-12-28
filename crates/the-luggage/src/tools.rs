@@ -173,7 +173,7 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                     op,
                     CALL_DEADLINE,
                     disconnected,
-                    move || app.submit(request_id, sources),
+                    move |_| app.submit(request_id, sources),
                 )
                 .await
                 .map(|job| wire::receipt(&job))
@@ -187,7 +187,7 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 let job_id =
                     JobId::new(args.job_id).ok_or_else(|| invalid(op, "invalid_job_id"))?;
                 let id = job_id.clone();
-                blocking(&self.status, op, CALL_DEADLINE, disconnected, move || {
+                blocking(&self.status, op, CALL_DEADLINE, disconnected, move |_| {
                     app.job(job_id)
                 })
                 .await
@@ -204,9 +204,13 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 }
                 let query =
                     SearchQuery::new(query).ok_or_else(|| invalid(op, "invalid_search_query"))?;
-                blocking(&self.search, op, CALL_DEADLINE, disconnected, move || {
-                    app.search(&query)
-                })
+                blocking(
+                    &self.search,
+                    op,
+                    CALL_DEADLINE,
+                    disconnected,
+                    move |deadline| app.search(&query, deadline),
+                )
                 .await
                 .map(|result| wire::search(&result))
             }
@@ -224,7 +228,7 @@ async fn blocking<T: Send + 'static>(
     operation: &'static str,
     budget: Duration,
     disconnected: &CancellationToken,
-    call: impl FnOnce() -> Result<T, DomainError> + Send + 'static,
+    call: impl FnOnce(std::time::Instant) -> Result<T, DomainError> + Send + 'static,
 ) -> Result<T, DomainError> {
     let deadline = Instant::now() + budget;
     let overloaded = |cause| {
@@ -276,7 +280,7 @@ async fn blocking<T: Send + 'static>(
     // Both permits follow the store call, not the lifetime of the HTTP handler.
     let task = tokio::task::spawn_blocking(move || {
         let (_slot, _admitted) = (slot, admitted);
-        call()
+        call(deadline.into_std())
     });
     match timeout_at(deadline, task).await {
         Ok(Ok(result)) => result,
@@ -323,8 +327,9 @@ fn definitions() -> &'static [Tool; 3] {
             Tool::new(
                 SEARCH,
                 format!(
-                    "Find memories matching all words in the active vault. Punctuation separates words (C++ finds C); case and diacritics are ignored. Query: at most {} UTF-8 bytes. Returned headings: at most {} UTF-8 bytes.",
+                    "Find memories matching all words in the active vault. Punctuation separates words (C++ finds C); case and diacritics are ignored. Query: at most {} UTF-8 bytes and {} tokens per term without spaces. Returned headings: at most {} UTF-8 bytes.",
                     SearchQuery::MAX_BYTES,
+                    SearchQuery::MAX_TOKENS_PER_PHRASE,
                     LexicalHit::MAX_HEADING_BYTES,
                 ),
                 schema(json!({
@@ -409,6 +414,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_deadline_releases_slot_for_the_next_search() {
+        use luggage_application::ExtractionStore;
+        use luggage_domain::{Memory, VaultName};
+        use luggage_sqlite::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+        )
+        .unwrap();
+        let store = Arc::new(store);
+        let tools = Tools::new(store.clone(), |_| {});
+        let job = tools
+            .ingestion
+            .submit(
+                RequestId::new("load".into()).unwrap(),
+                vec![(
+                    SourceKey::new("sample".into()).unwrap(),
+                    b"original".to_vec(),
+                )],
+            )
+            .unwrap();
+        let revision = store.job_revisions(&job.job_id).unwrap()[0];
+        let body = "0,".repeat(128 * 1024);
+        let mut memories = (0..64)
+            .map(|_| Memory {
+                text: &body,
+                heading: None,
+            })
+            .collect::<Vec<_>>();
+        memories.push(Memory {
+            text: "quick needle",
+            heading: None,
+        });
+        store.complete_revision(revision, &memories).unwrap();
+
+        let app = tools.ingestion.clone();
+        let phrase = SearchQuery::new("0-".repeat(31) + "0").unwrap();
+        let disconnected = CancellationToken::new();
+        let error = blocking(
+            &tools.search,
+            "search",
+            Duration::from_millis(40),
+            &disconnected,
+            move |deadline| app.search(&phrase, deadline),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.cause),
+            (ErrorCode::DeadlineExceeded, "operation_deadline")
+        );
+
+        let app = tools.ingestion;
+        let next = blocking(
+            &tools.search,
+            "search",
+            Duration::from_secs(1),
+            &disconnected,
+            move |deadline| app.search(&SearchQuery::new("needle".into()).unwrap(), deadline),
+        )
+        .await
+        .expect("expired search still holds the slot");
+        assert_eq!(next.hits.len(), 1);
+        assert_eq!(next.hits[0].excerpt, "quick needle");
+    }
+
+    #[tokio::test]
     async fn operation_deadline_keeps_submission_slot_until_store_finishes() {
         let (entered, started) = oneshot::channel();
         let (release, stalled) = mpsc::channel();
@@ -427,7 +501,7 @@ mod tests {
                 "ingest",
                 Duration::from_millis(30),
                 &CancellationToken::new(),
-                move || {
+                move |_| {
                     app.submit(
                         RequestId::new("one".into()).unwrap(),
                         vec![(SourceKey::new("source".into()).unwrap(), vec![1])],
@@ -458,7 +532,7 @@ mod tests {
             "ingest",
             Duration::from_millis(30),
             &CancellationToken::new(),
-            || panic!("an expired waiter must not reach the store"),
+            |_| panic!("an expired waiter must not reach the store"),
         )
         .await
         .unwrap_err();
@@ -472,7 +546,7 @@ mod tests {
             "job",
             CALL_DEADLINE,
             &CancellationToken::new(),
-            move || app.job(JobId::new("unknown".into()).unwrap()),
+            move |_| app.job(JobId::new("unknown".into()).unwrap()),
         )
         .await
         .unwrap_err();
@@ -505,7 +579,7 @@ mod tests {
                 "job",
                 CALL_DEADLINE,
                 &CancellationToken::new(),
-                move || app.job(JobId::new("unknown".into()).unwrap()),
+                move |_| app.job(JobId::new("unknown".into()).unwrap()),
             )
             .await
         };

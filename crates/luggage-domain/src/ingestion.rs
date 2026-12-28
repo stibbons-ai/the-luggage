@@ -93,6 +93,7 @@ validated_string!(SearchQuery, |value: &str| value.len()
 
 impl SearchQuery {
     pub const MAX_BYTES: usize = 4096;
+    pub const MAX_TOKENS_PER_PHRASE: usize = 32;
 }
 
 /// Internal revision identity for durable work; not part of a public reply.
