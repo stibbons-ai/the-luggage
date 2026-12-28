@@ -7,6 +7,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{SqliteStore, failure};
 
+mod first_match;
+
 pub(super) const REFRESH_ACTIVE: &str = "UPDATE sources SET active_revision_id = (
     SELECT r.id FROM job_revisions jr
     JOIN revisions r ON r.id=jr.revision_id AND r.source_id=jr.source_id
@@ -198,20 +200,15 @@ impl SqliteStore {
             return Ok(());
         }
         let state = if let Some(memories) = memories {
-            let mut stmt = tx                .prepare("INSERT INTO memories(revision_id, position, heading, body, index_body) VALUES (?1, ?2, ?3, ?4, ?5)")
+            let mut stmt = tx
+                .prepare("INSERT INTO memories(revision_id, position, heading, body) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(extraction_error)?;
             for (position, memory) in memories.iter().enumerate() {
-                // SQLite highlight() truncates at NUL. Substitute a one-byte separator only in the index.
-                let index_body = memory
-                    .text
-                    .contains('\0')
-                    .then(|| memory.text.replace('\0', "\u{2}"));
                 stmt.execute(params![
                     revision.get(),
                     position,
                     memory.heading,
-                    memory.text,
-                    index_body
+                    memory.text
                 ])
                 .map_err(extraction_error)?;
             }
@@ -234,6 +231,7 @@ impl SqliteStore {
 }
 
 pub(super) fn prepare(db: &Connection) -> rusqlite::Result<()> {
+    first_match::register(db)?;
     // Use the index's actual tokenizer, including its Unicode category table.
     db.execute_batch("PRAGMA temp_store=MEMORY;
         CREATE VIRTUAL TABLE temp.search_terms USING fts5(term, tokenize='unicode61 remove_diacritics 2');
@@ -287,8 +285,7 @@ impl SearchStore for SqliteStore {
         if expression.is_empty() {
             return Ok(result);
         }
-        let mut stmt = tx.prepare("SELECT s.key, r.hash, m.heading, m.position, m.body,
-                highlight(memory_fts, 0, char(1), ''),
+        let mut stmt = tx.prepare("SELECT s.key, r.hash, m.heading, m.position, memory_fts.rowid,
                 m.id IS NULL OR r.id IS NULL OR s.id IS NULL OR r.lexical!='ready'
                 OR s.active_revision_id IS NULL OR active.id IS NULL OR active.lexical!='ready' AS broken
             FROM memory_fts
@@ -301,25 +298,31 @@ impl SearchStore for SqliteStore {
         let mut rows = stmt
             .query(params![expression, SearchResult::MAX_HITS])
             .map_err(search_error)?;
+        let mut excerpt = tx
+            .prepare(
+                "SELECT body, luggage_first_match(memory_fts)
+             FROM memory_fts WHERE memory_fts MATCH ?1 AND memory_fts.rowid=?2",
+            )
+            .map_err(search_error)?;
         while let Some(row) = rows.next().map_err(search_error)? {
-            if row.get::<_, bool>(6).map_err(|_| corrupt_search())? {
+            let id: i64 = row.get(4).map_err(|_| corrupt_search())?;
+            let mut matches = excerpt
+                .query(params![expression, id])
+                .map_err(search_error)?;
+            // Let FTS report a missing content row before checking the other references.
+            let matched = matches
+                .next()
+                .map_err(search_error)?
+                .ok_or_else(corrupt_search)?;
+            if row.get::<_, bool>(5).map_err(|_| corrupt_search())? {
                 return Err(corrupt_search());
             }
-            let text = row
-                .get_ref(4)
+            let text = matched
+                .get_ref(0)
                 .and_then(|value| Ok(value.as_str()?))
                 .map_err(|_| corrupt_search())?;
-            let marked = row
-                .get_ref(5)
-                .and_then(|value| Ok(value.as_str()?))
-                .map_err(|_| corrupt_search())?;
-            // The marker is not a token character; the index copy preserves all byte offsets.
-            let first = text
-                .bytes()
-                .zip(marked.bytes())
-                .take_while(|(a, b)| a == b || (*a == 0 && *b == 2))
-                .count();
-            if first == text.len() || marked.as_bytes().get(first) != Some(&1) {
+            let first: usize = matched.get(1).map_err(|_| corrupt_search())?;
+            if first >= text.len() || !text.is_char_boundary(first) {
                 return Err(corrupt_search());
             }
             let size = LexicalHit::MAX_EXCERPT_BYTES;

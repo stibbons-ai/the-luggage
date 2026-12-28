@@ -26,7 +26,7 @@ fn submit_revision(store: &SqliteStore, id: &str, hash: u8) -> (JobId, luggage_d
 
 #[test]
 fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revision() {
-    use luggage_domain::{DomainError, EffectStatus};
+    use luggage_domain::{DomainError, EffectStatus, Retryability};
     for (setup, effect) in [
         ("CREATE TRIGGER fault BEFORE INSERT ON memories WHEN NEW.position=1
           BEGIN SELECT RAISE(ABORT, 'second memory'); END;", EffectStatus::NotApplied),
@@ -50,7 +50,10 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
             Memory {text: "needle beta", heading: Some("beta".into())},
         ];
         let error = DomainError::from(store.complete_revision(next, &memories).unwrap_err());
-        assert_eq!((error.operation, error.cause, error.effect), ("extract", "storage_constraint", effect));
+        assert_eq!(
+            (error.operation, error.cause, error.effect, error.retryability),
+            ("extract", "storage_constraint", effect, Retryability::Permanent)
+        );
         assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
         let query = SearchQuery::new("needle".into()).unwrap();
         let before = store.search(&query).unwrap().hits;
@@ -123,11 +126,13 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
 #[test]
 fn active_revision_follows_latest_ready_submission_not_completion_order() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-    )
-    .unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER clock_steps_back AFTER INSERT ON jobs
+            BEGIN UPDATE jobs SET accepted_at_unix_ms=1000000-new.sequence WHERE sequence=new.sequence; END;")
+        .unwrap();
     let submit = |id: &str, hash, text: &str| {
         let job = JobId::new(id.into()).unwrap();
         let receipt = store
@@ -182,6 +187,102 @@ fn active_revision_follows_latest_ready_submission_not_completion_order() {
     assert_eq!(reused, first);
     assert_eq!(receipt.lexical(), LexicalState::Ready);
     assert_eq!(search("needle")[0].excerpt, "needle first");
+}
+
+#[test]
+fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let (_, revision) = submit_revision(&store, "large", 1);
+    let dense = "y ".repeat(4 * 1024 * 1024);
+    let sparse = format!("{} late needle tail", "🧳".repeat(2 * 1024 * 1024));
+    store
+        .complete_revision(
+            revision,
+            &[
+                Memory {
+                    text: &dense,
+                    heading: None,
+                },
+                Memory {
+                    text: &sparse,
+                    heading: None,
+                },
+            ],
+        )
+        .unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for term in ["y", "needle"] {
+            let start = Instant::now();
+            let result = store.search(&SearchQuery::new(term.into()).unwrap());
+            let _ = send.send((result, start.elapsed()));
+        }
+    });
+    let size = luggage_domain::LexicalHit::MAX_EXCERPT_BYTES;
+    for expected in [
+        &dense[..size],
+        &sparse[sparse.ceil_char_boundary(sparse.len() - size)..],
+    ] {
+        let (result, elapsed) = receive
+            .recv_timeout(Duration::from_secs(8))
+            .expect("search in an 8 MiB memory exceeded 8 s");
+        eprintln!("8 MiB lexical search: {elapsed:?}");
+        let hits = result.unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].excerpt, expected);
+    }
+}
+
+#[test]
+fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let (_, revision) = submit_revision(&store, "phrases", 1);
+    let text = format!(
+        "{}\0early foo filler bar {} start foo {} bar late",
+        "é".repeat(500),
+        " ".repeat(3000),
+        " ".repeat(3000),
+    );
+    store
+        .complete_revision(
+            revision,
+            &[Memory {
+                text: &text,
+                heading: None,
+            }],
+        )
+        .unwrap();
+    for (query, expected, unexpected) in [
+        ("late early", "early foo", "late"),
+        ("foo-bar", "start foo", "early foo"),
+    ] {
+        let hits = store
+            .search(&SearchQuery::new(query.into()).unwrap())
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 1, "{query}");
+        let excerpt = &hits[0].excerpt;
+        assert!(
+            text.contains(excerpt) && excerpt.contains(expected),
+            "{query}: {excerpt:?}"
+        );
+        assert!(!excerpt.contains(unexpected), "{query}: {excerpt:?}");
+    }
 }
 
 #[test]

@@ -61,10 +61,66 @@ fn ingestion_enforces_the_advertised_source_limit_before_writing() {
 }
 
 #[test]
+fn concurrent_searches_answer_with_a_large_match_dense_memory() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let dense = "y ".repeat(4 * 1024 * 1024);
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id": "large-search",
+            "sources": [
+                {"key": "dense", "content": dense},
+                {"key": "other", "content": "otherword"},
+            ],
+        }),
+    );
+    server.ready(
+        reply["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let search = |query| {
+        server
+            .request(reqwest::Method::POST, "/mcp")
+            .json(&support::tool_request(
+                "luggage_search",
+                json!({"query": query, "mode": "lexical"}),
+            ))
+    };
+    let (dense_request, other_request) = (search("y"), search("otherword"));
+    let send = |request: reqwest::blocking::RequestBuilder| {
+        let reply: Value = request.send().unwrap().json().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["hits"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{reply}"
+        );
+        reply
+    };
+    let (dense_hit, other_hit) = std::thread::scope(|scope| {
+        let frequent = scope.spawn(|| send(dense_request));
+        let other = send(other_request);
+        (frequent.join().unwrap(), other)
+    });
+    assert_eq!(
+        dense_hit["result"]["structuredContent"]["hits"][0]["excerpt"],
+        dense[..512]
+    );
+    assert_eq!(
+        other_hit["result"]["structuredContent"]["hits"][0]["excerpt"],
+        "otherword"
+    );
+}
+
+#[test]
 fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let fixture = Fixture::new();
     let server = fixture.start();
-    let original = format!("# {TOKEN}\nBilingual Grüße\u{1b}[0m --json --config\n");
+    let heading = format!("{TOKEN}\u{1b}[31m");
+    let original = format!("# {heading}\nBilingual Grüße\u{1b}[0m --json --config\n");
     let receipt = server.tool(
         "luggage_ingest",
         json!({
@@ -108,7 +164,7 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     );
     let expected = json!({"schema_version":1,"vault":"work","mode":"lexical","hits":[{
         "source":{"key":"example","sha256":status["sources"][0]["sha256"]},
-        "heading":TOKEN,"position":0,"excerpt":original,"match_methods":["lexical"]
+        "heading":heading,"position":0,"excerpt":original,"match_methods":["lexical"]
     }]});
     assert_eq!(reply["result"]["structuredContent"], expected);
     let output = cli("Gru\u{308}ße", true);
@@ -120,10 +176,23 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let output = cli("Grüße", false);
     assert!(output.status.success(), "{output:?}");
     assert!(!output.stdout.contains(&0x1b));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("\\u{1b}"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("{TOKEN}\\u{{1b}}[31m")));
+    let max_multibyte = "ü".repeat(2048);
+    let output = cli(&max_multibyte, true);
+    assert!(output.status.success(), "{output:?}");
+    let reply = server.tool(
+        "luggage_search",
+        json!({"query":max_multibyte,"mode":"lexical"}),
+    );
+    assert_eq!(reply["result"]["structuredContent"]["hits"], json!([]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        reply["result"]["structuredContent"]
+    );
     let private = format!("{TOKEN}{}", "x".repeat(4097));
+    let oversized_multibyte = "ü".repeat(2049);
     let mut errors = Vec::new();
-    for query in [" \t", &private] {
+    for query in [" \t", &private, &oversized_multibyte] {
         let output = cli(query, true);
         let reply = server.tool("luggage_search", json!({"query":query,"mode":"lexical"}));
         assert_eq!(output.status.code(), Some(1));

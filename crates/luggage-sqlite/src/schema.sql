@@ -40,14 +40,11 @@ CREATE TABLE memories (
     position INTEGER NOT NULL CHECK (position >= 0),
     heading TEXT,
     body TEXT NOT NULL,
-    index_body TEXT,
     UNIQUE (revision_id, position)
 ) STRICT;
-CREATE VIEW searchable_memories AS
-    SELECT id, coalesce(index_body, body) AS body FROM memories;
 CREATE VIRTUAL TABLE memory_fts USING fts5(
-    body, content='searchable_memories', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    body, content='memories', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER memory_insert AFTER INSERT ON memories BEGIN
-    INSERT INTO memory_fts(rowid, body) VALUES (new.id, coalesce(new.index_body, new.body));
+    INSERT INTO memory_fts(rowid, body) VALUES (new.id, new.body);
 END;
