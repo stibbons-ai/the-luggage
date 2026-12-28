@@ -260,7 +260,12 @@ impl SearchStore for SqliteStore {
         let mut expression = String::new();
         {
             let mut stmt = tx
-                .prepare("SELECT DISTINCT doc FROM temp.search_tokens ORDER BY doc")
+                .prepare(
+                    "SELECT min(doc) FROM (
+                        SELECT doc, group_concat(term, ' ' ORDER BY offset) AS tokens
+                        FROM temp.search_tokens GROUP BY doc
+                    ) GROUP BY tokens ORDER BY min(doc)",
+                )
                 .map_err(search_error)?;
             let mut tokens = stmt.query([]).map_err(search_error)?;
             while let Some(token) = tokens.next().map_err(search_error)? {

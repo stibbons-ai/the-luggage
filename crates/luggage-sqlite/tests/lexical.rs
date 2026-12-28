@@ -169,6 +169,48 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
 }
 
 #[test]
+fn repeated_token_sequences_do_not_change_hits_or_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+    )
+    .unwrap();
+    let (_, revision) = submit_revision(&store, "rank", 1);
+    let memories = ["foo bar bar bar", "foo foo foo bar", "bar foo bar bar"].map(|text| Memory {
+        text,
+        heading: None,
+    });
+    store.complete_revision(revision, &memories).unwrap();
+    let search = |query: &str| {
+        store
+            .search(&SearchQuery::new(query.into()).unwrap())
+            .unwrap()
+    };
+
+    let expected = search("foo bar");
+    assert_eq!(
+        expected
+            .hits
+            .iter()
+            .map(|hit| hit.position)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(search("Foo foo foo! bar"), expected);
+    let phrases = search("foo-bar bar-foo");
+    assert_eq!(
+        phrases
+            .hits
+            .iter()
+            .map(|hit| hit.position)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    assert_eq!(search("foo-bar FOO.Bar! bar-foo"), phrases);
+}
+
+#[test]
 fn active_revision_follows_latest_ready_submission_not_completion_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
