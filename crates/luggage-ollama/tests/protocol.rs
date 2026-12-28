@@ -1,7 +1,10 @@
-use std::{net::TcpListener, thread};
+use std::{io::Write, net::TcpListener, sync::mpsc, thread, time::Duration};
 
 use luggage_application::{EmbedError, Embedder};
-use luggage_contracts::{embedder_contract, http::serve_once};
+use luggage_contracts::{
+    embedder_contract,
+    http::{serve_once, serve_raw_once},
+};
 use luggage_ollama::{Ollama, model};
 use serde_json::{Value, json};
 
@@ -23,6 +26,56 @@ fn accepts_escaped_unrelated_tag_fields() {
         });
         assert_eq!(adapter.embed(&["text"]).unwrap()[0][0], 0.1);
     });
+}
+
+#[test]
+fn model_matches_adr_0032() {
+    let model = model();
+    assert_eq!(model.name(), "qwen3-embedding:4b");
+    assert_eq!(
+        model.digest(),
+        "sha256:df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907"
+    );
+    assert_eq!(model.dimensions(), 2560);
+    assert_eq!(model.document_prefix(), "");
+    assert_eq!(
+        model.query_prefix(),
+        "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery:"
+    );
+}
+
+#[test]
+fn maps_tag_reply_transport_errors() {
+    for (reply, expected) in [
+        (None, EmbedError::Timeout),
+        (
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n"),
+            EmbedError::ReplyTooLarge,
+        ),
+        (
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{"),
+            EmbedError::ReplyTruncated,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        thread::scope(|scope| {
+            let (release, held) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                serve_raw_once(&listener, |request, mut socket| {
+                    assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+                    if let Some(reply) = reply {
+                        socket.write_all(reply.as_bytes()).unwrap();
+                    } else {
+                        let _ = held.recv_timeout(Duration::from_secs(5));
+                    }
+                });
+            });
+            let result = adapter.embed(&["text"]);
+            drop(release);
+            assert_eq!(result, Err(expected));
+        });
+    }
 }
 
 #[test]

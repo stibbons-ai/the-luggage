@@ -22,6 +22,10 @@ pub fn loopback_url(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
+pub fn loopback_origin(value: &str) -> Option<Url> {
+    loopback_url(value).filter(|url| url.path() == "/" && url.query().is_none())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpError {
     Url,
@@ -52,7 +56,7 @@ impl Reply {
 impl LocalHttp {
     /// Construction, requests and final drop must all run outside an async executor.
     pub fn new(url: &str) -> Result<Self, HttpError> {
-        let origin = loopback_url(url).ok_or(HttpError::Url)?;
+        let origin = loopback_origin(url).ok_or(HttpError::Url)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

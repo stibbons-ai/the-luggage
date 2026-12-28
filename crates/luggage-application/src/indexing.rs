@@ -123,6 +123,7 @@ impl<'a> Indexing<'a> {
         mut cursor: IndexCursor,
     ) -> Result<(Vec<Chunk>, IndexBatch), IndexError> {
         let mut chunks = Vec::new();
+        let mut batch_tokens = 0;
         for _ in 0..MAX_INDEX_BATCH {
             let Some(memory) = self
                 .store
@@ -163,9 +164,13 @@ impl<'a> Indexing<'a> {
                 } else {
                     input.push('\n');
                 }
-                let (length, input) = self
+                let (length, input, tokens) = self
                     .fit(input, text, memory.end_of_memory)
                     .map_err(IndexError::Embed)?;
+                batch_tokens += tokens;
+                if batch_tokens > MAX_EMBEDDING_TOKENS {
+                    return Ok((chunks, IndexBatch::More(cursor)));
+                }
                 let end = start + length;
                 let payload = PointPayload {
                     key: memory.key,
@@ -195,7 +200,7 @@ impl<'a> Indexing<'a> {
         mut input: String,
         text: &str,
         end_of_memory: bool,
-    ) -> Result<(usize, String), EmbedError> {
+    ) -> Result<(usize, String, usize), EmbedError> {
         let context = input.len();
         let count = |input: &mut String, length| {
             input.truncate(context);
@@ -221,13 +226,14 @@ impl<'a> Indexing<'a> {
             && let Some(boundary) = natural_boundary(&text[..end])
             && boundary < end
         {
-            if (tokens.div_ceil(2)..=MAX_EMBEDDING_TOKENS).contains(&count(&mut input, boundary)?) {
-                return Ok((boundary, input));
+            let boundary_tokens = count(&mut input, boundary)?;
+            if (tokens.div_ceil(2)..=MAX_EMBEDDING_TOKENS).contains(&boundary_tokens) {
+                return Ok((boundary, input, boundary_tokens));
             }
             input.truncate(context);
             input.push_str(&text[..end]);
         }
-        Ok((end, input))
+        Ok((end, input, tokens))
     }
 }
 

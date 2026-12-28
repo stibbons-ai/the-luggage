@@ -4,8 +4,9 @@ use std::{
 };
 
 use luggage_application::{
-    EmbedError, Embedder, IndexBatch, IndexCursor, Indexing, Point, PointId, SemanticMemory,
-    SemanticStore, SemanticStoreError, VectorError, VectorReadError, VectorStore,
+    EmbedError, Embedder, IndexBatch, IndexCursor, IndexError, Indexing, MAX_EMBEDDING_TOKENS,
+    Point, PointId, SemanticMemory, SemanticStore, SemanticStoreError, VectorError,
+    VectorReadError, VectorStore,
 };
 use luggage_domain::{ContentHash, EffectStatus, EmbeddingModel, RevisionId, SourceKey};
 
@@ -43,10 +44,51 @@ impl SemanticStore for Store {
     }
 }
 
+struct Sections<'a> {
+    text: &'a [&'a str],
+    hash: u8,
+    stop: usize,
+}
+
+impl SemanticStore for Sections<'_> {
+    fn pending_memory(
+        &self,
+        _: RevisionId,
+        position: u64,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<SemanticMemory>, SemanticStoreError> {
+        let position = position as usize;
+        Ok(self.text[..self.stop].get(position).map(|text| {
+            let end = text.floor_char_boundary((offset + max_bytes).min(text.len()));
+            SemanticMemory {
+                key: SourceKey::new("note".into()).unwrap(),
+                hash: ContentHash::new([self.hash; 32]),
+                heading: None,
+                text: text[offset..end].to_owned(),
+                end_of_memory: end == text.len(),
+            }
+        }))
+    }
+
+    fn mark_semantic_ready(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+        Ok(())
+    }
+
+    fn mark_semantic_failed(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+        Ok(())
+    }
+
+    fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {
+        Ok(true)
+    }
+}
+
 struct Embed {
     limit: Cell<usize>,
     calls: Cell<usize>,
     inputs: RefCell<Vec<String>>,
+    batch_limit: Option<usize>,
 }
 impl Embedder for Embed {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
@@ -56,6 +98,12 @@ impl Embedder for Embed {
         self.calls.set(self.calls.get() + 1);
         if inputs.iter().any(|input| input.len() > self.limit.get()) {
             return Err(EmbedError::ContextLimit);
+        }
+        if self
+            .batch_limit
+            .is_some_and(|limit| inputs.iter().map(|input| input.len()).sum::<usize>() > limit)
+        {
+            return Err(EmbedError::Timeout);
         }
         self.inputs
             .borrow_mut()
@@ -104,13 +152,12 @@ fn model() -> EmbeddingModel<'static> {
 
 #[test]
 fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
-    use luggage_application::IndexError;
-
     let store = Store("Grüße aus Köln.\n\n".repeat(2500));
     let embed = Embed {
         limit: Cell::new(600),
         calls: Cell::new(0),
         inputs: RefCell::default(),
+        batch_limit: None,
     };
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
@@ -128,7 +175,7 @@ fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
         Err(IndexError::Upsert(VectorError::Timeout))
     ));
     let saved = points.written.borrow().clone();
-    assert_eq!(saved.len(), 16);
+    assert_eq!(saved.len(), 1);
     embed.limit.set(4096);
     let calls = embed.calls.get();
     let IndexBatch::More(mut cursor) = indexing
@@ -165,6 +212,7 @@ fn long_utf8_line_advances_in_bounded_windows_without_losing_text() {
         limit: Cell::new(2048),
         calls: Cell::new(0),
         inputs: RefCell::default(),
+        batch_limit: None,
     };
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
@@ -366,6 +414,7 @@ fn lost_ack_is_reconciled_without_a_second_embedding_or_upsert() {
         limit: Cell::new(4096),
         calls: Cell::new(0),
         inputs: RefCell::default(),
+        batch_limit: None,
     };
     let points = Points::default();
     points.lost_ack.set(true);
@@ -409,14 +458,14 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
             limit: Cell::new(2048),
             calls: Cell::new(0),
             inputs: RefCell::default(),
+            batch_limit: None,
         };
         let points = Points::default();
-        assert_eq!(
-            Indexing::new(&store, &embed, &points, model())
-                .index_batch(revision, IndexCursor::default())
-                .unwrap(),
-            IndexBatch::Done
-        );
+        let indexing = Indexing::new(&store, &embed, &points, model());
+        let mut cursor = IndexCursor::default();
+        while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+            cursor = next;
+        }
         let points = points.written.borrow();
         assert_eq!(points[0].1, first_end);
         let inputs = embed.inputs.borrow();
@@ -439,6 +488,7 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
         limit: Cell::new(2048),
         calls: Cell::new(0),
         inputs: RefCell::default(),
+        batch_limit: None,
     };
     let points = Points::default();
     assert_eq!(
@@ -450,6 +500,137 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
     assert_eq!(embed.inputs.borrow().len(), 1);
     let points = points.written.borrow();
     assert_eq!((points[0].0, points[0].1), (8192, 8196));
+}
+
+#[test]
+fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
+    let full = "x".repeat(MAX_EMBEDDING_TOKENS - "note\n\n".len());
+    let text = [full.as_str(), &full, &full, "short A", "short B"];
+    let store = Sections {
+        text: &text,
+        hash: 1,
+        stop: text.len(),
+    };
+    let embed = Embed {
+        limit: Cell::new(MAX_EMBEDDING_TOKENS),
+        calls: Cell::new(0),
+        inputs: RefCell::default(),
+        batch_limit: Some(MAX_EMBEDDING_TOKENS),
+    };
+    let points = Points::default();
+    let revision = RevisionId::new(1).unwrap();
+    let indexing = Indexing::new(&store, &embed, &points, model());
+    let mut cursor = IndexCursor::default();
+    for position in 1..=3 {
+        let next = IndexCursor {
+            position,
+            offset: 0,
+        };
+        assert_eq!(
+            indexing.index_batch(revision, cursor).unwrap(),
+            IndexBatch::More(next)
+        );
+        cursor = next;
+    }
+    assert_eq!(
+        indexing.index_batch(revision, cursor).unwrap(),
+        IndexBatch::Done
+    );
+    assert_eq!(embed.calls.get(), 4);
+    assert_eq!(
+        *embed.inputs.borrow(),
+        text.map(|section| format!("note\n\n{section}"))
+    );
+    assert_eq!(points.written.borrow().len(), text.len());
+
+    let singles = Points::default();
+    for position in 0..text.len() {
+        let single = Sections {
+            stop: position + 1,
+            ..store
+        };
+        assert_eq!(
+            Indexing::new(&single, &embed, &singles, model())
+                .index_batch(
+                    revision,
+                    IndexCursor {
+                        position: position as u64,
+                        offset: 0
+                    }
+                )
+                .unwrap(),
+            IndexBatch::Done
+        );
+    }
+    assert_eq!(*points.written.borrow(), *singles.written.borrow());
+}
+
+#[test]
+fn equal_text_in_different_revisions_and_positions_has_distinct_points() {
+    let embed = Embed {
+        limit: Cell::new(MAX_EMBEDDING_TOKENS),
+        calls: Cell::new(0),
+        inputs: RefCell::default(),
+        batch_limit: None,
+    };
+    let points = Points::default();
+    for hash in [1, 2] {
+        let store = Sections {
+            text: &["same", "same"],
+            hash,
+            stop: 2,
+        };
+        assert_eq!(
+            Indexing::new(&store, &embed, &points, model())
+                .index_batch(
+                    RevisionId::new(i64::from(hash)).unwrap(),
+                    IndexCursor::default()
+                )
+                .unwrap(),
+            IndexBatch::Done
+        );
+    }
+    let ids: BTreeSet<_> = points
+        .written
+        .borrow()
+        .iter()
+        .map(|point| point.2)
+        .collect();
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
+fn partial_batch_replays_only_the_missing_input_and_point() {
+    let store = Sections {
+        text: &["first", "missing", "last"],
+        hash: 1,
+        stop: 3,
+    };
+    let embed = Embed {
+        limit: Cell::new(MAX_EMBEDDING_TOKENS),
+        calls: Cell::new(0),
+        inputs: RefCell::default(),
+        batch_limit: None,
+    };
+    let points = Points::default();
+    let indexing = Indexing::new(&store, &embed, &points, model());
+    let revision = RevisionId::new(1).unwrap();
+    let run = || {
+        indexing
+            .index_batch(revision, IndexCursor::default())
+            .unwrap()
+    };
+    assert_eq!(run(), IndexBatch::Done);
+    assert_eq!(embed.calls.get(), 1);
+    let mut expected = points.written.borrow().clone();
+    assert_eq!(expected.len(), 3);
+    points.written.borrow_mut().remove(1);
+    let lost = expected.remove(1);
+    expected.push(lost);
+    embed.inputs.borrow_mut().clear();
+    assert_eq!(run(), IndexBatch::Done);
+    assert_eq!(*embed.inputs.borrow(), ["note\n\nmissing"]);
+    assert_eq!(*points.written.borrow(), expected);
 }
 
 #[test]

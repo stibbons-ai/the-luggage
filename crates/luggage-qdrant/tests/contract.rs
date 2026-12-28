@@ -1,6 +1,7 @@
 use std::{
+    io::Write,
     net::TcpListener,
-    sync::Barrier,
+    sync::{Barrier, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -8,8 +9,11 @@ use std::{
 use luggage_application::{
     Point, PointId, PointPayload, VaultId, VectorError, VectorReadError, VectorStore,
 };
-use luggage_contracts::{http::serve_once, vector_store_contract};
-use luggage_domain::{ContentHash, SourceKey};
+use luggage_contracts::{
+    http::{serve_once, serve_raw_once},
+    vector_store_contract,
+};
+use luggage_domain::{ContentHash, DomainError, EffectStatus, SourceKey};
 use luggage_local_http::{LocalHttp, Method};
 use luggage_qdrant::Qdrant;
 use serde_json::{Value, json};
@@ -101,6 +105,66 @@ fn real_qdrant_contract() {
         Qdrant::new(&url, vault, 3).unwrap().missing(&[]),
         Err(VectorError::CollectionMismatch.into())
     );
+}
+
+#[test]
+fn maps_upsert_reply_transport_errors_to_unknown_effect() {
+    let point = Point {
+        id: PointId::parse("00000000-0000-8000-8000-000000000001").unwrap(),
+        payload: PointPayload {
+            key: SourceKey::new("notes".into()).unwrap(),
+            hash: ContentHash::new([0xab; 32]),
+            position: 0,
+            start: 0,
+            end: 4,
+        },
+        vector: vec![1.0, 0.0],
+    };
+    for (reply, expected) in [
+        (None, VectorError::Timeout),
+        (
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n"),
+            VectorError::ReplyTooLarge,
+        ),
+        (
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{"),
+            VectorError::ReplyTruncated,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let vault = VaultId::random();
+        let adapter = Qdrant::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            vault,
+            2,
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let (release, held) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                serve_raw_once(&listener, |request, mut socket| {
+                    assert_eq!(
+                        request.line.trim_end(),
+                        format!(
+                            "PUT /collections/luggage-{vault}/points?wait=true&timeout=2 HTTP/1.1"
+                        )
+                    );
+                    if let Some(reply) = reply {
+                        socket.write_all(reply.as_bytes()).unwrap();
+                    } else {
+                        let _ = held.recv_timeout(Duration::from_secs(5));
+                    }
+                });
+            });
+            let result = adapter.upsert(std::slice::from_ref(&point));
+            drop(release);
+            assert_eq!(result, Err(expected));
+            assert_eq!(
+                DomainError::from(result.unwrap_err()).effect,
+                EffectStatus::Unknown
+            );
+        });
+    }
 }
 
 #[test]

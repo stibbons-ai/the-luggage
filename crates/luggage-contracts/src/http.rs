@@ -12,10 +12,17 @@ pub struct Request {
 
 /// One request per connection. The test owns the joined server thread.
 pub fn serve_once(listener: &TcpListener, response: impl FnOnce(Request) -> (u16, String)) {
+    serve_raw_once(listener, |request, mut socket| {
+        let (status, body) = response(request);
+        write!(socket, "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    });
+}
+
+pub fn serve_raw_once(listener: &TcpListener, response: impl FnOnce(Request, TcpStream)) {
     const TIMEOUT: Duration = Duration::from_secs(3);
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + TIMEOUT;
-    let mut socket = loop {
+    let socket = loop {
         match listener.accept() {
             Ok((socket, _)) => break socket,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -31,9 +38,7 @@ pub fn serve_once(listener: &TcpListener, response: impl FnOnce(Request) -> (u16
     socket.set_nonblocking(false).unwrap();
     socket.set_read_timeout(Some(TIMEOUT)).unwrap();
     socket.set_write_timeout(Some(TIMEOUT)).unwrap();
-    let request = read_request(&socket);
-    let (status, body) = response(request);
-    write!(socket, "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    response(read_request(&socket), socket);
 }
 
 fn read_request(socket: &TcpStream) -> Request {

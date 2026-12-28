@@ -497,7 +497,11 @@ fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
         let _qdrant = qdrant(index, points.clone());
         let fixture = fixture_for(embeddings, index);
         let mut server = fixture.start();
-        let old = submit(&server, "old", &[("a", "one"), ("b", "two")]);
+        let old = submit(
+            &server,
+            "old",
+            &["a", "b", "e", "f", "g", "h", "i", "j"].map(|key| (key, "old note")),
+        );
         let mut held = Vec::new();
         let mut entered = |wait| {
             if stall_embeddings {
@@ -518,9 +522,22 @@ fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
             first_ids.iter().all(|id| !second_ids.contains(id)),
             "{first_ids:?} {second_ids:?}"
         );
+        let no_third = Duration::from_millis(200);
+        let third = if stall_embeddings {
+            embeds.recv_timeout(no_third).map(|_| ())
+        } else {
+            upserts.recv_timeout(no_third).map(|_| ())
+        };
+        assert_eq!(third, Err(mpsc::RecvTimeoutError::Timeout));
         let next = submit(&server, "next", &[("c", "fresh needle"), ("d", "fourth")]);
         assert_eq!(server.ready(&next)["state"], "accepted");
         assert_lexical(&server, "needle", "fresh needle");
+        let third = if stall_embeddings {
+            embeds.try_recv().map(|_| ())
+        } else {
+            upserts.try_recv().map(|_| ())
+        };
+        assert_eq!(third, Err(mpsc::TryRecvError::Empty));
         assert_eq!(status(&server, &old)["semantic"], "pending");
         let start = Instant::now();
         server.terminate();

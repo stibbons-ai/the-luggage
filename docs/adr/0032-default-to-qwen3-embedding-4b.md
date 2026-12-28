@@ -1,5 +1,7 @@
 # Default to Qwen3-Embedding-4B
 
+Status: Amended by [ADR 0035](0035-confirm-semantic-indexing-before-success.md).
+
 Use Ollama `qwen3-embedding:4b` (`Q4_K_M`, digest `sha256:df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907`) with 2,560 dimensions for new V1 vaults. Pin the digest, dimensions and both prefixes as part of the vault's embedding configuration. [ADR 0013](0013-use-ollama-without-model-switching-in-v1.md) rules out switching models within an existing vault in V1.
 
 The document prefix is empty. The query prefix is `Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery:` (`\n` is one newline; append the query immediately after the colon). Keep the instructions fixed for the same embedding configuration.

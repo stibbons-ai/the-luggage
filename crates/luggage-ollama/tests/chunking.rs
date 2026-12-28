@@ -20,12 +20,14 @@ impl Embedder for RecordingEmbedder {
     }
 
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let mut batch_tokens = 0;
         for input in inputs {
-            assert!(self.count_tokens(input)? <= MAX_EMBEDDING_TOKENS);
+            batch_tokens += self.count_tokens(input)?;
             self.content
                 .borrow_mut()
                 .push_str(input.strip_prefix(&self.context).unwrap());
         }
+        assert!(batch_tokens <= MAX_EMBEDDING_TOKENS);
         Ok(vec![vec![0.1; model().dimensions() as usize]; inputs.len()])
     }
 }
@@ -49,22 +51,18 @@ fn real_tokenizer_preserves_unbroken_unicode_and_code() {
     let vectors = FakeVectorStore::default();
     let indexing = Indexing::new(&memories, &embedder, &vectors, model());
     let mut cursor = IndexCursor::default();
-    for _ in 0..200 {
-        match indexing.index_batch(revision, cursor).unwrap() {
-            IndexBatch::More(next) => cursor = next,
-            IndexBatch::Done => {
-                let content = embedder.content.into_inner();
-                assert!(
-                    content
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .eq(text.chars().filter(|c| !c.is_whitespace()))
-                );
-                return;
-            }
-        }
+    while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+        assert_eq!(next.position, 0);
+        assert!(next.offset > cursor.offset && next.offset <= text.len());
+        cursor = next;
     }
-    panic!("indexing did not finish in 200 batches");
+    let content = embedder.content.into_inner();
+    assert!(
+        content
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(text.chars().filter(|c| !c.is_whitespace()))
+    );
 }
 
 #[test]

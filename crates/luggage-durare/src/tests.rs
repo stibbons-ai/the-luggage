@@ -88,73 +88,88 @@ async fn revision_fails_on_eight_consecutive_refusals() {
         }
     }
 
-    for (interrupted, last_refusal, expected, expected_attempts) in [
-        (false, None, SemanticState::Ready, 8),
+    let mut interrupted = vec![EmbedError::InputRefused; 8];
+    interrupted.insert(4, EmbedError::Connect);
+    let mut context_limit = vec![EmbedError::InputRefused; 7];
+    context_limit.push(EmbedError::ContextLimit);
+    let mut cases = tokio::task::JoinSet::new();
+    for (script, permanent) in [
+        (vec![EmbedError::InputRefused; 7], None),
+        (interrupted, None),
+        (context_limit, Some("embedding_context_limit")),
         (
-            true,
-            Some(EmbedError::ContextLimit),
-            SemanticState::Ready,
-            10,
+            vec![EmbedError::InputRefused; 8],
+            Some("embedding_input_refused"),
         ),
-        (
-            false,
-            Some(EmbedError::ContextLimit),
-            SemanticState::Failed,
-            8,
-        ),
+        (vec![EmbedError::ModelMissing; 8], None),
+        (vec![EmbedError::ModelDigest; 8], None),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, _) = SqliteStore::open(
-            &dir.path().join("vault"),
-            VaultName::new("work".into()).unwrap(),
-            luggage_contracts::model(),
-        )
-        .unwrap();
-        let store = Arc::new(store);
-        let mut script = VecDeque::from([EmbedError::InputRefused; 7]);
-        if interrupted {
-            script.insert(4, EmbedError::Connect);
-        }
-        script.extend(last_refusal);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let peers = Arc::new(SemanticPeers::new(
-            Script(attempts.clone(), Mutex::new(script)),
-            FakeVectorStore::default(),
-            luggage_contracts::model(),
-        ));
-        let workflows = Workflows::launch(
-            location(&store),
-            store.clone(),
-            Markdown,
-            &peers,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        let job = Ingestion::new(store.clone(), workflows.start_port())
-            .submit(
-                RequestId::new("refusal-streak".into()).unwrap(),
-                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        cases.spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, _) = SqliteStore::open(
+                &dir.path().join("vault"),
+                VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model(),
             )
-            .unwrap()
-            .job_id;
-        let actual = timeout(Duration::from_secs(30), async {
-            loop {
-                let state = store.job(&job).unwrap().semantic();
-                if state != SemanticState::Pending {
-                    break state;
+            .unwrap();
+            let store = Arc::new(store);
+            let expected = if permanent.is_some() {
+                SemanticState::Failed
+            } else {
+                SemanticState::Ready
+            };
+            let expected_attempts = script.len() + usize::from(permanent.is_none());
+            let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let peers = Arc::new(SemanticPeers::new(
+                Script(attempts.clone(), Mutex::new(script.into())),
+                FakeVectorStore::default(),
+                luggage_contracts::model(),
+            ));
+            let workflows = Workflows::launch(
+                location(&store),
+                store.clone(),
+                Markdown,
+                &peers,
+                CancellationToken::new(),
+                move |error| send.send((error.cause, error.retryability)).unwrap(),
+            )
+            .await
+            .unwrap();
+            let job = Ingestion::new(store.clone(), workflows.start_port())
+                .submit(
+                    RequestId::new("refusal-streak".into()).unwrap(),
+                    vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+                )
+                .unwrap()
+                .job_id;
+            let actual = timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = store.job(&job).unwrap().semantic();
+                    if state != SemanticState::Pending {
+                        break state;
+                    }
+                    sleep(Duration::from_millis(20)).await;
                 }
-                sleep(Duration::from_millis(20)).await;
+            })
+            .await
+            .unwrap();
+            workflows.shutdown().await;
+            assert_eq!(
+                (actual, attempts.load(Ordering::Relaxed)),
+                (expected, expected_attempts)
+            );
+            let mut failures = Vec::new();
+            while let Ok((cause, retryability)) = seen.try_recv() {
+                if retryability == luggage_domain::Retryability::Permanent {
+                    failures.push(cause);
+                }
             }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            (actual, attempts.load(Ordering::Relaxed)),
-            (expected, expected_attempts)
-        );
-        workflows.shutdown().await;
+            assert_eq!(failures, permanent.into_iter().collect::<Vec<_>>());
+        });
+    }
+    while let Some(result) = cases.join_next().await {
+        result.unwrap();
     }
 }
 

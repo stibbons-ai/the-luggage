@@ -110,11 +110,11 @@ impl ServerConfig {
             token,
             vault: name,
             vault_path: vault.path,
-            ollama_url: luggage_local_http::loopback_url(
+            ollama_url: luggage_local_http::loopback_origin(
                 file.ollama_url.as_deref().unwrap_or(DEFAULT_OLLAMA),
             )
             .ok_or_else(|| config_error("serve", "invalid_ollama_url"))?,
-            qdrant_url: luggage_local_http::loopback_url(
+            qdrant_url: luggage_local_http::loopback_origin(
                 file.qdrant_url.as_deref().unwrap_or(DEFAULT_QDRANT),
             )
             .ok_or_else(|| config_error("serve", "invalid_qdrant_url"))?,
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(config.qdrant_url.as_str(), "http://127.0.0.1:6333/");
         assert_eq!(config.token, "secret-file-value");
         let explicit = parse(&format!(
-            "{token_file}ollama_url='http://localhost:49152'\nqdrant_url='http://[::1]:49153'"
+            "{token_file}ollama_url='http://localhost:49152/'\nqdrant_url='http://[::1]:49153/'"
         ))
         .ok()
         .unwrap();
@@ -257,6 +257,22 @@ mod tests {
             ),
             (
                 format!("{token}\nqdrant_url='http://private-remote.example:6333'\n{vault}"),
+                "invalid_qdrant_url",
+            ),
+            (
+                format!("{token}\nollama_url='http://localhost:49152/private-path'\n{vault}"),
+                "invalid_ollama_url",
+            ),
+            (
+                format!("{token}\nollama_url='http://localhost:49152/?private-query'\n{vault}"),
+                "invalid_ollama_url",
+            ),
+            (
+                format!("{token}\nqdrant_url='http://[::1]:49153/private-path'\n{vault}"),
+                "invalid_qdrant_url",
+            ),
+            (
+                format!("{token}\nqdrant_url='http://[::1]:49153/?private-query'\n{vault}"),
                 "invalid_qdrant_url",
             ),
             (

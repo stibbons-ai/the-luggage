@@ -17,7 +17,13 @@ use super::{
     Log, REVISIONS, SEMANTIC, SemanticPeers, failed, next_delay, revision_options, semantic_options,
 };
 
-type SemanticDiagnostics = BTreeSet<(&'static str, &'static str, &'static str, Option<i32>)>;
+type SemanticDiagnostics = BTreeSet<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<i32>,
+)>;
 const MAX_CONSECUTIVE_REFUSALS: u8 = 8;
 
 pub(super) struct Work<S, E> {
@@ -157,7 +163,9 @@ where
                         Ok(IndexBatch::More(next)) => cursor = next,
                         Ok(IndexBatch::Done) => break false,
                         Err(error) => {
-                            self.log_semantic(id, &mut seen, error.into());
+                            let mut error = DomainError::from(error);
+                            error.retryability = Retryability::Permanent;
+                            self.log_semantic(id, &mut seen, error);
                             break true;
                         }
                     }
@@ -225,6 +233,7 @@ where
             error.operation,
             error.cause,
             error.effect.as_str(),
+            error.retryability.as_str(),
             error.diagnostic_code,
         )) {
             (self.log)(&error);
