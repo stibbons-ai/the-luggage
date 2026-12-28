@@ -34,6 +34,7 @@ enum Fault {
     Committed,
     ExtractionHold,
     ExtractionCommitted,
+    SearchHold,
     EngineDiagnostic,
     Startup,
     Reconcile,
@@ -130,6 +131,9 @@ impl ExtractionStore for FaultStore {
 
 impl SearchStore for FaultStore {
     fn search(&self, query: &SearchQuery) -> Result<SearchResult, StoreError> {
+        if matches!(self.1, Fault::SearchHold) {
+            hold("test_search_entered");
+        }
         self.0.search(query)
     }
 }
@@ -355,6 +359,30 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
     for absent in ["request_id", "job_id", "job_id_sha256"] {
         assert!(failures[0].get(absent).is_none(), "{stderr}");
     }
+}
+
+#[test]
+fn held_search_leaves_status_and_ingestion_responsive() {
+    let case = "server::host_tests::held_search_leaves_status_and_ingestion_responsive";
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(case, &dir.path().join("vault"), Fault::SearchHold) else {
+        return;
+    };
+    let accepted = receipt(host.submit("seed"));
+    let job = &accepted["job_id"];
+    let search = host.tool(
+        "luggage_search",
+        json!({"query": "original", "mode": "lexical"}),
+    );
+    host.event("test_search_entered");
+    assert_eq!(
+        receipt(host.tool("luggage_job", json!({"job_id": job})))["state"],
+        "accepted"
+    );
+    assert_eq!(receipt(host.submit("overlap"))["state"], "accepted");
+    host.release();
+    assert!(receipt(search)["hits"].is_array());
+    host.terminate(Duration::from_secs(3));
 }
 
 #[test]
