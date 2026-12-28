@@ -7,6 +7,119 @@ use luggage_domain::{
 };
 use luggage_sqlite::SqliteStore;
 
+fn submit_revision(store: &SqliteStore, id: &str, hash: u8) -> (JobId, luggage_domain::RevisionId) {
+    let job = JobId::new(id.into()).unwrap();
+    store
+        .submit(
+            &RequestId::new(id.into()).unwrap(),
+            &job,
+            &[PreparedSource {
+                key: SourceKey::new("sample".into()).unwrap(),
+                hash: ContentHash::new([hash; 32]),
+                content: vec![],
+            }],
+        )
+        .unwrap();
+    let revision = store.job_revisions(&job).unwrap()[0];
+    (job, revision)
+}
+
+#[test]
+fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revision() {
+    use luggage_domain::{DomainError, EffectStatus};
+    for (setup, effect) in [
+        ("CREATE TRIGGER fault BEFORE INSERT ON memories WHEN NEW.position=1
+          BEGIN SELECT RAISE(ABORT, 'second memory'); END;", EffectStatus::NotApplied),
+        ("CREATE TRIGGER fault BEFORE UPDATE OF active_revision_id ON sources
+          BEGIN SELECT RAISE(ABORT, 'active pointer'); END;", EffectStatus::NotApplied),
+        ("CREATE TABLE deferred (source_id INTEGER REFERENCES sources(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER fault AFTER UPDATE OF active_revision_id ON sources
+          BEGIN INSERT INTO deferred VALUES (-1); END;", EffectStatus::Unknown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+        let (_, old) = submit_revision(&store, "old", 1);
+        store.complete_revision(old, &[Memory {text: "needle old", heading: None}]).unwrap();
+        let (job, next) = submit_revision(&store, "new", 2);
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, memory_fts, instance);").unwrap();
+        db.execute_batch(setup).unwrap();
+        let memories = [
+            Memory {text: "needle alpha", heading: None},
+            Memory {text: "needle beta", heading: Some("beta".into())},
+        ];
+        let error = DomainError::from(store.complete_revision(next, &memories).unwrap_err());
+        assert_eq!((error.operation, error.cause, error.effect), ("extract", "storage_constraint", effect));
+        assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+        let query = SearchQuery::new("needle".into()).unwrap();
+        let before = store.search(&query).unwrap().hits;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].excerpt, "needle old");
+        let rows: i64 = db.query_row(
+            "SELECT count(*) FROM memories WHERE revision_id=?1",
+            [next.get()], |row| row.get(0),
+        ).unwrap();
+        let indexed: i64 = db.query_row(
+            "SELECT count(*) FROM tokens WHERE term IN ('alpha', 'beta')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!((rows, indexed), (0, 0), "{setup}");
+        db.execute_batch("DROP TRIGGER fault").unwrap();
+        store.complete_revision(next, &memories).unwrap();
+        assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Ready);
+        let mut hits = store.search(&query).unwrap().hits;
+        hits.sort_unstable_by_key(|hit| hit.position);
+        assert_eq!(
+            hits.iter().map(|hit| (hit.position, hit.heading.as_deref(), hit.excerpt.as_str())).collect::<Vec<_>>(),
+            [(0, None, "needle alpha"), (1, Some("beta"), "needle beta")]
+        );
+    }
+}
+
+#[test]
+fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let open = || {
+        SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
+            .unwrap()
+            .0
+    };
+    let store = open();
+    let (_, revision) = submit_revision(&store, "rank", 1);
+    let mut memories = (0..12)
+        .map(|_| Memory {
+            text: "needle ordinary",
+            heading: None,
+        })
+        .collect::<Vec<_>>();
+    memories[10].text = "needle needle needle";
+    memories[11].text = "needle with plenty of filler to rank behind every other result";
+    store.complete_revision(revision, &memories).unwrap();
+    let query = SearchQuery::new("needle".into()).unwrap();
+    let positions = |store: &SqliteStore| {
+        store
+            .search(&query)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.position)
+            .collect::<Vec<_>>()
+    };
+    let expected = [10, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(positions(&store), expected);
+    drop(store);
+    let store = open();
+    assert_eq!(positions(&store), expected);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM memories WHERE position=11", [])
+        .unwrap();
+    let error = luggage_domain::DomainError::from(store.search(&query).unwrap_err());
+    assert_eq!(error.cause, "storage_corrupt");
+}
+
 #[test]
 fn active_revision_follows_latest_ready_submission_not_completion_order() {
     let dir = tempfile::tempdir().unwrap();
