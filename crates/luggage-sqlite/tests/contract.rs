@@ -1,7 +1,9 @@
 use std::{fs, path::Path, sync::Barrier, thread, time::SystemTime};
 
 use luggage_application::{Ingestion, IngestionStore, WorkflowStart};
-use luggage_domain::{AcceptedJob, EffectStatus, JobId, RequestId, SourceKey, VaultName};
+use luggage_domain::{
+    AcceptedJob, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SourceKey, VaultName,
+};
 use luggage_sqlite::SqliteStore;
 use rusqlite::Connection;
 
@@ -13,6 +15,62 @@ fn open(path: &Path) -> SqliteStore {
     SqliteStore::open(path, VaultName::new("work".into()).unwrap())
         .unwrap()
         .0
+}
+
+#[test]
+fn server_lock_is_exclusive_through_a_symlink_and_released_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let alias = dir.path().join("alias");
+    let mut first = open(&path);
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(!dir.path().join("vault.lock").exists());
+    first.lock().unwrap();
+    for path in [&path, &alias] {
+        let error = open(path).lock().unwrap_err();
+        assert_eq!(
+            (
+                error.code,
+                error.operation,
+                error.cause,
+                error.retryability,
+                error.effect
+            ),
+            (
+                ErrorCode::StorageFailed,
+                "open_vault",
+                "vault_in_use",
+                Retryability::Retryable,
+                EffectStatus::NotApplied
+            ),
+        );
+    }
+    drop(first);
+    open(&alias).lock().unwrap();
+}
+
+#[test]
+fn server_lock_file_error_is_not_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir.path().join("vault"));
+    fs::create_dir(dir.path().join("vault.lock")).unwrap();
+    let error = store.lock().unwrap_err();
+    assert_eq!(
+        (
+            error.code,
+            error.operation,
+            error.cause,
+            error.retryability,
+            error.effect
+        ),
+        (
+            ErrorCode::StorageFailed,
+            "open_vault",
+            "vault_file_io",
+            Retryability::Permanent,
+            EffectStatus::NotApplied
+        ),
+    );
 }
 
 fn submit<S: IngestionStore>(

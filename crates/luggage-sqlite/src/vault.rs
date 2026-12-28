@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -272,6 +272,29 @@ fn startup_error(cause: &'static str) -> DomainError {
         Retryability::Permanent,
         EffectStatus::NotApplied,
     )
+}
+
+pub(super) fn lock(path: &Path) -> Result<File, DomainError> {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    // Closing a separate descriptor for the database itself can drop SQLite's POSIX locks.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .map_err(file_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(DomainError::new(
+            ErrorCode::StorageFailed,
+            "open_vault",
+            "vault_in_use",
+            Retryability::Retryable,
+            EffectStatus::NotApplied,
+        )),
+        Err(TryLockError::Error(error)) => Err(file_error(error)),
+    }
 }
 
 fn file_error(error: io::Error) -> DomainError {

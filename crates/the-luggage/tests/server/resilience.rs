@@ -70,6 +70,94 @@ fn lose_committed_response(server: &Server, request: &str) {
     assert_eq!(status(&mut stream), 200);
 }
 
+fn assert_start_refused(fixture: &Fixture, error: Value) {
+    let output = run::output(&mut fixture.command());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let logs = stderr.lines().map(str::to_owned).collect::<Vec<_>>();
+    super::support::assert_attributed(&logs, &[error]);
+    assert!(!stderr.contains("server_ready"), "{stderr}");
+}
+
+#[test]
+fn second_server_cannot_take_live_vault_work() {
+    fn listen(fixture: &Fixture, address: SocketAddr) {
+        let config = fixture.path().join("server.toml");
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("127.0.0.1:0", &address.to_string());
+        fs::write(config, text).unwrap();
+    }
+
+    let fixture = Fixture::new();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    listen(&fixture, port.local_addr().unwrap());
+    drop(port);
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    // Hold starts rather than rely on a backlog that might drain before the refusals.
+    db.execute_batch(
+        "CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+         BEGIN SELECT RAISE(ABORT, 'hold start'); END;",
+    )
+    .unwrap();
+
+    let submit = |id| {
+        let reply = server.tool("luggage_ingest", input(id));
+        let job = &reply["result"]["structuredContent"];
+        assert_eq!(job["state"], "accepted", "{reply}");
+        job["job_id"].as_str().unwrap().to_owned()
+    };
+    let backlog = submit("backlog");
+    let other = Fixture::new();
+    let text = fs::read_to_string(fixture.path().join("server.toml"))
+        .unwrap()
+        .replace(&server.address.to_string(), "127.0.0.1:0");
+    fs::write(other.path().join("server.toml"), text).unwrap();
+    for contender in [&fixture, &other] {
+        assert_start_refused(
+            contender,
+            json!({
+                "code": "storage_failed", "operation": "open_vault", "cause": "vault_in_use",
+                "retryability": "retryable", "effect": "not_applied",
+            }),
+        );
+        let reply = server.tool("luggage_job", json!({"job_id": backlog}));
+        assert_eq!(reply["result"]["structuredContent"]["lexical"], "pending");
+    }
+    db.execute_batch("DROP TRIGGER hold_start").unwrap();
+    server.ready(&backlog);
+    server.ready(&submit("after-refusal"));
+}
+
+#[test]
+fn taken_port_does_not_initialize_durare() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new();
+    let config = fixture.path().join("server.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("127.0.0.1:0", &listener.local_addr().unwrap().to_string());
+    fs::write(config, text).unwrap();
+
+    assert_start_refused(
+        &fixture,
+        json!({
+            "code": "internal", "operation": "serve", "cause": "listen_failed",
+            "retryability": "permanent", "effect": "not_applied",
+        }),
+    );
+    let db = Connection::open(&fixture.vault).unwrap();
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='workflow_status')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!exists, "Durare initialized before binding the listener");
+}
+
 #[test]
 fn lost_ack_and_sigkill_preserve_one_job_and_original_bytes() {
     let fixture = Fixture::new();

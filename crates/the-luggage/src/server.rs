@@ -59,7 +59,8 @@ struct Http<S> {
 pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
-    let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    let (mut store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    store.lock()?;
     if created {
         tracing::info!("vault_created");
     }
@@ -122,6 +123,12 @@ async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + '
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
     let mut interrupt =
         signal(SignalKind::interrupt()).map_err(|_| startup("signal_unavailable"))?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|_| startup("listen_failed"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|_| startup("listen_failed"))?;
     let launch = luggage_durare::Workflows::launch(
         vault,
         store.clone(),
@@ -136,12 +143,6 @@ async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + '
         _ = interrupt.recv() => return Ok(()),
         result = launch => result?,
     };
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|_| startup("listen_failed"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|_| startup("listen_failed"))?;
     let stop = CancellationToken::new();
     let scheduler = workflows.start_port();
     let tools = Tools::new(store, move |job| scheduler.start(job));
