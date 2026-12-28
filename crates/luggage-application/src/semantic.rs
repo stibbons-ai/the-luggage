@@ -149,7 +149,7 @@ impl From<EmbedError> for DomainError {
             EmbedError::InputRefused => "embedding_input_refused",
             EmbedError::Unsplittable => "embedding_input_unsplittable",
         };
-        let retryability = if matches!(error, EmbedError::InputRefused | EmbedError::Unsplittable) {
+        let retryability = if error == EmbedError::Unsplittable {
             Retryability::Permanent
         } else {
             Retryability::Retryable

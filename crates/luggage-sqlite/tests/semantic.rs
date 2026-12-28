@@ -38,16 +38,22 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         !store.semantic_is_pending(a_revision).unwrap(),
         "extraction is still pending"
     );
-    for id in [a_revision, b_revision] {
+    let at_limit = "ä".repeat(luggage_domain::LexicalHit::MAX_HEADING_BYTES / 2);
+    for (id, heading, expected) in [
+        (a_revision, at_limit.clone(), Some(at_limit.as_str())),
+        (b_revision, format!("{at_limit}a"), None),
+    ] {
         store
             .complete_revision(
                 id,
                 &[Memory {
                     text: CONTRACT_TEXT,
-                    heading: Some("heading".into()),
+                    heading: Some(heading),
                 }],
             )
             .unwrap();
+        let memory = store.pending_memory(id, 0, 0, 8192).unwrap().unwrap();
+        assert_eq!(memory.heading.as_deref(), expected);
     }
     store.fail_revision(c_revision).unwrap();
     store.complete_revision(empty_revision, &[]).unwrap();

@@ -1,4 +1,9 @@
-use std::{net::TcpListener, sync::Barrier, thread, time::Duration};
+use std::{
+    net::TcpListener,
+    sync::Barrier,
+    thread,
+    time::{Duration, Instant},
+};
 
 use luggage_application::{
     Point, PointId, PointPayload, VaultId, VectorError, VectorReadError, VectorStore,
@@ -50,9 +55,48 @@ fn real_qdrant_contract() {
             .as_u64()
             .unwrap() as usize
     });
-    let fresh = Qdrant::new(&url, VaultId::random(), 2).unwrap();
+    let fresh_vault = VaultId::random();
+    let fresh = Qdrant::new(&url, fresh_vault, 2).unwrap();
     let id = PointId::parse("00000000-0000-8000-8000-000000000001").unwrap();
     assert_eq!(fresh.missing(&[id]).unwrap(), [id]);
+    let raw = |method, path: &str, query, body: Value| {
+        let reply = http
+            .request(
+                method,
+                &format!("/collections/luggage-{fresh_vault}/points{path}"),
+                query,
+                Some(serde_json::to_vec(&body).unwrap()),
+                Duration::from_secs(3),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        serde_json::from_slice::<Value>(&reply.body).unwrap()
+    };
+    let written = raw(
+        Method::PUT,
+        "",
+        Some("wait=false"),
+        json!({"points":[{
+            "id":id.to_string(), "vector":[1.0,0.0], "payload":{"source_key":"pending"}
+        }]}),
+    );
+    assert_eq!(written["result"]["status"], "acknowledged");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fresh.missing(&[id]).unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "acknowledged point did not become visible"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let found = raw(
+        Method::POST,
+        "/query",
+        None,
+        json!({"query":[1.0,0.0],"limit":1}),
+    );
+    assert_eq!(found["result"]["points"][0]["id"], id.to_string());
     assert_eq!(
         Qdrant::new(&url, vault, 3).unwrap().missing(&[]),
         Err(VectorError::CollectionMismatch.into())
@@ -61,10 +105,11 @@ fn real_qdrant_contract() {
 
 #[test]
 fn rejects_unconfirmed_upserts_without_exposing_reply() {
-    for (status, error) in [
-        ("acknowledged", VectorError::Acknowledged),
-        ("wait_timeout", VectorError::WaitTimeout),
-        ("surprise", VectorError::ReplyInvalid),
+    for (http_status, status, error) in [
+        (200, "acknowledged", VectorError::Acknowledged),
+        (200, "wait_timeout", VectorError::WaitTimeout),
+        (504, "private body", VectorError::WaitTimeout),
+        (200, "surprise", VectorError::ReplyInvalid),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -76,7 +121,7 @@ fn rejects_unconfirmed_upserts_without_exposing_reply() {
                 assert_eq!(request["points"][0]["payload"], json!({
                     "source_key":"notes", "revision_hash":"ab".repeat(32), "position":2, "start":10, "end":20,
                 }));
-                (200, json!({"status":"ok", "result":{"status":status}}).to_string())
+                (http_status, json!({"status":"ok", "result":{"status":status}}).to_string())
             }));
             let store = Qdrant::new(&url, vault, 2).unwrap();
             let point = Point {
@@ -91,6 +136,111 @@ fn rejects_unconfirmed_upserts_without_exposing_reply() {
                 vector: vec![1.0, 0.0],
             };
             assert_eq!(store.upsert(&[point]), Err(error));
+        });
+    }
+}
+
+#[test]
+fn rejects_incompatible_collections_and_invalid_lookups() {
+    const ID: &str = "00000000-0000-8000-8000-000000000001";
+    let config = |distance| {
+        json!({"status":"ok","result":{"config":{"params":{"vectors":{"size":2,"distance":distance}}}}}).to_string()
+    };
+    let point = |id| json!({"id":id});
+    let lookup = |result: Vec<Value>| json!({"status":"ok","result":result}).to_string();
+    for (script, expected) in [
+        (
+            vec![("GET", 200, config("Dot"))],
+            VectorError::CollectionMismatch,
+        ),
+        (
+            vec![
+                ("GET", 404, "".into()),
+                ("PUT", 409, "".into()),
+                ("GET", 404, "".into()),
+            ],
+            VectorError::CollectionCreating,
+        ),
+        (
+            vec![
+                ("GET", 404, "".into()),
+                ("PUT", 409, "".into()),
+                ("GET", 500, "".into()),
+            ],
+            VectorError::CollectionCreating,
+        ),
+        (
+            vec![
+                ("GET", 200, config("Cosine")),
+                ("POST", 200, lookup(vec![point("bad-id")])),
+            ],
+            VectorError::ReplyInvalid,
+        ),
+        (
+            vec![
+                ("GET", 200, config("Cosine")),
+                (
+                    "POST",
+                    200,
+                    lookup(vec![point("00000000-0000-8000-8000-000000000002")]),
+                ),
+            ],
+            VectorError::ReplyInvalid,
+        ),
+        (
+            vec![
+                ("GET", 200, config("Cosine")),
+                ("POST", 200, lookup(vec![point(ID), point(ID)])),
+            ],
+            VectorError::ReplyInvalid,
+        ),
+        (
+            vec![("GET", 200, config("Cosine")), ("POST", 504, "".into())],
+            VectorError::Http,
+        ),
+        (
+            vec![
+                ("GET", 200, config("Cosine")),
+                ("POST", 200, r#"{"status":"error","result":[]}"#.into()),
+            ],
+            VectorError::ReplyInvalid,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let vault = VaultId::random();
+        let peer = Qdrant::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            vault,
+            2,
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let listener = &listener;
+            let server = scope.spawn(move || {
+                for (method, status, body) in script {
+                    serve_once(listener, |request| {
+                        let suffix = match method {
+                            "PUT" => "?timeout=2",
+                            "POST" => "/points",
+                            _ => "",
+                        };
+                        assert_eq!(
+                            request.line.trim_end(),
+                            format!("{method} /collections/luggage-{vault}{suffix} HTTP/1.1")
+                        );
+                        (status, body)
+                    });
+                }
+            });
+            assert_eq!(
+                peer.missing(&[PointId::parse(ID).unwrap()]),
+                Err(expected.into())
+            );
+            server.join().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         });
     }
 }

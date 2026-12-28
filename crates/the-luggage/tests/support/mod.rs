@@ -153,21 +153,26 @@ pub fn lookup(port: u16, json: bool) -> Output {
     job(port, "missing", json)
 }
 
-/// Requires exactly one foreground event per error, in order, with the same decision and correlation.
-pub fn assert_attributed(logs: &[String], errors: &[Value]) {
-    let events = logs
-        .iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| {
-            let fields = &event["fields"];
+pub fn foreground_failures(logs: &[String]) -> impl Iterator<Item = Value> + '_ {
+    logs.iter()
+        .filter_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()?
+                .get_mut("fields")
+                .map(Value::take)
+        })
+        .filter(|fields| {
             fields["message"] == "operation_failed"
                 && !matches!(
                     fields["operation"].as_str(),
                     Some("semantic" | "embed" | "vector_missing" | "vector_upsert")
                 )
         })
-        .map(|event| event["fields"].clone())
-        .collect::<Vec<_>>();
+}
+
+/// Requires exactly one foreground event per error, in order, with the same decision and correlation.
+pub fn assert_attributed(logs: &[String], errors: &[Value]) {
+    let events = foreground_failures(logs).collect::<Vec<_>>();
     assert_eq!(events.len(), errors.len(), "{logs:?}");
     let mut correlations = std::collections::BTreeSet::new();
     for (event, error) in events.iter().zip(errors) {
@@ -279,6 +284,12 @@ impl Server {
     }
 
     pub fn wait_for_shutdown(&mut self) {
+        self.drain_logs();
+        let status = run::wait(&mut self.child, Duration::from_secs(6));
+        assert!(status.success(), "{:?}", self.seen);
+    }
+
+    fn drain_logs(&mut self) {
         let start = Instant::now();
         loop {
             let remaining = Duration::from_secs(6).saturating_sub(start.elapsed());
@@ -286,12 +297,17 @@ impl Server {
                 Ok(line) => self.seen.push(line),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("SIGTERM deadline exceeded: {:?}", self.seen)
+                    panic!("server stderr did not close: {:?}", self.seen)
                 }
             }
         }
-        let status = run::wait(&mut self.child, Duration::from_secs(6));
-        assert!(status.success(), "{:?}", self.seen);
+    }
+
+    pub fn kill_and_logs(mut self) -> Vec<String> {
+        self.child.kill().unwrap();
+        assert!(!run::wait(&mut self.child, Duration::from_secs(6)).success());
+        self.drain_logs();
+        std::mem::take(&mut self.seen)
     }
 
     /// SIGTERM flushes the log buffer; SIGKILL would lose its tail.

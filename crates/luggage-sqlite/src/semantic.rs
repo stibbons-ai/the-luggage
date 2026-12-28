@@ -84,7 +84,7 @@ impl SemanticStore for SqliteStore {
         }
         let row: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT id, CASE WHEN length(CAST(heading AS BLOB)) <= ?3 THEN heading END
+                "SELECT id, CASE WHEN octet_length(heading) <= ?3 THEN heading END
              FROM memories WHERE revision_id=?1 AND position=?2",
                 params![id.get(), position, LexicalHit::MAX_HEADING_BYTES],
                 |row| Ok((row.get(0)?, row.get(1)?)),

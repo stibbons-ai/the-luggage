@@ -17,6 +17,9 @@ use super::{
     Log, REVISIONS, SEMANTIC, SemanticPeers, failed, next_delay, revision_options, semantic_options,
 };
 
+type SemanticDiagnostics = BTreeSet<(&'static str, &'static str, &'static str, Option<i32>)>;
+const MAX_CONSECUTIVE_REFUSALS: u8 = 8;
+
 pub(super) struct Work<S, E> {
     pub store: Arc<S>,
     pub extractor: E,
@@ -116,7 +119,7 @@ where
                 let mut seen = BTreeSet::new();
                 let pending = self.semantic_retry(&ctx, id, &mut seen, {
                     let work = self.clone();
-                    move || work.store.semantic_is_pending(id).map_err(Into::into)
+                    move |_| work.store.semantic_is_pending(id).map_err(|error| (error.into(), 0))
                 }).await?;
                 if !pending {
                     return Ok(());
@@ -125,9 +128,9 @@ where
                 let refused = loop {
                     let batch = self.semantic_retry(&ctx, id, &mut seen, {
                         let work = self.clone();
-                        move || {
+                        move |refusals| {
                             // Upgrade only here: the last blocking-client drop must not run on Tokio.
-                            let peers = work.peers.upgrade().ok_or_else(|| failed("semantic_peers_dropped"))?;
+                            let peers = work.peers.upgrade().ok_or_else(|| (failed("semantic_peers_dropped"), 0))?;
                             match Indexing::new(
                                 work.store.as_ref(),
                                 peers.embedder.as_ref(),
@@ -137,10 +140,15 @@ where
                             .index_batch(id, cursor)
                             {
                                 Ok(batch) => Ok(Ok(batch)),
-                                Err(IndexError::Embed(error @ (EmbedError::InputRefused | EmbedError::Unsplittable))) => {
-                                    Ok(Err(error))
+                                Err(IndexError::Embed(EmbedError::Unsplittable)) => Ok(Err(EmbedError::Unsplittable)),
+                                Err(IndexError::Embed(error @ (EmbedError::InputRefused | EmbedError::ContextLimit))) => {
+                                    if refusals + 1 == MAX_CONSECUTIVE_REFUSALS {
+                                        Ok(Err(error))
+                                    } else {
+                                        Err((error.into(), refusals + 1))
+                                    }
                                 }
-                                Err(error) => Err(error.into()),
+                                Err(error) => Err((error.into(), 0)),
                             }
                         }
                     })
@@ -156,13 +164,13 @@ where
                 };
                 self.semantic_retry(&ctx, id, &mut seen, {
                     let work = self.clone();
-                    move || {
+                    move |_| {
                         if refused {
                             work.store.mark_semantic_failed(id)
                         } else {
                             work.store.mark_semantic_ready(id)
                         }
-                        .map_err(Into::into)
+                        .map_err(|error| (error.into(), 0))
                     }
                 })
                 .await
@@ -177,26 +185,31 @@ where
         &self,
         ctx: &DurableContext,
         id: RevisionId,
-        seen: &mut BTreeSet<(&'static str, Option<i32>)>,
-        attempt: impl Fn() -> Result<T, DomainError> + Clone + Send + 'static,
+        seen: &mut SemanticDiagnostics,
+        attempt: impl Fn(u8) -> Result<T, (DomainError, u8)> + Clone + Send + 'static,
     ) -> durare::Result<T> {
         let mut delay = Duration::from_millis(50);
+        let mut refusals = 0;
         loop {
             if self.stop.is_cancelled() {
                 return Err(stopped(ctx));
             }
-            let task = spawn_blocking(attempt.clone());
+            let attempt = attempt.clone();
+            let task = spawn_blocking(move || attempt(refusals));
             let result = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return Err(stopped(ctx)),
-                result = task => result.unwrap_or_else(|_| Err(DomainError::new(
+                result = task => result.unwrap_or_else(|_| Err((DomainError::new(
                     ErrorCode::Internal, "semantic", "workflow_blocking_task_failed",
                     Retryability::Retryable, EffectStatus::Unknown,
-                ))),
+                ), 0))),
             };
             match result {
                 Ok(value) => return Ok(value),
-                Err(error) => self.log_semantic(id, seen, error),
+                Err((error, streak)) => {
+                    refusals = streak;
+                    self.log_semantic(id, seen, error);
+                }
             }
             // Reset the backoff for each batch; retry the same cursor until it confirms.
             tokio::select! {
@@ -206,14 +219,14 @@ where
         }
     }
 
-    fn log_semantic(
-        &self,
-        id: RevisionId,
-        seen: &mut BTreeSet<(&'static str, Option<i32>)>,
-        mut error: DomainError,
-    ) {
+    fn log_semantic(&self, id: RevisionId, seen: &mut SemanticDiagnostics, mut error: DomainError) {
         error.revision_id = Some(id);
-        if seen.insert((error.cause, error.diagnostic_code)) {
+        if seen.insert((
+            error.operation,
+            error.cause,
+            error.effect.as_str(),
+            error.diagnostic_code,
+        )) {
             (self.log)(&error);
         }
     }

@@ -44,8 +44,9 @@ impl SemanticStore for Store {
 }
 
 struct Embed {
-    limit: usize,
+    limit: Cell<usize>,
     calls: Cell<usize>,
+    inputs: RefCell<Vec<String>>,
 }
 impl Embedder for Embed {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
@@ -53,9 +54,12 @@ impl Embedder for Embed {
     }
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         self.calls.set(self.calls.get() + 1);
-        if inputs.iter().any(|input| input.len() > self.limit) {
+        if inputs.iter().any(|input| input.len() > self.limit.get()) {
             return Err(EmbedError::ContextLimit);
         }
+        self.inputs
+            .borrow_mut()
+            .extend(inputs.iter().map(|input| (*input).to_owned()));
         Ok(vec![vec![1.0, 0.0]; inputs.len()])
     }
 }
@@ -99,22 +103,42 @@ fn model() -> EmbeddingModel<'static> {
 }
 
 #[test]
-fn overflow_replans_and_batch_cursor_covers_every_non_whitespace_byte() {
-    let store = Store("Grüße aus Köln.\n\n".repeat(900));
+fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
+    use luggage_application::IndexError;
+
+    let store = Store("Grüße aus Köln.\n\n".repeat(2500));
     let embed = Embed {
-        limit: 600,
+        limit: Cell::new(600),
         calls: Cell::new(0),
+        inputs: RefCell::default(),
     };
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
+    assert!(matches!(
+        indexing.index_batch(revision, IndexCursor::default()),
+        Err(IndexError::Embed(EmbedError::ContextLimit))
+    ));
+    assert!(points.written.borrow().is_empty());
+
+    embed.limit.set(2048);
+    points.lost_ack.set(true);
+    assert!(matches!(
+        indexing.index_batch(revision, IndexCursor::default()),
+        Err(IndexError::Upsert(VectorError::Timeout))
+    ));
+    let saved = points.written.borrow().clone();
+    assert_eq!(saved.len(), 16);
+    embed.limit.set(4096);
+    let calls = embed.calls.get();
     let IndexBatch::More(mut cursor) = indexing
         .index_batch(revision, IndexCursor::default())
         .unwrap()
     else {
         panic!("expected a second batch")
     };
-    assert_eq!(points.written.borrow().len(), 16);
+    assert_eq!(*points.written.borrow(), saved);
+    assert_eq!(embed.calls.get(), calls);
     while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
         cursor = next;
     }
@@ -122,7 +146,7 @@ fn overflow_replans_and_batch_cursor_covers_every_non_whitespace_byte() {
     let mut previous = 0;
     for (start, end, _) in written.iter().copied() {
         assert!(store.0[previous..start].trim().is_empty());
-        assert!(end > start && end - start < 600);
+        assert!(end > start && end - start <= 2048);
         assert!(store.0[..end].ends_with("\n\n"));
         previous = end;
     }
@@ -138,8 +162,9 @@ fn long_utf8_line_advances_in_bounded_windows_without_losing_text() {
     let store = Store("fn gruß() { let n = \"Ko\u{308}ln 🧳\"; }".repeat(32_768));
     assert!(store.0.len() > 1024 * 1024);
     let embed = Embed {
-        limit: 2048,
+        limit: Cell::new(2048),
         calls: Cell::new(0),
+        inputs: RefCell::default(),
     };
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
@@ -160,27 +185,187 @@ fn long_utf8_line_advances_in_bounded_windows_without_losing_text() {
 }
 
 #[test]
-fn vector_timeouts_preserve_read_and_write_effects() {
+fn peer_errors_keep_their_distinct_diagnostic_context_and_effect() {
     use luggage_domain::{DomainError, ErrorCode, Retryability};
 
-    let read = DomainError::from(VectorReadError(VectorError::Timeout));
-    let upsert = DomainError::from(VectorError::Timeout);
-    let disconnected = DomainError::from(VectorError::Connect);
-    assert_eq!(read.code, ErrorCode::VectorStoreFailed);
-    assert_eq!(read.retryability, Retryability::Retryable);
-    assert_eq!(read.effect, EffectStatus::NotApplied);
-    assert_eq!(upsert.cause, read.cause);
-    assert_ne!(upsert.operation, read.operation);
-    assert_eq!(upsert.effect, EffectStatus::Unknown);
-    assert_eq!(disconnected.effect, EffectStatus::NotApplied);
+    let assert_mapping = |error: DomainError, code, operation, cause, retryability, effect| {
+        assert_eq!(
+            (
+                error.code,
+                error.operation,
+                error.cause,
+                error.retryability,
+                error.effect
+            ),
+            (code, operation, cause, retryability, effect)
+        );
+    };
+    for (error, cause, retryability) in [
+        (
+            EmbedError::Connect,
+            "embedding_connect",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::Timeout,
+            "embedding_timeout",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::Transport,
+            "embedding_transport",
+            Retryability::Retryable,
+        ),
+        (EmbedError::Http, "embedding_http", Retryability::Retryable),
+        (
+            EmbedError::ReplyTooLarge,
+            "embedding_reply_too_large",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::ReplyTruncated,
+            "embedding_reply_truncated",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::ReplyInvalid,
+            "embedding_reply_invalid",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::ModelMissing,
+            "embedding_model_missing",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::ModelDigest,
+            "embedding_digest_mismatch",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::VectorCount,
+            "embedding_vector_count",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::VectorDimensions,
+            "embedding_vector_dimensions",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::VectorNonFinite,
+            "embedding_vector_non_finite",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::Tokenizer,
+            "embedding_tokenizer",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::ContextLimit,
+            "embedding_context_limit",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::InputRefused,
+            "embedding_input_refused",
+            Retryability::Retryable,
+        ),
+        (
+            EmbedError::Unsplittable,
+            "embedding_input_unsplittable",
+            Retryability::Permanent,
+        ),
+    ] {
+        assert_mapping(
+            error.into(),
+            ErrorCode::EmbeddingFailed,
+            "embed",
+            cause,
+            retryability,
+            EffectStatus::NotApplied,
+        );
+    }
+    for (error, cause, write_effect) in [
+        (
+            VectorError::Connect,
+            "vector_connect",
+            EffectStatus::NotApplied,
+        ),
+        (
+            VectorError::Timeout,
+            "vector_timeout",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::Transport,
+            "vector_transport",
+            EffectStatus::Unknown,
+        ),
+        (VectorError::Http, "vector_http", EffectStatus::Unknown),
+        (
+            VectorError::ReplyTooLarge,
+            "vector_reply_too_large",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::ReplyTruncated,
+            "vector_reply_truncated",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::ReplyInvalid,
+            "vector_reply_invalid",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::CollectionMismatch,
+            "vector_collection_mismatch",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::CollectionCreating,
+            "vector_collection_creating",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::Acknowledged,
+            "vector_acknowledged_only",
+            EffectStatus::Unknown,
+        ),
+        (
+            VectorError::WaitTimeout,
+            "vector_wait_timeout",
+            EffectStatus::Unknown,
+        ),
+    ] {
+        assert_mapping(
+            VectorReadError(error).into(),
+            ErrorCode::VectorStoreFailed,
+            "vector_missing",
+            cause,
+            Retryability::Retryable,
+            EffectStatus::NotApplied,
+        );
+        assert_mapping(
+            error.into(),
+            ErrorCode::VectorStoreFailed,
+            "vector_upsert",
+            cause,
+            Retryability::Retryable,
+            write_effect,
+        );
+    }
 }
 
 #[test]
 fn lost_ack_is_reconciled_without_a_second_embedding_or_upsert() {
     let store = Store("this is the actual text".into());
     let embed = Embed {
-        limit: 4096,
+        limit: Cell::new(4096),
         calls: Cell::new(0),
+        inputs: RefCell::default(),
     };
     let points = Points::default();
     points.lost_ack.set(true);
@@ -201,4 +386,97 @@ fn lost_ack_is_reconciled_without_a_second_embedding_or_upsert() {
     );
     assert_eq!(embed.calls.get(), 1);
     assert_eq!(points.written.borrow().len(), 1);
+}
+
+#[test]
+fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
+    let revision = RevisionId::new(1).unwrap();
+    for (separators, first_end) in [
+        (vec![(1000, "\n\n"), (1200, "\n"), (1300, " ")], 1002),
+        (vec![(1000, "\r\n\r\n"), (1200, "\n")], 1004),
+        (vec![(1000, "\n"), (1200, ". ")], 1001),
+        (vec![(1000, ". "), (1200, " ")], 1001),
+        (vec![(1000, " ")], 1001),
+        (vec![], 1500),
+        (vec![(600, "\n\n")], 1500),
+    ] {
+        let mut text = "a".repeat(3000);
+        for (start, separator) in separators {
+            text.replace_range(start..start + separator.len(), separator);
+        }
+        let store = Store(text);
+        let embed = Embed {
+            limit: Cell::new(2048),
+            calls: Cell::new(0),
+            inputs: RefCell::default(),
+        };
+        let points = Points::default();
+        assert_eq!(
+            Indexing::new(&store, &embed, &points, model())
+                .index_batch(revision, IndexCursor::default())
+                .unwrap(),
+            IndexBatch::Done
+        );
+        let points = points.written.borrow();
+        assert_eq!(points[0].1, first_end);
+        let inputs = embed.inputs.borrow();
+        let mut previous = 0;
+        for (i, ((start, end, _), input)) in points.iter().zip(inputs.iter()).enumerate() {
+            assert!(store.0[previous..*start].trim().is_empty());
+            let context = if i == 0 {
+                "note\n\n"
+            } else {
+                "note\nheading\n\n"
+            };
+            assert_eq!(input.strip_prefix(context).unwrap(), &store.0[*start..*end]);
+            previous = *end;
+        }
+        assert_eq!(previous, store.0.len());
+    }
+
+    let store = Store(format!("{}tail", " ".repeat(8192)));
+    let embed = Embed {
+        limit: Cell::new(2048),
+        calls: Cell::new(0),
+        inputs: RefCell::default(),
+    };
+    let points = Points::default();
+    assert_eq!(
+        Indexing::new(&store, &embed, &points, model())
+            .index_batch(revision, IndexCursor::default())
+            .unwrap(),
+        IndexBatch::Done
+    );
+    assert_eq!(embed.inputs.borrow().len(), 1);
+    let points = points.written.borrow();
+    assert_eq!((points[0].0, points[0].1), (8192, 8196));
+}
+
+#[test]
+fn malformed_embeddings_from_a_port_never_reach_upsert() {
+    struct Faulty(Vec<Vec<f32>>);
+    impl Embedder for Faulty {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            Ok(input.len())
+        }
+        fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let store = Store("note".into());
+    let revision = RevisionId::new(1).unwrap();
+    for (response, expected) in [
+        (vec![], EmbedError::VectorCount),
+        (vec![vec![0.0]], EmbedError::VectorDimensions),
+        (vec![vec![f32::NAN, 1.0]], EmbedError::VectorNonFinite),
+    ] {
+        let points = Points::default();
+        let faulty = Faulty(response);
+        assert!(matches!(
+            Indexing::new(&store, &faulty, &points, model()).index_batch(revision, IndexCursor::default()),
+            Err(luggage_application::IndexError::Embed(error)) if error == expected
+        ));
+        assert!(points.written.borrow().is_empty());
+    }
 }

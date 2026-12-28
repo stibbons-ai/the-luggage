@@ -31,6 +31,21 @@ printf '%s\n' '::endgroup::'
 if [[ ${RUNNER_OS:-} == macOS || ${LUGGAGE_REAL_QDRANT:-} == 1 ]]; then
   printf '%s\n' '::group::Real Qdrant'
   (
+    one_contract() {
+      local output status
+      output=$(cargo test --locked "$@" -- --ignored --exact) || {
+        status=$?
+        printf '%s\n' "$output"
+        return "$status"
+      }
+      printf '%s\n' "$output"
+      if ! grep -Fxq 'running 1 test' <<<"$output" ||
+         ! grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' <<<"$output"; then
+        printf 'Expected exactly one passing contract: %s\n' "$*" >&2
+        return 1
+      fi
+    }
+
     peer_dir=$(mktemp -d)
     peer_pid=
     trap '
@@ -60,8 +75,8 @@ if [[ ${RUNNER_OS:-} == macOS || ${LUGGAGE_REAL_QDRANT:-} == 1 ]]; then
         break
       fi
       if curl -fsS --noproxy '*' --max-time 1 "$LUGGAGE_TEST_QDRANT_URL/readyz" >/dev/null 2>&1; then
-        cargo test --locked -p luggage-qdrant --test contract real_qdrant_contract -- --ignored --exact
-        cargo test --locked -p the-luggage --test server semantic::stores_semantic_points_through_real_qdrant -- --ignored --exact
+        one_contract -p luggage-qdrant --test contract real_qdrant_contract
+        one_contract -p the-luggage --test server semantic::stores_semantic_points_through_real_qdrant
         exit
       fi
       sleep 0.25

@@ -64,6 +64,87 @@ async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
 }
 
 #[tokio::test]
+async fn transient_refusals_do_not_fail_a_revision() {
+    use luggage_application::{EmbedError, Embedder};
+    use luggage_contracts::FakeVectorStore;
+    use luggage_domain::SemanticState;
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Script(Arc<AtomicUsize>, Mutex<VecDeque<EmbedError>>);
+    impl Embedder for Script {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            Ok(input.len())
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = self.1.lock().unwrap().pop_front() {
+                return Err(error);
+            }
+            Ok(vec![vec![1.0, 0.0]; inputs.len()])
+        }
+    }
+
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap();
+        let store = Arc::new(store);
+        let mut script = VecDeque::from([EmbedError::InputRefused; 7]);
+        if interrupted {
+            script.insert(4, EmbedError::Connect);
+            script.push_back(EmbedError::ContextLimit);
+        }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let peers = Arc::new(SemanticPeers::new(
+            Script(attempts.clone(), Mutex::new(script)),
+            FakeVectorStore::default(),
+            luggage_contracts::model(),
+        ));
+        let workflows = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let job = Ingestion::new(store.clone(), workflows.start_port())
+            .submit(
+                RequestId::new("transient-refusal".into()).unwrap(),
+                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                match store.job(&job).unwrap().semantic() {
+                    SemanticState::Pending => sleep(Duration::from_millis(20)).await,
+                    SemanticState::Ready => break,
+                    SemanticState::Failed => panic!("a transient refusal failed the revision"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            if interrupted { 10 } else { 8 }
+        );
+        workflows.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn refused_input_fails_only_its_revision() {
     use luggage_contracts::{FakeEmbedder, FakeVectorStore};
     use luggage_domain::{JobState, SemanticState};
@@ -109,8 +190,12 @@ async fn refused_input_fails_only_its_revision() {
         )
         .unwrap()
         .job_id;
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         assert_eq!(seen.recv().await, Some("embedding_input_refused"));
+        assert_ne!(
+            store.job(&id).unwrap().sources[0].semantic,
+            SemanticState::Failed
+        );
         loop {
             let receipt = store.job(&id).unwrap();
             if receipt.semantic() == SemanticState::Failed {
@@ -137,15 +222,163 @@ async fn refused_input_fails_only_its_revision() {
     workflows.shutdown().await;
 }
 
-fn test_peers() -> &'static Arc<SemanticPeers> {
-    static PEERS: std::sync::LazyLock<Arc<SemanticPeers>> = std::sync::LazyLock::new(|| {
-        Arc::new(SemanticPeers::new(
-            luggage_contracts::FakeEmbedder::default(),
-            luggage_contracts::FakeVectorStore::default(),
-            luggage_contracts::model(),
-        ))
-    });
-    &PEERS
+#[tokio::test]
+async fn semantic_diagnostics_distinguish_read_and_write_effects() {
+    use luggage_application::{Point, PointId, VectorError, VectorReadError, VectorStore};
+    use luggage_contracts::FakeEmbedder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct VectorTimeouts {
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl VectorStore for VectorTimeouts {
+        fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(VectorError::Timeout.into());
+            }
+            Ok(ids.to_vec())
+        }
+
+        fn upsert(&self, _: &[Point]) -> Result<(), VectorError> {
+            if self.writes.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(VectorError::Timeout);
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        VectorTimeouts::default(),
+        luggage_contracts::model(),
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((error.operation, error.cause, error.effect))
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("diagnostics".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != luggage_domain::JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            ("vector_missing", "vector_timeout", EffectStatus::NotApplied),
+            ("vector_upsert", "vector_timeout", EffectStatus::Unknown),
+        ]
+    );
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_and_failed_extraction_finish_without_peer_calls() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::SemanticState;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let embedder = FakeEmbedder::default();
+    let vectors = FakeVectorStore::default();
+    embedder.outage.store(true, Ordering::Relaxed);
+    vectors.outage.store(true, Ordering::Relaxed);
+    let peers = Arc::new(SemanticPeers::new(
+        embedder,
+        vectors,
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("no-input".into()).unwrap(),
+            [("empty", b" \n".as_slice()), ("invalid", &[0xff])]
+                .map(|(key, raw)| (SourceKey::new(key.into()).unwrap(), raw.to_vec()))
+                .into(),
+        )
+        .unwrap()
+        .job_id;
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let finished: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM workflow_status WHERE name='semantic' AND status='SUCCESS'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if finished == 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = store.job(&job).unwrap();
+    assert_eq!(receipt.sources[0].semantic, SemanticState::Ready);
+    assert_eq!(receipt.sources[1].semantic, SemanticState::Failed);
+    assert_eq!(seen.try_recv().unwrap(), "invalid_original_utf8");
+    assert!(seen.try_recv().is_err());
+    workflows.shutdown().await;
+}
+
+fn test_peers() -> Arc<SemanticPeers> {
+    Arc::new(SemanticPeers::new(
+        luggage_contracts::FakeEmbedder::default(),
+        luggage_contracts::FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ))
 }
 
 fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
@@ -251,6 +484,7 @@ async fn only_two_revisions_extract_at_once() {
     let store = Arc::new(store);
     let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
     let (release, permits) = std::sync::mpsc::channel();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         store.clone(),
@@ -258,7 +492,7 @@ async fn only_two_revisions_extract_at_once() {
             entered,
             release: Mutex::new(permits),
         },
-        test_peers(),
+        &peers,
         CancellationToken::new(),
         |_| (),
     )
@@ -320,11 +554,12 @@ async fn panicked_start_signals_abandonment() {
     .unwrap();
     let vault = location(&store);
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         vault,
         Arc::new(store),
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         |_| panic!("start callback panic"),
     )
@@ -365,11 +600,12 @@ async fn semantic_store_failures_never_fail_a_revision() {
     });
     let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         faulty,
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         move |error| send.send(error.cause).unwrap(),
     )
@@ -473,11 +709,12 @@ async fn reconciles_semantic_only_work_without_scheduling_extraction() {
                 .await
                 .unwrap();
         }
+        let peers = test_peers();
         let workflows = Workflows::launch(
             location(&store),
             store.clone(),
             Markdown,
-            test_peers(),
+            &peers,
             CancellationToken::new(),
             |error| panic!("{error}"),
         )
@@ -589,11 +826,12 @@ async fn seeded_recovery(
         pool.close().await;
     }
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let launch = Workflows::launch(
         location(&store),
         store.clone(),
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         |e| panic!("{e}"),
     )
@@ -717,7 +955,7 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
         location(&run.store),
         run.store.clone(),
         Markdown,
-        test_peers(),
+        &run.peers,
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -1038,6 +1276,7 @@ impl SemanticStore for Faulty {
 
 struct Run {
     _root: tempfile::TempDir,
+    peers: Arc<SemanticPeers>,
     store: Arc<SqliteStore>,
     faulty: Arc<Faulty>,
     job: JobId,
@@ -1070,11 +1309,12 @@ async fn scripted(
     let causes = Arc::new(Mutex::new(Vec::new()));
     let abandoned = CancellationToken::new();
     let seen = causes.clone();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         faulty.clone(),
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         move |e| seen.lock().unwrap().push(e.cause),
     )
@@ -1089,6 +1329,7 @@ async fn scripted(
         .job_id;
     Run {
         _root: root,
+        peers,
         store,
         faulty,
         job,
@@ -1109,11 +1350,12 @@ async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
     .unwrap();
     let store = Arc::new(store);
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         store.clone(),
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -1196,7 +1438,7 @@ async fn transient_failures_retry_and_log_each_cause_once() {
         location(&run.store),
         run.faulty.clone(),
         Markdown,
-        test_peers(),
+        &run.peers,
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -1241,11 +1483,12 @@ async fn background_failures_are_attributed_once_to_their_jobs() {
         ..Faulty::new(store.clone())
     });
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         faulty,
         Markdown,
-        test_peers(),
+        &peers,
         abandoned.clone(),
         move |error| {
             log.lock().unwrap().push((
@@ -1358,7 +1601,7 @@ async fn shutdown_interrupts_endless_retry_and_the_next_launch_finishes() {
         location(&run.store),
         run.store.clone(),
         Markdown,
-        test_peers(),
+        &run.peers,
         run.abandoned,
         |e| panic!("{e}"),
     )

@@ -10,6 +10,22 @@ fn tags(digest: &str) -> String {
 }
 
 #[test]
+fn accepts_escaped_unrelated_tag_fields() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            serve_once(&listener, |_| (200, format!(
+                r#"{{"models":[{{"name":"other\"\\\u006d","digest":"other\u0031"}},{{"name":"{}","digest":"{}"}}]}}"#,
+                model().name(), model().digest()
+            )));
+            serve_once(&listener, |_| (200, json!({"embeddings":[vec![0.1; model().dimensions() as usize]]}).to_string()));
+        });
+        assert_eq!(adapter.embed(&["text"]).unwrap()[0][0], 0.1);
+    });
+}
+
+#[test]
 fn pinned_tokenizer_counts_complete_inputs() {
     // Measured independently with tokenizers 1.0.0 and the pinned tokenizer.json.
     let adapter = Ollama::new("http://127.0.0.1:1").unwrap();
@@ -94,20 +110,33 @@ fn refuses_wrong_digest_before_sending_input() {
 
 #[test]
 fn distinguishes_refused_inputs_from_outages_and_overflow() {
-    for (failure, outcomes, expected) in [
+    for (outcomes, expected) in [
+        (vec![(503, "fail")], EmbedError::Http),
+        (vec![(429, "fail")], EmbedError::Http),
+        (vec![(500, "fail"), (500, "fail")], EmbedError::Http),
         (
-            "cannot embed",
-            vec![(500, "fail"), (500, "fail")],
+            vec![(500, "fail"), (200, "ok"), (503, "fail")],
             EmbedError::Http,
         ),
         (
-            "cannot embed",
-            vec![(400, "refused"), (200, "ok"), (200, "ok"), (400, "refused")],
+            vec![(500, "fail"), (200, "ok"), (500, "fail")],
             EmbedError::InputRefused,
         ),
         (
-            "the input length exceeds the context length",
-            vec![(400, "overflow"), (200, "ok")],
+            vec![(400, "fail"), (200, "ok"), (200, "ok"), (400, "fail")],
+            EmbedError::InputRefused,
+        ),
+        (
+            vec![
+                (400, "overflow"),
+                (200, "ok"),
+                (200, "ok"),
+                (400, "overflow"),
+            ],
+            EmbedError::ContextLimit,
+        ),
+        (
+            vec![(413, "fail"), (200, "ok"), (413, "fail")],
             EmbedError::ContextLimit,
         ),
     ] {
@@ -128,48 +157,108 @@ fn distinguishes_refused_inputs_from_outages_and_overflow() {
                         if index == 0 {
                             assert_eq!(input["input"], json!(["good", "refused"]));
                         }
+                        if index == 1 {
+                            assert_eq!(input["input"], json!(["test"]));
+                        }
                         if index == 2 {
                             assert_eq!(input["input"], json!(["good"]));
                         }
                         if index == 3 {
                             assert_eq!(input["input"], json!(["refused"]));
                         }
-                        let reply = if kind == "ok" {
-                            json!({"embeddings":[vec![0.1; model().dimensions() as usize]]})
-                        } else {
-                            json!({"error":failure})
+                        let reply = match (status, kind) {
+                            (200, "ok") => {
+                                json!({"embeddings":[vec![0.1; model().dimensions() as usize]]})
+                                    .to_string()
+                            }
+                            (400, "overflow") => {
+                                r#"{"error":"the input length exceeds the context \u006cength"}"#
+                                    .into()
+                            }
+                            (400, _) => r#"{"error":"private text \"not for logs\""}"#.into(),
+                            _ => "private text, not JSON".into(),
                         };
-                        (status, reply.to_string())
+                        (status, reply)
                     });
                 }
             });
-            assert_eq!(
-                Ollama::new(&url)
-                    .unwrap()
-                    .embed(&["good", "refused"])
-                    .unwrap_err(),
-                expected
-            );
+            let error = Ollama::new(&url)
+                .unwrap()
+                .embed(&["good", "refused"])
+                .unwrap_err();
+            assert_eq!(error, expected);
+            let safe = luggage_domain::DomainError::from(error).to_string();
+            assert!(!safe.contains("private text") && !safe.contains("exceeds the context"));
         });
     }
 }
 
 #[test]
-fn wrong_dimensions_and_truncated_json_stay_retryable() {
-    for (reply, expected) in [
-        ("{\"embeddings\":[[1.0]]}", EmbedError::VectorDimensions),
-        ("{\"embeddings\":[", EmbedError::ReplyTruncated),
+fn invalid_tags_and_vectors_stop_the_embed_protocol() {
+    let overflow_value = format!(
+        "{{\"embeddings\":[[1e40,{}]]}}",
+        "0,".repeat(model().dimensions() as usize - 2) + "0"
+    );
+    let valid_tags = || ("GET /api/tags", 200, tags(model().digest()));
+    let embed_reply = |body: &str| ("POST /api/embed", 200, body.to_owned());
+    let duplicate = json!({"models":[
+        {"name":model().name(),"digest":model().digest()},
+        {"name":model().name(),"digest":model().digest()}
+    ]});
+    for (script, expected) in [
+        (
+            vec![("GET /api/tags", 200, r#"{"models":[]}"#.into())],
+            EmbedError::ModelMissing,
+        ),
+        (
+            vec![("GET /api/tags", 200, duplicate.to_string())],
+            EmbedError::ReplyInvalid,
+        ),
+        (
+            vec![
+                valid_tags(),
+                ("POST /api/embed", 500, "private".into()),
+                ("GET /api/tags", 200, tags(&"0".repeat(64))),
+            ],
+            EmbedError::ModelDigest,
+        ),
+        (
+            vec![valid_tags(), embed_reply(r#"{"embeddings":[]}"#)],
+            EmbedError::VectorCount,
+        ),
+        (
+            vec![valid_tags(), embed_reply(r#"{"embeddings":[[1.0]]}"#)],
+            EmbedError::VectorDimensions,
+        ),
+        (
+            vec![valid_tags(), embed_reply(r#"{"embeddings":["#)],
+            EmbedError::ReplyTruncated,
+        ),
+        (
+            vec![valid_tags(), embed_reply(&overflow_value)],
+            EmbedError::VectorNonFinite,
+        ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         thread::scope(|scope| {
-            scope.spawn(move || {
-                serve_once(&listener, |_| (200, tags(model().digest())));
-                serve_once(&listener, |_| (200, reply.into()));
+            let listener = &listener;
+            let server = scope.spawn(move || {
+                for (line, status, body) in script {
+                    serve_once(listener, |request| {
+                        assert_eq!(request.line.trim_end(), format!("{line} HTTP/1.1"));
+                        (status, body)
+                    });
+                }
             });
             assert_eq!(
                 Ollama::new(&url).unwrap().embed(&["text"]).unwrap_err(),
                 expected
+            );
+            server.join().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
             );
         });
     }

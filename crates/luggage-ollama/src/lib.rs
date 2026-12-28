@@ -49,30 +49,20 @@ impl Embedder for Ollama {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let overflow = match self.embed_once(inputs) {
+        match self.embed_once(inputs) {
             Ok(vectors) => return Ok(vectors),
             Err(CallError::Failure(error)) => return Err(error),
-            Err(CallError::Http { overflow }) => overflow,
-        };
+            Err(CallError::Refusal(_)) => (),
+        }
         // A short probe separates a refused input from an unhealthy model or peer.
         self.embed_once(&["test"]).map_err(CallError::retryable)?;
-        if overflow {
-            return Err(EmbedError::ContextLimit);
-        }
         let mut vectors = Vec::with_capacity(inputs.len());
         for &input in inputs {
             match self.embed_once(&[input]) {
                 Ok(mut vector) => {
                     vectors.push(vector.pop().expect("validated singleton embedding"))
                 }
-                Err(CallError::Http { overflow }) => {
-                    return Err(if overflow {
-                        EmbedError::ContextLimit
-                    } else {
-                        EmbedError::InputRefused
-                    });
-                }
-                Err(CallError::Failure(error)) => return Err(error),
+                Err(CallError::Refusal(error) | CallError::Failure(error)) => return Err(error),
             }
         }
         Ok(vectors)
@@ -96,22 +86,24 @@ impl Ollama {
             return Err(EmbedError::Http);
         }
         #[derive(Deserialize)]
-        struct Installed<'a> {
-            name: &'a str,
-            digest: &'a str,
+        struct Installed {
+            name: String,
+            digest: String,
         }
         #[derive(Deserialize)]
-        struct Tags<'a> {
-            #[serde(borrow)]
-            models: Vec<Installed<'a>>,
+        struct Tags {
+            models: Vec<Installed>,
         }
-        let tags: Tags<'_> = decode(&reply.body)?;
+        let tags: Tags = decode(&reply.body)?;
         let mut matching = tags.models.iter().filter(|model| model.name == MODEL_NAME);
         let model = matching.next().ok_or(EmbedError::ModelMissing)?;
         if matching.next().is_some() {
             return Err(EmbedError::ReplyInvalid);
         }
-        let digest = model.digest.strip_prefix("sha256:").unwrap_or(model.digest);
+        let digest = model
+            .digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&model.digest);
         if Some(digest) != MODEL_DIGEST.strip_prefix("sha256:") {
             return Err(EmbedError::ModelDigest);
         }
@@ -150,18 +142,24 @@ impl Ollama {
             )
             .map_err(map_http)?;
         if !reply.success() {
-            if !(400..600).contains(&reply.status) {
-                return Err(EmbedError::Http.into());
-            }
             #[derive(Deserialize)]
-            struct Refusal<'a> {
-                error: &'a str,
+            struct Refusal {
+                error: String,
             }
-            let refusal = decode::<Refusal<'_>>(&reply.body)?;
-            return Err(CallError::Http {
-                overflow: matches!(reply.status, 400 | 413)
-                    && refusal.error == "the input length exceeds the context length",
-            });
+            let error = match reply.status {
+                400 => {
+                    let refusal: Refusal = decode(&reply.body)?;
+                    if refusal.error == "the input length exceeds the context length" {
+                        EmbedError::ContextLimit
+                    } else {
+                        EmbedError::InputRefused
+                    }
+                }
+                413 => EmbedError::ContextLimit,
+                500 => EmbedError::InputRefused,
+                _ => return Err(EmbedError::Http.into()),
+            };
+            return Err(CallError::Refusal(error));
         }
         #[derive(Deserialize)]
         struct Embedded {
@@ -185,7 +183,7 @@ impl Ollama {
 
 enum CallError {
     Failure(EmbedError),
-    Http { overflow: bool },
+    Refusal(EmbedError),
 }
 
 impl From<EmbedError> for CallError {
@@ -198,7 +196,7 @@ impl CallError {
     fn retryable(self) -> EmbedError {
         match self {
             Self::Failure(error) => error,
-            Self::Http { .. } => EmbedError::Http,
+            Self::Refusal(_) => EmbedError::Http,
         }
     }
 }
