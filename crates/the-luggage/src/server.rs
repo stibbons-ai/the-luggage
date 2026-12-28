@@ -59,7 +59,8 @@ struct Http<S> {
 pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
-    let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    let (store, created) =
+        SqliteStore::open(&config.vault_path, config.vault, luggage_ollama::model())?;
     // Engine threads can write after the store drops; the kernel releases the lock at process exit.
     std::mem::forget(store.lock()?);
     if created {
@@ -710,6 +711,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &temp.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let tools = Tools::new(store, |_| {});
@@ -782,6 +784,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &temp.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let stop = CancellationToken::new();
@@ -874,8 +877,12 @@ mod tests {
         async fn start(write_deadline: Duration) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("vault");
-            let (store, _) =
-                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let (store, _) = SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_ollama::model(),
+            )
+            .unwrap();
             Connection::open(path).unwrap().execute_batch("
             INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)

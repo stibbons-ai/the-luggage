@@ -1,7 +1,13 @@
 CREATE TABLE vault (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     name TEXT NOT NULL,
-    backend TEXT NOT NULL
+    backend TEXT NOT NULL,
+    uuid TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    model_digest TEXT NOT NULL,
+    model_dimensions INTEGER NOT NULL CHECK (model_dimensions > 0),
+    document_prefix TEXT NOT NULL,
+    query_prefix TEXT NOT NULL
 ) STRICT;
 CREATE TABLE sources (
     id INTEGER PRIMARY KEY,
@@ -14,10 +20,12 @@ CREATE TABLE revisions (
     source_id INTEGER NOT NULL REFERENCES sources(id),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
     lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
+    semantic TEXT NOT NULL DEFAULT 'pending' CHECK (semantic IN ('pending', 'ready', 'failed')),
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)
 ) STRICT;
-CREATE INDEX pending_revisions ON revisions(source_id, id) WHERE lexical='pending';
+CREATE INDEX pending_revisions ON revisions(source_id, id)
+    WHERE lexical='pending' OR (lexical='ready' AND semantic='pending');
 CREATE TABLE originals (
     revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
     original BLOB NOT NULL

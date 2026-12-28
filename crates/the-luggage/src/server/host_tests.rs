@@ -177,8 +177,12 @@ impl Host {
             let abandoned = CancellationToken::new();
             let _log = logging::init(abandoned.clone());
             let path = PathBuf::from(path);
-            let (store, _) =
-                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let (store, _) = SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_ollama::model(),
+            )
+            .unwrap();
             let fault = if std::env::var_os(CHILD_CLEAN).is_some() {
                 Fault::Clean
             } else {

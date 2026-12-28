@@ -1,0 +1,17 @@
+[package]
+name = "luggage-ollama"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+luggage-application = { path = "../luggage-application", version = "0.1.0" }
+luggage-domain = { path = "../luggage-domain", version = "0.1.0" }
+luggage-local-http = { path = "../luggage-local-http", version = "0.1.0" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+luggage-contracts = { path = "../luggage-contracts" }

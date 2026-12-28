@@ -1,4 +1,5 @@
 mod lexical;
+mod semantic;
 mod vault;
 
 use std::{
@@ -7,37 +8,50 @@ use std::{
     sync::Mutex,
 };
 
-use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure};
+use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure, VaultId};
 use luggage_domain::{
-    AcceptedJob, ContentHash, DomainError, JobId, LexicalState, RequestId, SourceKey,
-    SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, DomainError, EmbeddingModel, JobId, LexicalState, RequestId,
+    SemanticState, SourceKey, SourceReceipt, VaultName,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub struct SqliteStore {
     vault: VaultName,
+    vault_id: VaultId,
     location: (PathBuf, (u64, u64)),
     read: Mutex<Connection>,
     extraction: Mutex<Connection>,
+    semantic: Mutex<Connection>,
     search: Mutex<Connection>,
     // Drop read connections before the writer so SQLite can clean up the WAL.
     write: Mutex<Connection>,
 }
 
 impl SqliteStore {
-    pub fn open(path: &Path, name: VaultName) -> Result<(Self, bool), DomainError> {
-        let (write, [read, extraction, search], created, location) = vault::open(path, &name)?;
+    pub fn open(
+        path: &Path,
+        name: VaultName,
+        model: EmbeddingModel<'_>,
+    ) -> Result<(Self, bool), DomainError> {
+        let (write, [read, extraction, semantic, search], created, location, vault_id) =
+            vault::open(path, vault::Spec { name: &name, model })?;
         Ok((
             Self {
                 vault: name,
+                vault_id,
                 location,
                 write: Mutex::new(write),
                 read: Mutex::new(read),
                 extraction: Mutex::new(extraction),
+                semantic: Mutex::new(semantic),
                 search: Mutex::new(search),
             },
             created,
         ))
+    }
+
+    pub fn vault_id(&self) -> VaultId {
+        self.vault_id
     }
 
     /// Take the exclusive server lock; the returned file holds it until closed.
@@ -70,7 +84,8 @@ impl SqliteStore {
         let mut statement = db
             .prepare(
                 "SELECT s.key, r.hash, length(o.original),
-                        j.source_id IS r.source_id AND s.id IS NOT NULL AND o.revision_id IS NOT NULL, r.lexical
+                        j.source_id IS r.source_id AND s.id IS NOT NULL AND o.revision_id IS NOT NULL,
+                        r.lexical, r.semantic
                  FROM job_revisions j
                  LEFT JOIN revisions r ON r.id=j.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id
@@ -94,11 +109,21 @@ impl SqliteStore {
                     .map_err(|_| corrupt())?,
             )
             .ok_or_else(corrupt)?;
+            let semantic = SemanticState::parse(
+                row.get_ref(5)
+                    .and_then(|v| Ok(v.as_str()?))
+                    .map_err(|_| corrupt())?,
+            )
+            .ok_or_else(corrupt)?;
+            if !semantic.valid_for(lexical) {
+                return Err(corrupt());
+            }
             sources.push(SourceReceipt {
                 key,
                 hash: ContentHash::new(hash),
                 bytes: bytes.try_into().map_err(|_| corrupt())?,
                 lexical,
+                semantic,
             });
         }
         if sources.is_empty() {
@@ -290,6 +315,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &dir.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
         )
         .unwrap();
         let job = JobId::new("job".into()).unwrap();
@@ -323,6 +349,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &dir.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
         )
         .unwrap();
         let job = JobId::new("on-overlap".into()).unwrap();
@@ -376,6 +403,7 @@ mod tests {
             let (store, new) = SqliteStore::open(
                 &dir.path().join("vault"),
                 VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model(),
             )
             .unwrap();
             assert_eq!(new, created);
@@ -401,8 +429,12 @@ mod tests {
             (String::new(), "storage_full", vec![0; 128 * 1024]),
         ] {
             let path = dir.path().join(cause);
-            let (store, _) =
-                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let (store, _) = SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model(),
+            )
+            .unwrap();
             {
                 let db = store.write.lock().unwrap();
                 if limit.is_empty() {

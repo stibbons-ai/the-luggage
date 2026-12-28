@@ -9,5 +9,8 @@ repository.workspace = true
 [dependencies]
 luggage-application = { version = "0.1.0", path = "../luggage-application" }
 luggage-domain = { version = "0.1.0", path = "../luggage-domain" }
-rusqlite = { version = "0.32.1", default-features = false, features = ["bundled", "hooks"] }
+rusqlite = { version = "0.32.1", default-features = false, features = ["blob", "bundled", "hooks"] }
 tempfile = "3.27.0"
+
+[dev-dependencies]
+luggage-contracts = { path = "../luggage-contracts" }

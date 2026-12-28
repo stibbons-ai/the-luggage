@@ -1,0 +1,196 @@
+use std::time::Duration;
+
+use luggage_application::{Point, PointId, VaultId, VectorError, VectorReadError, VectorStore};
+use luggage_local_http::{HttpError, LocalHttp, Method, Reply};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const DEADLINE: Duration = Duration::from_secs(3);
+const MAX_REPLY: usize = 256 * 1024;
+
+pub struct Qdrant {
+    http: LocalHttp,
+    collection: String,
+    points: String,
+    dimensions: u32,
+}
+
+impl Qdrant {
+    pub fn new(url: &str, vault: VaultId, dimensions: u32) -> Result<Self, HttpError> {
+        let collection = format!("/collections/luggage-{vault}");
+        let points = format!("{collection}/points");
+        Ok(Self {
+            http: LocalHttp::new(url)?,
+            collection,
+            points,
+            dimensions,
+        })
+    }
+
+    fn ensure_collection(&self) -> Result<(), VectorError> {
+        let mut reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
+        if reply.status == 404 {
+            let config = json!({"vectors": {"size": self.dimensions, "distance": "Cosine"}});
+            let created = self.send(
+                Method::PUT,
+                &self.collection,
+                Some("timeout=2"),
+                Some(&config),
+            )?;
+            if created.status != 409 && !created.success() {
+                return Err(VectorError::Http);
+            }
+            // Even another creator's success must match this vault's configuration.
+            reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
+            // A losing creator can see a registered collection before its shard is ready.
+            if created.status == 409 && matches!(reply.status, 404 | 500) {
+                return Err(VectorError::CollectionCreating);
+            }
+        }
+        let result: Value = decode(reply)?;
+        let vectors = result
+            .pointer("/config/params/vectors")
+            .ok_or(VectorError::ReplyInvalid)?;
+        if vectors.get("size").and_then(Value::as_u64) != Some(u64::from(self.dimensions))
+            || vectors.get("distance").and_then(Value::as_str) != Some("Cosine")
+        {
+            return Err(VectorError::CollectionMismatch);
+        }
+        Ok(())
+    }
+
+    fn send<T: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Option<&T>,
+    ) -> Result<Reply, VectorError> {
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| VectorError::Transport)?;
+        self.http
+            .request(method, path, query, body, DEADLINE, MAX_REPLY)
+            .map_err(|error| match error {
+                HttpError::Connect => VectorError::Connect,
+                HttpError::Timeout => VectorError::Timeout,
+                HttpError::BodyTooLarge => VectorError::ReplyTooLarge,
+                HttpError::BodyTruncated => VectorError::ReplyTruncated,
+                HttpError::Url | HttpError::Client | HttpError::Transport => VectorError::Transport,
+            })
+    }
+}
+
+impl VectorStore for Qdrant {
+    fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
+        self.ensure_collection()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = json!({
+            "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "with_payload": false, "with_vector": false,
+        });
+        #[derive(Deserialize)]
+        struct Found {
+            id: String,
+        }
+        let found: Vec<Found> =
+            decode(self.send(Method::POST, &self.points, None, Some(&request))?)?;
+        let mut missing = ids.to_vec();
+        for entry in found {
+            let id = PointId::parse(&entry.id).ok_or(VectorError::ReplyInvalid)?;
+            if !missing.contains(&id) {
+                return Err(VectorError::ReplyInvalid.into());
+            }
+            missing.retain(|candidate| *candidate != id);
+        }
+        Ok(missing)
+    }
+
+    fn upsert(&self, points: &[Point]) -> Result<(), VectorError> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            source_key: &'a str,
+            revision_hash: String,
+            position: u64,
+            start: usize,
+            end: usize,
+        }
+        #[derive(Serialize)]
+        struct Record<'a> {
+            id: String,
+            vector: &'a [f32],
+            payload: Payload<'a>,
+        }
+        #[derive(Serialize)]
+        struct Upsert<'a> {
+            points: Vec<Record<'a>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Status {
+            Completed,
+            Acknowledged,
+            WaitTimeout,
+        }
+        #[derive(Deserialize)]
+        struct Update {
+            status: Status,
+        }
+        let body = Upsert {
+            points: points
+                .iter()
+                .map(|point| Record {
+                    id: point.id.to_string(),
+                    vector: &point.vector,
+                    payload: Payload {
+                        source_key: point.payload.key.as_str(),
+                        revision_hash: point.payload.hash.to_string(),
+                        position: point.payload.position,
+                        start: point.payload.start,
+                        end: point.payload.end,
+                    },
+                })
+                .collect(),
+        };
+        let reply = self.send(
+            Method::PUT,
+            &self.points,
+            Some("wait=true&timeout=2"),
+            Some(&body),
+        )?;
+        if reply.status == 504 {
+            return Err(VectorError::WaitTimeout);
+        }
+        let update: Update = decode(reply)?;
+        match update.status {
+            Status::Completed => Ok(()),
+            Status::Acknowledged => Err(VectorError::Acknowledged),
+            Status::WaitTimeout => Err(VectorError::WaitTimeout),
+        }
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(reply: Reply) -> Result<T, VectorError> {
+    if !reply.success() {
+        return Err(VectorError::Http);
+    }
+    #[derive(Deserialize)]
+    struct Envelope<T> {
+        status: String,
+        result: T,
+    }
+    let decoded: Envelope<T> = serde_json::from_slice(&reply.body).map_err(|error| {
+        if error.is_eof() {
+            VectorError::ReplyTruncated
+        } else {
+            VectorError::ReplyInvalid
+        }
+    })?;
+    if decoded.status != "ok" {
+        return Err(VectorError::ReplyInvalid);
+    }
+    Ok(decoded.result)
+}

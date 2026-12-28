@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::LexicalState;
+use crate::{JobState, LexicalState, SemanticState};
 
 macro_rules! validated_string {
     ($name:ident, $valid:expr) => {
@@ -55,6 +55,60 @@ impl fmt::Display for ContentHash {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EmbeddingModel<'a> {
+    name: &'a str,
+    digest: &'a str,
+    dimensions: u32,
+    document_prefix: &'a str,
+    query_prefix: &'a str,
+}
+
+impl<'a> EmbeddingModel<'a> {
+    pub fn new(
+        name: &'a str,
+        digest: &'a str,
+        dimensions: u32,
+        document_prefix: &'a str,
+        query_prefix: &'a str,
+    ) -> Option<Self> {
+        (visible_id(name)
+            && digest.strip_prefix("sha256:").is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && dimensions != 0
+            && [document_prefix, query_prefix]
+                .iter()
+                .all(|prefix| prefix.len() <= 1024 && !prefix.contains('\0')))
+        .then_some(Self {
+            name,
+            digest,
+            dimensions,
+            document_prefix,
+            query_prefix,
+        })
+    }
+
+    pub const fn name(self) -> &'a str {
+        self.name
+    }
+    pub const fn digest(self) -> &'a str {
+        self.digest
+    }
+    pub const fn dimensions(self) -> u32 {
+        self.dimensions
+    }
+    pub const fn document_prefix(self) -> &'a str {
+        self.document_prefix
+    }
+    pub const fn query_prefix(self) -> &'a str {
+        self.query_prefix
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct AcceptedJob {
     pub job_id: JobId,
@@ -70,6 +124,7 @@ pub struct SourceReceipt {
     pub hash: ContentHash,
     pub bytes: u64,
     pub lexical: LexicalState,
+    pub semantic: SemanticState,
 }
 
 impl AcceptedJob {
@@ -83,6 +138,26 @@ impl AcceptedJob {
             }
         }
         state
+    }
+
+    pub fn semantic(&self) -> SemanticState {
+        let mut state = SemanticState::Ready;
+        for source in &self.sources {
+            match source.semantic {
+                SemanticState::Pending => return SemanticState::Pending,
+                SemanticState::Failed => state = SemanticState::Failed,
+                SemanticState::Ready => (),
+            }
+        }
+        state
+    }
+
+    pub fn state(&self) -> JobState {
+        if self.lexical() == LexicalState::Ready && self.semantic() == SemanticState::Ready {
+            JobState::Succeeded
+        } else {
+            JobState::Accepted
+        }
     }
 }
 

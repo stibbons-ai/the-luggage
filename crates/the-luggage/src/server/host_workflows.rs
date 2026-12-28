@@ -12,7 +12,12 @@ fn symlink_retarget_after_verification_does_not_redirect_durare() {
     let verified = dir.path().join("verified");
     let other = dir.path().join("other");
     for vault in [&verified, &other] {
-        SqliteStore::open(vault, VaultName::new("work".into()).unwrap()).unwrap();
+        SqliteStore::open(
+            vault,
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
     }
     let original = fs::read(&other).unwrap();
     std::os::unix::fs::symlink(&verified, &path).unwrap();
@@ -86,7 +91,7 @@ fn reconciliation_panic_is_redacted_and_attributed_to_job_and_revision() {
     );
     db.execute_batch(
         "UPDATE sources SET active_revision_id=NULL;
-         UPDATE revisions SET lexical='pending';",
+         UPDATE revisions SET lexical='pending', semantic='pending';",
     )
     .unwrap();
     drop(db);

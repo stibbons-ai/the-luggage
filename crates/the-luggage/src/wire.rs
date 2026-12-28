@@ -9,14 +9,16 @@ pub fn receipt(job: &AcceptedJob) -> Value {
     let sources = job.sources.iter().map(|source| json!({
         "key": source.key.as_str(), "sha256": source.hash.to_string(), "bytes": source.bytes,
         "lexical": source.lexical.as_str(),
+        "semantic": source.semantic.as_str(),
     })).collect::<Vec<_>>();
     let mut result = json!({
         "schema_version": 1,
         "job_id": job.job_id.as_str(),
         "request_id": job.request_id.as_str(),
         "vault": job.vault.as_str(),
-        "state": "accepted",
+        "state": job.state().as_str(),
         "lexical": job.lexical().as_str(),
+        "semantic": job.semantic().as_str(),
         "accepted_at_unix_ms": job.accepted_at_unix_ms,
     });
     result["sources"] = Value::Array(sources);

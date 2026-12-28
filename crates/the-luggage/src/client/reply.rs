@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use luggage_domain::{
     AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalHit, LexicalState, RequestId,
-    Retryability, SearchResult, SourceKey, SourceReceipt, VaultName,
+    Retryability, SearchResult, SemanticState, SourceKey, SourceReceipt, VaultName,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -50,6 +50,7 @@ struct Receipt {
     vault: String,
     state: String,
     lexical: String,
+    semantic: String,
     accepted_at_unix_ms: i64,
     sources: Vec<Source>,
 }
@@ -60,6 +61,7 @@ struct Source {
     sha256: String,
     bytes: u64,
     lexical: String,
+    semantic: String,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +156,6 @@ fn object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Option<T> {
 
 fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
     if receipt.schema_version != 1
-        || receipt.state != "accepted"
         || receipt.job_id != id.as_str()
         || receipt.sources.is_empty()
         || receipt.request_id.contains(token)
@@ -174,11 +175,17 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
             {
                 return None;
             }
+            let lexical = LexicalState::parse(&source.lexical)?;
+            let semantic = SemanticState::parse(&source.semantic)?;
+            if !semantic.valid_for(lexical) {
+                return None;
+            }
             Some(SourceReceipt {
                 key: SourceKey::new(source.key)?,
                 hash: hash(&source.sha256)?,
                 bytes: source.bytes,
-                lexical: LexicalState::parse(&source.lexical)?,
+                lexical,
+                semantic,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -193,7 +200,10 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
         accepted_at_unix_ms: receipt.accepted_at_unix_ms,
         sources,
     };
-    (receipt.lexical == job.lexical().as_str()).then(|| wire::receipt(&job))
+    (receipt.lexical == job.lexical().as_str()
+        && receipt.semantic == job.semantic().as_str()
+        && receipt.state == job.state().as_str())
+    .then(|| wire::receipt(&job))
 }
 
 fn search(reply: SearchReply, token: &str) -> Option<Value> {

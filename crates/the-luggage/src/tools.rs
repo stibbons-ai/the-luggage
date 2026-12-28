@@ -423,6 +423,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &dir.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let store = Arc::new(store);

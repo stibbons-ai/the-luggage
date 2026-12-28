@@ -6,18 +6,32 @@ use std::{
     time::Duration,
 };
 
-use luggage_application::{StoreError, StoreFailure};
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultName};
-use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
+use luggage_application::{StoreError, StoreFailure, VaultId};
+use luggage_domain::{
+    DomainError, EffectStatus, EmbeddingModel, ErrorCode, Retryability, VaultName,
+};
+use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, params};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 // Workflow checkpoints share the write lock; stay below the server's call and shutdown deadlines.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
-type Opened = (Connection, [Connection; 3], bool, (PathBuf, (u64, u64)));
+type Opened = (
+    Connection,
+    [Connection; 4],
+    bool,
+    (PathBuf, (u64, u64)),
+    VaultId,
+);
 
-pub(crate) fn open(path: &Path, vault: &VaultName) -> Result<Opened, DomainError> {
+#[derive(Clone, Copy)]
+pub(super) struct Spec<'a> {
+    pub name: &'a VaultName,
+    pub model: EmbeddingModel<'a>,
+}
+
+pub(super) fn open(path: &Path, vault: Spec<'_>) -> Result<Opened, DomainError> {
     open_with_wal_sync(path, vault, flush_wal)
 }
 
@@ -34,7 +48,7 @@ fn flush_wal(file: &File) -> io::Result<()> {
 
 fn open_with_wal_sync(
     path: &Path,
-    vault: &VaultName,
+    vault: Spec<'_>,
     sync_wal: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<Opened, DomainError> {
     let parent = path
@@ -69,7 +83,7 @@ fn open_with_wal_sync(
     let identity = identity(&path)?;
     let main_conclusive = verify_main(&path, vault)?;
     let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
-    verify(&read, vault)?;
+    let vault_id = verify(&read, vault)?;
     if !main_conclusive {
         // A WAL can restore page 1 without restoring the missing pages it describes.
         let result: String = read
@@ -89,9 +103,13 @@ fn open_with_wal_sync(
         Err(error) => return Err(file_error(error)),
     }
     let extraction = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    let semantic = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
     let search = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
-    verify(&extraction, vault)?;
-    verify(&search, vault)?;
+    for db in [&extraction, &semantic, &search] {
+        if verify(db, vault)? != vault_id {
+            return Err(startup_error("vault_file_replaced"));
+        }
+    }
     super::lexical::prepare(&search).map_err(sql_error)?;
     let write = open_writer(&path, identity, vault)?;
     let mode: String = write
@@ -105,7 +123,13 @@ fn open_with_wal_sync(
     File::open(path.parent().expect("canonical vault file has a parent"))
         .and_then(|dir| dir.sync_all())
         .map_err(file_error)?;
-    Ok((write, [read, extraction, search], new, (path, identity)))
+    Ok((
+        write,
+        [read, extraction, semantic, search],
+        new,
+        (path, identity),
+        vault_id,
+    ))
 }
 
 fn orphaned_sidecar(path: &Path) -> Result<bool, DomainError> {
@@ -132,7 +156,7 @@ fn identity(path: &Path) -> Result<(u64, u64), DomainError> {
 fn open_writer(
     path: &Path,
     expected: (u64, u64),
-    vault: &VaultName,
+    vault: Spec<'_>,
 ) -> Result<Connection, DomainError> {
     let db =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
@@ -149,7 +173,7 @@ fn open_writer(
     Ok(db)
 }
 
-fn verify_main(path: &Path, vault: &VaultName) -> Result<bool, DomainError> {
+fn verify_main(path: &Path, vault: Spec<'_>) -> Result<bool, DomainError> {
     use std::fmt::Write as _;
 
     let mut uri = String::from("file:");
@@ -166,10 +190,10 @@ fn verify_main(path: &Path, vault: &VaultName) -> Result<bool, DomainError> {
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
-    .and_then(|db| mismatch(&db, vault));
+    .and_then(|db| checked_id(&db, vault));
     match result {
-        Ok(Some(cause)) => Err(startup_error(cause)),
-        Ok(None) => Ok(true),
+        Ok(Err(cause)) => Err(startup_error(cause)),
+        Ok(Ok(_)) => Ok(true),
         Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
             Err(sql_error(error))
         }
@@ -203,7 +227,7 @@ fn enable_wal(db: &Connection) -> Result<(), DomainError> {
     }
 }
 
-fn create(path: &Path, parent: &Path, vault: &VaultName) -> Result<bool, DomainError> {
+fn create(path: &Path, parent: &Path, vault: Spec<'_>) -> Result<bool, DomainError> {
     let file = tempfile::Builder::new()
         .prefix(".luggage-init-")
         .tempfile_in(parent)
@@ -220,8 +244,16 @@ fn create(path: &Path, parent: &Path, vault: &VaultName) -> Result<bool, DomainE
     tx.execute_batch(include_str!("schema.sql"))
         .map_err(sql_error)?;
     tx.execute(
-        "INSERT INTO vault VALUES (1, ?1, 'sqlite')",
-        [vault.as_str()],
+        "INSERT INTO vault VALUES (1, ?1, 'sqlite', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            vault.name.as_str(),
+            VaultId::random().to_string(),
+            vault.model.name(),
+            vault.model.digest(),
+            vault.model.dimensions(),
+            vault.model.document_prefix(),
+            vault.model.query_prefix(),
+        ],
     )
     .map_err(sql_error)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)
@@ -240,28 +272,37 @@ fn create(path: &Path, parent: &Path, vault: &VaultName) -> Result<bool, DomainE
     }
 }
 
-fn verify(db: &Connection, vault: &VaultName) -> Result<(), DomainError> {
-    match mismatch(db, vault).map_err(sql_error)? {
-        Some(cause) => Err(startup_error(cause)),
-        None => Ok(()),
-    }
+fn verify(db: &Connection, vault: Spec<'_>) -> Result<VaultId, DomainError> {
+    checked_id(db, vault)
+        .map_err(sql_error)?
+        .map_err(startup_error)
 }
 
-fn mismatch(db: &Connection, vault: &VaultName) -> rusqlite::Result<Option<&'static str>> {
+fn checked_id(db: &Connection, vault: Spec<'_>) -> rusqlite::Result<Result<VaultId, &'static str>> {
     let id: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     if id != APPLICATION_ID {
-        return Ok(Some("foreign_vault"));
+        return Ok(Err("foreign_vault"));
     }
     let version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != SCHEMA_VERSION {
-        return Ok(Some("unsupported_vault_schema"));
+        return Ok(Err("unsupported_vault_schema"));
     }
-    let (name, backend): (String, String) = db.query_row(
-        "SELECT name, backend FROM vault WHERE singleton=1",
+    db.query_row(
+        "SELECT name, backend, uuid, model_name, model_digest, model_dimensions,
+                document_prefix, query_prefix FROM vault WHERE singleton=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((name != vault.as_str() || backend != "sqlite").then_some("vault_identity_mismatch"))
+        |row| {
+            let text = |index| -> rusqlite::Result<&str> { Ok(row.get_ref(index)?.as_str()?) };
+            if text(0)? != vault.name.as_str() || text(1)? != "sqlite" {
+                return Ok(Err("vault_identity_mismatch"));
+            }
+            let recorded = EmbeddingModel::new(text(3)?, text(4)?, row.get(5)?, text(6)?, text(7)?);
+            if recorded != Some(vault.model) {
+                return Ok(Err("embedding_model_mismatch"));
+            }
+            Ok(VaultId::parse(text(2)?).ok_or("storage_corrupt"))
+        },
+    )
 }
 
 fn startup_error(cause: &'static str) -> DomainError {
@@ -318,12 +359,19 @@ fn store_error(error: StoreError) -> DomainError {
 mod tests {
     use super::*;
 
+    fn spec(name: &VaultName) -> Spec<'_> {
+        Spec {
+            name,
+            model: luggage_contracts::model(),
+        }
+    }
+
     fn with_recovered_wal() -> (tempfile::TempDir, VaultName) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault");
         let name = VaultName::new("work".into()).unwrap();
-        create(&path, dir.path(), &name).unwrap();
-        let db = open_writer(&path, identity(&path).unwrap(), &name).unwrap();
+        create(&path, dir.path(), spec(&name)).unwrap();
+        let db = open_writer(&path, identity(&path).unwrap(), spec(&name)).unwrap();
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .unwrap();
         db.execute_batch(
@@ -338,7 +386,7 @@ mod tests {
     fn open_calls_wal_flush_once_on_recovery() {
         let (dir, name) = with_recovered_wal();
         WAL_FLUSH_CALLS.set(0);
-        open(&dir.path().join("vault"), &name).unwrap();
+        open(&dir.path().join("vault"), spec(&name)).unwrap();
         assert_eq!(WAL_FLUSH_CALLS.get(), 1);
     }
 
@@ -350,7 +398,7 @@ mod tests {
         assert!(expected.len() > 0);
 
         let mut synced = false;
-        let (_, [read, ..], _, _) = open_with_wal_sync(&path, &name, |file| {
+        let (_, [read, ..], _, _, _) = open_with_wal_sync(&path, spec(&name), |file| {
             let actual = file.metadata().unwrap();
             assert_eq!(
                 (actual.dev(), actual.ino()),
@@ -376,7 +424,8 @@ mod tests {
         let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
         assert!(!before.1.is_empty());
 
-        let result = open_with_wal_sync(&path, &name, |_| Err(io::Error::other("sync failed")));
+        let result =
+            open_with_wal_sync(&path, spec(&name), |_| Err(io::Error::other("sync failed")));
         assert_eq!(result.unwrap_err().cause, "vault_file_io");
         assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
     }
@@ -385,7 +434,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault");
         let name = VaultName::new("work".into()).unwrap();
-        create(&path, dir.path(), &name).unwrap();
+        create(&path, dir.path(), spec(&name)).unwrap();
         let db = Connection::open(path).unwrap();
         db.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
         drop(db);
@@ -396,7 +445,7 @@ mod tests {
     #[test]
     fn missing_wal_needs_no_flush() {
         let (dir, name) = without_wal();
-        open_with_wal_sync(&dir.path().join("vault"), &name, |_| {
+        open_with_wal_sync(&dir.path().join("vault"), spec(&name), |_| {
             panic!("no WAL to flush")
         })
         .unwrap();
@@ -407,8 +456,9 @@ mod tests {
         let (dir, name) = without_wal();
         let wal = dir.path().join("vault-wal");
         std::os::unix::fs::symlink(&wal, &wal).unwrap();
-        let result =
-            open_with_wal_sync(&dir.path().join("vault"), &name, |_| panic!("unopened WAL"));
+        let result = open_with_wal_sync(&dir.path().join("vault"), spec(&name), |_| {
+            panic!("unopened WAL")
+        });
         assert_eq!(result.unwrap_err().cause, "vault_file_io");
     }
 
@@ -418,7 +468,7 @@ mod tests {
         let path = dir.path().join("vault");
         let wal = dir.path().join("vault-wal");
         let name = VaultName::new("work".into()).unwrap();
-        create(&path, dir.path(), &name).unwrap();
+        create(&path, dir.path(), spec(&name)).unwrap();
         let expected = identity(&path).unwrap();
         let db = Connection::open(&path).unwrap();
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
@@ -430,12 +480,14 @@ mod tests {
 
         let other = VaultName::new("other".into()).unwrap();
         assert_eq!(
-            open_writer(&path, expected, &other).unwrap_err().cause,
+            open_writer(&path, expected, spec(&other))
+                .unwrap_err()
+                .cause,
             "vault_identity_mismatch"
         );
         assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
 
-        drop(open_writer(&path, expected, &name).unwrap());
+        drop(open_writer(&path, expected, spec(&name)).unwrap());
         assert!(!wal.exists());
         assert_ne!(fs::read(&path).unwrap(), before.0);
     }
@@ -448,23 +500,23 @@ mod tests {
             let displaced = dir.path().join("displaced");
             let replacement = dir.path().join("replacement");
             let name = VaultName::new("work".into()).unwrap();
-            create(&path, dir.path(), &name).unwrap();
+            create(&path, dir.path(), spec(&name)).unwrap();
             if foreign {
                 Connection::open(&replacement)
                     .unwrap()
                     .execute_batch("CREATE TABLE sample (id INTEGER)")
                     .unwrap();
             } else {
-                create(&replacement, dir.path(), &name).unwrap();
+                create(&replacement, dir.path(), spec(&name)).unwrap();
             }
             let original_bytes = fs::read(&path).unwrap();
             let replacement_bytes = fs::read(&replacement).unwrap();
             let expected = identity(&path).unwrap();
             let read = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-            verify(&read, &name).unwrap();
+            verify(&read, spec(&name)).unwrap();
             fs::rename(&path, &displaced).unwrap();
             fs::rename(&replacement, &path).unwrap();
-            let result = open_writer(&path, expected, &name);
+            let result = open_writer(&path, expected, spec(&name));
             assert_eq!(fs::read(displaced).unwrap(), original_bytes);
             assert_eq!(fs::read(path).unwrap(), replacement_bytes);
             assert_eq!(result.unwrap_err().cause, "vault_file_replaced");

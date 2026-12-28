@@ -1,0 +1,272 @@
+use luggage_domain::{DomainError, EmbeddingModel, LexicalHit, RevisionId};
+use sha2::{Digest, Sha256};
+use uuid::{Builder, Uuid};
+
+use crate::{
+    EmbedError, Embedder, Point, PointId, PointPayload, SemanticStore, SemanticStoreError,
+    VectorError, VectorReadError, VectorStore,
+};
+
+pub const MAX_EMBEDDING_TOKENS: usize = 2048;
+pub const MAX_INDEX_BATCH: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndexCursor {
+    pub position: u64,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexBatch {
+    More(IndexCursor),
+    Done,
+}
+
+#[derive(Debug)]
+pub enum IndexError {
+    Store(SemanticStoreError),
+    Embed(EmbedError),
+    Missing(VectorReadError),
+    Upsert(VectorError),
+}
+
+impl From<IndexError> for DomainError {
+    fn from(error: IndexError) -> Self {
+        match error {
+            IndexError::Store(error) => error.into(),
+            IndexError::Embed(error) => error.into(),
+            IndexError::Missing(error) => error.into(),
+            IndexError::Upsert(error) => error.into(),
+        }
+    }
+}
+
+pub struct Indexing<'a> {
+    store: &'a dyn SemanticStore,
+    embedder: &'a dyn Embedder,
+    vectors: &'a dyn VectorStore,
+    model: EmbeddingModel<'a>,
+}
+
+struct Chunk {
+    payload: PointPayload,
+    input: String,
+    id: PointId,
+}
+
+impl<'a> Indexing<'a> {
+    pub fn new(
+        store: &'a dyn SemanticStore,
+        embedder: &'a dyn Embedder,
+        vectors: &'a dyn VectorStore,
+        model: EmbeddingModel<'a>,
+    ) -> Self {
+        Self {
+            store,
+            embedder,
+            vectors,
+            model,
+        }
+    }
+
+    /// Advance only past confirmed points. Replaying a cursor first reconciles any ambiguous write.
+    pub fn index_batch(
+        &self,
+        revision: RevisionId,
+        start: IndexCursor,
+    ) -> Result<IndexBatch, IndexError> {
+        let mut budget = MAX_EMBEDDING_TOKENS;
+        loop {
+            let (chunks, next) = self.plan(revision, start, budget)?;
+            if chunks.is_empty() {
+                return Ok(next);
+            }
+            let ids: Vec<_> = chunks.iter().map(|chunk| chunk.id).collect();
+            let missing = self.vectors.missing(&ids).map_err(IndexError::Missing)?;
+            if missing.is_empty() {
+                return Ok(next);
+            }
+            if missing.iter().any(|id| !ids.contains(id)) {
+                return Err(IndexError::Missing(VectorError::ReplyInvalid.into()));
+            }
+            let needed: Vec<_> = chunks
+                .into_iter()
+                .filter(|chunk| missing.contains(&chunk.id))
+                .collect();
+            let inputs: Vec<_> = needed.iter().map(|chunk| chunk.input.as_str()).collect();
+            let embeddings = match self.embedder.embed(&inputs) {
+                Ok(vectors) => vectors,
+                Err(EmbedError::ContextLimit) if budget > 1 => {
+                    budget /= 2;
+                    continue;
+                }
+                Err(EmbedError::ContextLimit) => {
+                    return Err(IndexError::Embed(EmbedError::Unsplittable));
+                }
+                Err(error) => return Err(IndexError::Embed(error)),
+            };
+            if embeddings.len() != needed.len() {
+                return Err(IndexError::Embed(EmbedError::VectorCount));
+            }
+            for vector in &embeddings {
+                if vector.len() != self.model.dimensions() as usize {
+                    return Err(IndexError::Embed(EmbedError::VectorDimensions));
+                }
+                if vector.iter().any(|value| !value.is_finite()) {
+                    return Err(IndexError::Embed(EmbedError::VectorNonFinite));
+                }
+            }
+            let points: Vec<_> = needed
+                .into_iter()
+                .zip(embeddings)
+                .map(|(chunk, vector)| Point {
+                    id: chunk.id,
+                    payload: chunk.payload,
+                    vector,
+                })
+                .collect();
+            self.vectors.upsert(&points).map_err(IndexError::Upsert)?;
+            return Ok(next);
+        }
+    }
+
+    fn plan(
+        &self,
+        revision: RevisionId,
+        mut cursor: IndexCursor,
+        budget: usize,
+    ) -> Result<(Vec<Chunk>, IndexBatch), IndexError> {
+        let mut chunks = Vec::new();
+        for _ in 0..MAX_INDEX_BATCH {
+            let Some(memory) = self
+                .store
+                .pending_memory(revision, cursor.position, cursor.offset, budget * 4)
+                .map_err(IndexError::Store)?
+            else {
+                return Ok((chunks, IndexBatch::Done));
+            };
+            let text = memory.text.trim_start();
+            let start = cursor.offset + memory.text.len() - text.len();
+            let end =
+                if text.is_empty() {
+                    start
+                } else {
+                    let mut input = String::new();
+                    input.push_str(self.model.document_prefix());
+                    input.push_str(memory.key.as_str());
+                    input.push('\n');
+                    if let Some(heading) = memory.heading.as_deref().filter(|heading| {
+                        start != 0 && heading.len() <= LexicalHit::MAX_HEADING_BYTES
+                    }) {
+                        input.push_str(heading);
+                        input.push('\n');
+                    }
+                    input.push('\n');
+                    let (length, input) = self
+                        .fit(input, text, memory.end_of_memory, budget)
+                        .map_err(IndexError::Embed)?;
+                    let end = start + length;
+                    let payload = PointPayload {
+                        key: memory.key,
+                        hash: memory.hash,
+                        position: cursor.position,
+                        start,
+                        end,
+                    };
+                    let id = point_id(&payload, &input);
+                    chunks.push(Chunk { payload, input, id });
+                    end
+                };
+            if memory.end_of_memory && end - cursor.offset == memory.text.len() {
+                cursor = IndexCursor {
+                    position: cursor.position + 1,
+                    offset: 0,
+                };
+            } else {
+                cursor.offset = end;
+            }
+        }
+        Ok((chunks, IndexBatch::More(cursor)))
+    }
+
+    fn fit(
+        &self,
+        mut input: String,
+        text: &str,
+        end_of_memory: bool,
+        budget: usize,
+    ) -> Result<(usize, String), EmbedError> {
+        let context = input.len();
+        let count = |input: &mut String, length| {
+            input.truncate(context);
+            input.push_str(&text[..length]);
+            self.embedder.count_tokens(input)
+        };
+        let mut end = text.len();
+        let mut tokens = count(&mut input, end)?;
+        while tokens > budget {
+            let next = text.floor_char_boundary(end / 2);
+            if next == 0 {
+                let first = text.ceil_char_boundary(1);
+                if first == end {
+                    return Err(EmbedError::Unsplittable);
+                }
+                end = first;
+            } else {
+                end = next;
+            }
+            tokens = count(&mut input, end)?;
+        }
+        if (end < text.len() || !end_of_memory)
+            && let Some(boundary) = natural_boundary(&text[..end])
+            && boundary < end
+        {
+            if (tokens.div_ceil(2)..=budget).contains(&count(&mut input, boundary)?) {
+                return Ok((boundary, input));
+            }
+            input.truncate(context);
+            input.push_str(&text[..end]);
+        }
+        Ok((end, input))
+    }
+}
+
+fn natural_boundary(text: &str) -> Option<usize> {
+    let tail = text.ceil_char_boundary(text.len() / 2);
+    let tail_text = &text[tail..];
+    let paragraph = ["\n\n", "\r\n\r\n"]
+        .into_iter()
+        .filter_map(|separator| tail_text.rfind(separator).map(|at| at + separator.len()))
+        .max();
+    let end = paragraph
+        .or_else(|| tail_text.rfind('\n').map(|at| at + 1))
+        .or_else(|| {
+            tail_text.char_indices().rev().find_map(|(at, c)| {
+                let end = at + c.len_utf8();
+                (matches!(c, '.' | '!' | '?' | '。' | '！' | '？')
+                    && tail_text[end..].starts_with(char::is_whitespace))
+                .then_some(end)
+            })
+        })
+        .or_else(|| {
+            tail_text
+                .char_indices()
+                .rev()
+                .find_map(|(at, c)| c.is_whitespace().then_some(at + c.len_utf8()))
+        });
+    end.map(|end| tail + end)
+}
+
+fn point_id(payload: &PointPayload, input: &str) -> PointId {
+    let mut sha = Sha256::new();
+    let key = payload.key.as_str().as_bytes();
+    sha.update((key.len() as u64).to_be_bytes());
+    sha.update(key);
+    sha.update(payload.hash.as_bytes());
+    sha.update(payload.position.to_be_bytes());
+    sha.update((payload.start as u64).to_be_bytes());
+    sha.update(input.as_bytes());
+    let mut bytes = Uuid::nil().into_bytes();
+    bytes.copy_from_slice(&sha.finalize()[..16]);
+    PointId(Builder::from_custom_bytes(bytes).into_uuid())
+}

@@ -16,7 +16,12 @@ fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
 async fn pool_rejects_replaced_vault_on_new_connection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let (path, identity) = location(&store);
     let pool = open_pool(&path, identity, 2).await.unwrap();
     let mut held = pool.acquire().await.unwrap();
@@ -99,6 +104,7 @@ async fn only_two_revisions_extract_at_once() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let store = Arc::new(store);
@@ -164,7 +170,12 @@ async fn stopped_native_dispatch_signals_abandonment() {
 async fn panicked_start_signals_abandonment() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let vault = location(&store);
     let abandoned = CancellationToken::new();
     let workflows = Workflows::launch(vault, Arc::new(store), Markdown, abandoned.clone(), |_| {
@@ -231,7 +242,12 @@ async fn seeded_recovery(
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let store = Arc::new(store);
     let job = Ingestion::new(store.clone(), |_: &JobId| ())
         .submit(
@@ -416,7 +432,7 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
         "UPDATE sources SET active_revision_id=NULL",
         "INSERT INTO memory_fts(memory_fts, rowid, body) SELECT 'delete', id, body FROM memories",
         "DELETE FROM memories",
-        "UPDATE revisions SET lexical='pending'",
+        "UPDATE revisions SET lexical='pending', semantic='pending'",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -491,7 +507,12 @@ async fn rejects_incompatible_revision_workflow_state() {
 async fn full_disk_does_not_leave_future_commits_in_a_savepoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let (path, identity) = location(&store);
     drop(store);
     let pool = open_pool(&path, identity, 1).await.unwrap();
@@ -579,7 +600,12 @@ impl Faulty {
 async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let store = Arc::new(store);
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
@@ -720,7 +746,12 @@ async fn scripted(
 ) -> Run {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (inner, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (inner, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let store = Arc::new(inner);
     let faulty = Arc::new(Faulty {
         revisions: Mutex::new(revisions),
@@ -764,6 +795,7 @@ async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let store = Arc::new(store);
@@ -884,7 +916,12 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
 async fn background_failures_are_attributed_once_to_their_jobs() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let store = Arc::new(store);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();

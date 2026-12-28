@@ -36,11 +36,12 @@ pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
         });
     print(result, json, |data| {
         println!(
-            "Job {}: {} in {} (lexical: {})",
+            "Job {}: {} in {} (lexical: {}; semantic: {})",
             text(data, "job_id"),
             text(data, "state"),
             text(data, "vault"),
-            text(data, "lexical")
+            text(data, "lexical"),
+            text(data, "semantic")
         );
         println!(
             "Request: {}; accepted at {} ms since Unix epoch",
@@ -50,11 +51,12 @@ pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
         if let Some(sources) = data["sources"].as_array() {
             for source in sources {
                 println!(
-                    "  {} ({} bytes, SHA-256 {}; lexical: {})",
+                    "  {} ({} bytes, SHA-256 {}; lexical: {}; semantic: {})",
                     text(source, "key"),
                     source["bytes"],
                     text(source, "sha256"),
-                    text(source, "lexical")
+                    text(source, "lexical"),
+                    text(source, "semantic")
                 );
             }
         }

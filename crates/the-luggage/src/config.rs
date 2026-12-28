@@ -30,23 +30,8 @@ impl ClientConfig {
         let url = file
             .url
             .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}/mcp"));
-        let invalid = || config_error(operation, "invalid_loopback_url");
-        let url = reqwest::Url::parse(&url).map_err(|_| invalid())?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        });
-        if url.scheme() != "http"
-            || !loopback
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid());
-        }
+        let url = luggage_local_http::loopback_url(&url)
+            .ok_or_else(|| config_error(operation, "invalid_loopback_url"))?;
         let token = load_token(
             file.token_file.as_deref(),
             file.token_env.as_deref(),
