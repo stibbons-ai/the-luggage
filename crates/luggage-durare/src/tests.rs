@@ -624,6 +624,15 @@ async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
 
 #[tokio::test]
 async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
+    check_collection_loss(false).await;
+}
+
+#[tokio::test]
+async fn failed_ready_memory_query_does_not_consume_collection_loss() {
+    check_collection_loss(true).await;
+}
+
+async fn check_collection_loss(fail_query: bool) {
     use luggage_contracts::{FakeEmbedder, FakeVectorStore};
     use luggage_domain::JobState;
 
@@ -655,9 +664,10 @@ async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
     ));
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorded = events.clone();
+    let faulty = Arc::new(Faulty::new(store.clone()));
     let workflows = Workflows::launch(
         location(&store),
-        store.clone(),
+        faulty.clone(),
         Markdown,
         &peers,
         CancellationToken::new(),
@@ -678,6 +688,7 @@ async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
             .submit(
                 RequestId::new(request.into()).unwrap(),
                 keys.into_iter()
+                    .take(if fail_query { 1 } else { keys.len() })
                     .map(|key| {
                         (
                             SourceKey::new(key.into()).unwrap(),
@@ -700,19 +711,33 @@ async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
                 events.lock().unwrap().is_empty(),
                 "first use of a new vault"
             );
+            if fail_query {
+                faulty
+                    .ready_memory_queries
+                    .lock()
+                    .unwrap()
+                    .push(StoreFailure::Io);
+            }
             vectors.lose_collection();
         }
     }
     workflows.shutdown().await;
-    assert_eq!(
-        *events.lock().unwrap(),
-        [(
-            ErrorCode::VectorStoreFailed,
-            "vector_collection_missing",
+    let mut expected = Vec::new();
+    if fail_query {
+        expected.push((
+            ErrorCode::StorageFailed,
+            "storage_io",
             EffectStatus::NotApplied,
-            Retryability::Retryable
-        )]
-    );
+            Retryability::Retryable,
+        ));
+    }
+    expected.push((
+        ErrorCode::VectorStoreFailed,
+        "vector_collection_missing",
+        EffectStatus::NotApplied,
+        Retryability::Retryable,
+    ));
+    assert_eq!(*events.lock().unwrap(), expected);
 }
 
 fn open_store(path: &Path) -> Arc<SqliteStore> {
@@ -1400,6 +1425,7 @@ struct Faulty {
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
+    ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
 }
 
@@ -1415,6 +1441,7 @@ impl Faulty {
             member_gate: None,
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
+            ready_memory_queries: Mutex::default(),
             semantic_marks: None,
         }
     }
@@ -1591,6 +1618,7 @@ impl SemanticStore for Faulty {
     }
 
     fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        next(&self.ready_memory_queries)?;
         self.inner.has_ready_memories()
     }
 }
