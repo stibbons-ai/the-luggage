@@ -51,7 +51,7 @@ fn real_tokenizer_preserves_unbroken_unicode_and_code() {
     let vectors = FakeVectorStore::default();
     let indexing = Indexing::new(&memories, &embedder, &vectors, model());
     let mut cursor = IndexCursor::default();
-    while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+    while let IndexBatch::More(next) = indexing.index_batch(revision, cursor, |_| Ok(())).unwrap() {
         assert_eq!(next.position, 0);
         assert!(next.offset > cursor.offset && next.offset <= text.len());
         cursor = next;
@@ -113,7 +113,7 @@ fn skips_a_heading_that_leaves_too_little_room_for_text() {
     let indexing = Indexing::new(&memories, &embedder, &vectors, model());
     let mut cursor = IndexCursor::default();
     for _ in 0..40 {
-        match indexing.index_batch(revision, cursor).unwrap() {
+        match indexing.index_batch(revision, cursor, |_| Ok(())).unwrap() {
             IndexBatch::More(next) => cursor = next,
             IndexBatch::Done => {
                 assert!(vectors.count_points() > 1);

@@ -147,7 +147,7 @@ where
                                 peers.vectors.as_ref(),
                                 peers.model,
                             )
-                            .index_batch_observing_losses(id, cursor, |losses| work.observe_losses(id, losses))
+                            .index_batch(id, cursor, |losses| work.observe_losses(id, losses))
                             {
                                 Ok(batch) => Ok(Ok(batch)),
                                 Err(IndexError::Embed(EmbedError::Unsplittable)) => Ok(Err(EmbedError::Unsplittable)),

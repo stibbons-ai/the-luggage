@@ -7,13 +7,15 @@ use std::{
 };
 
 use luggage_application::{
-    Point, PointId, PointPayload, VaultId, VectorError, VectorReadError, VectorStore,
+    IndexBatch, IndexCursor, Indexing, Point, PointId, PointPayload, VaultId, VectorError,
+    VectorReadError, VectorStore,
 };
 use luggage_contracts::{
+    FakeEmbedder, FakeSemanticStore,
     http::{serve_once, serve_raw_once},
-    vector_store_contract,
+    model, vector_store_contract,
 };
-use luggage_domain::{ContentHash, DomainError, EffectStatus, SourceKey};
+use luggage_domain::{ContentHash, DomainError, EffectStatus, RevisionId, SourceKey};
 use luggage_local_http::{LocalHttp, Method};
 use luggage_qdrant::Qdrant;
 use serde_json::{Value, json};
@@ -286,6 +288,142 @@ fn collection_absence_is_counted_once_even_when_creation_ack_is_lost() {
             server.join().unwrap();
         });
     }
+}
+
+const COLLECTION_CONFIG: &str =
+    r#"{"status":"ok","result":{"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}"#;
+const EMPTY_LOOKUP: &str = r#"{"status":"ok","result":[]}"#;
+
+fn collection_step(listener: &TcpListener, vault: VaultId, method: &str, status: u16) {
+    serve_once(listener, |request| {
+        let query = if method == "PUT" { "?timeout=2" } else { "" };
+        assert_eq!(
+            request.line.trim_end(),
+            format!("{method} /collections/luggage-{vault}{query} HTTP/1.1")
+        );
+        let body = if (method, status) == ("GET", 200) {
+            COLLECTION_CONFIG
+        } else {
+            ""
+        };
+        (status, body.into())
+    });
+}
+
+fn recreate_collection(listener: &TcpListener, vault: VaultId) {
+    for (method, status) in [("GET", 404), ("GET", 404), ("PUT", 200), ("GET", 200)] {
+        collection_step(listener, vault, method, status);
+    }
+}
+
+#[test]
+fn replacement_during_final_qdrant_lookup_restarts_indexing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vault = VaultId::random();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let vectors = Qdrant::new(&url, vault, 2).unwrap();
+    let store = FakeSemanticStore::default();
+    let revision = RevisionId::new(1).unwrap();
+    store.pending(revision, format!("{}tail", "x".repeat(3000)));
+    let embed = FakeEmbedder::default();
+    let indexing = Indexing::new(&store, &embed, &vectors, model());
+    let (held, post_pending) = mpsc::channel();
+    let (recreated, release_post) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let lookup = |body: &[u8]| {
+                let request: Value = serde_json::from_slice(body).unwrap();
+                let ids = request["ids"].as_array().unwrap();
+                assert_eq!(ids.len(), 1);
+                ids[0].as_str().unwrap().to_owned()
+            };
+            let post = |found: String| {
+                let mut id = String::new();
+                serve_once(&listener, |request| {
+                    assert_eq!(request.line.trim_end(), format!("POST /collections/luggage-{vault}/points HTTP/1.1"));
+                    id = lookup(&request.body);
+                    (200, found)
+                });
+                id
+            };
+            let write = |id: &str, start| {
+                serve_once(&listener, |request| {
+                    assert_eq!(request.line.trim_end(), format!("PUT /collections/luggage-{vault}/points?wait=true&timeout=2 HTTP/1.1"));
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let points = body["points"].as_array().unwrap();
+                    assert_eq!(points.len(), 1);
+                    assert_eq!(points[0]["id"], id);
+                    assert_eq!(points[0]["payload"]["start"], start);
+                    (200, r#"{"status":"ok","result":{"status":"completed"}}"#.into())
+                });
+            };
+
+            collection_step(&listener, vault, "GET", 200);
+            let first = post(EMPTY_LOOKUP.into());
+            write(&first, 0);
+
+            collection_step(&listener, vault, "GET", 200);
+            let mut last = String::new();
+            serve_raw_once(&listener, |request, mut socket| {
+                assert_eq!(request.line.trim_end(), format!("POST /collections/luggage-{vault}/points HTTP/1.1"));
+                last = lookup(&request.body);
+                assert_ne!(first, last);
+                held.send(()).unwrap();
+                recreate_collection(&listener, vault);
+                release_post.recv_timeout(Duration::from_secs(3)).unwrap();
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{EMPTY_LOOKUP}", EMPTY_LOOKUP.len()).unwrap();
+            });
+            write(&last, 1502);
+            collection_step(&listener, vault, "GET", 200);
+
+            collection_step(&listener, vault, "GET", 200);
+            assert_eq!(post(EMPTY_LOOKUP.into()), first);
+            write(&first, 0);
+            collection_step(&listener, vault, "GET", 200);
+            assert_eq!(post(json!({"status":"ok","result":[{"id":last}]}).to_string()), last);
+            collection_step(&listener, vault, "GET", 200);
+        });
+        let start = IndexCursor::default();
+        let run = |cursor| indexing.index_batch(revision, cursor, |_| Ok(())).unwrap();
+        let IndexBatch::More(last) = run(start) else {
+            panic!("expected two batches");
+        };
+        let vectors = &vectors;
+        let concurrent = scope.spawn(move || {
+            post_pending.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(vectors.missing(&[]).unwrap().losses, 1);
+            recreated.send(()).unwrap();
+        });
+        let result = run(last);
+        concurrent.join().unwrap();
+        assert_eq!(result, IndexBatch::More(start));
+        let IndexBatch::More(last) = run(start) else {
+            panic!("expected two replay batches");
+        };
+        assert_eq!(run(last), IndexBatch::Done);
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn known_limit_recreation_by_an_independent_qdrant_instance_is_not_observed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vault = VaultId::random();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let a = Qdrant::new(&url, vault, 2).unwrap();
+    let b = Qdrant::new(&url, vault, 2).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            collection_step(&listener, vault, "GET", 200);
+            recreate_collection(&listener, vault);
+            collection_step(&listener, vault, "GET", 200);
+        });
+        let before = a.missing(&[]).unwrap();
+        assert_eq!(before.losses, 0);
+        assert_eq!(b.missing(&[]).unwrap().losses, 1);
+        assert_eq!(a.missing(&[]).unwrap(), before);
+    });
 }
 
 #[test]

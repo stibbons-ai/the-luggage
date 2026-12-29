@@ -15,6 +15,7 @@ pub trait Embedder {
 pub trait VectorStore {
     /// Check the collection's configuration, creating the collection if absent.
     /// Read the instance's absence count after that check and before looking up points.
+    /// An empty list checks the collection and returns the count without looking up points.
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError>;
     /// Return success only after every point is confirmed.
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError>;

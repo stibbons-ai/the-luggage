@@ -137,6 +137,8 @@ struct Points {
     lost_ack: Cell<bool>,
     losses: Cell<u64>,
     absent: Cell<bool>,
+    lookups: Cell<usize>,
+    fail_empty_lookup: Cell<bool>,
 }
 impl Points {
     fn lose_collection(&self) {
@@ -147,6 +149,10 @@ impl Points {
 
 impl VectorStore for Points {
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
+        self.lookups.set(self.lookups.get() + 1);
+        if ids.is_empty() && self.fail_empty_lookup.replace(false) {
+            return Err(VectorError::Connect.into());
+        }
         if self.absent.replace(false) {
             self.losses.set(self.losses.get() + 1);
         }
@@ -185,6 +191,14 @@ fn model() -> EmbeddingModel<'static> {
     .unwrap()
 }
 
+fn index_batch(
+    indexing: &Indexing<'_>,
+    revision: RevisionId,
+    start: IndexCursor,
+) -> Result<IndexBatch, IndexError> {
+    indexing.index_batch(revision, start, |_| Ok(()))
+}
+
 #[test]
 fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
     let store = Store("Grüße aus Köln.\n\n".repeat(2500));
@@ -193,7 +207,7 @@ fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
     assert!(matches!(
-        indexing.index_batch(revision, IndexCursor::default()),
+        index_batch(&indexing, revision, IndexCursor::default()),
         Err(IndexError::Embed(EmbedError::ContextLimit))
     ));
     assert!(points.written.borrow().is_empty());
@@ -201,22 +215,21 @@ fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
     embed.limit.set(2048);
     points.lost_ack.set(true);
     assert!(matches!(
-        indexing.index_batch(revision, IndexCursor::default()),
+        index_batch(&indexing, revision, IndexCursor::default()),
         Err(IndexError::Upsert(VectorError::Timeout))
     ));
     let saved = points.written.borrow().clone();
     assert_eq!(saved.len(), 1);
     embed.limit.set(4096);
     let calls = embed.calls.get();
-    let IndexBatch::More(mut cursor) = indexing
-        .index_batch(revision, IndexCursor::default())
-        .unwrap()
+    let IndexBatch::More(mut cursor) =
+        index_batch(&indexing, revision, IndexCursor::default()).unwrap()
     else {
         panic!("expected a second batch")
     };
     assert_eq!(*points.written.borrow(), saved);
     assert_eq!(embed.calls.get(), calls);
-    while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+    while let IndexBatch::More(next) = index_batch(&indexing, revision, cursor).unwrap() {
         cursor = next;
     }
     let written = points.written.borrow();
@@ -243,7 +256,7 @@ fn long_utf8_line_advances_in_bounded_windows_without_losing_text() {
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
     let mut cursor = IndexCursor::default();
-    while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+    while let IndexBatch::More(next) = index_batch(&indexing, revision, cursor).unwrap() {
         assert!(next.position > cursor.position || next.offset > cursor.offset);
         cursor = next;
     }
@@ -440,17 +453,13 @@ fn lost_ack_is_reconciled_without_a_second_embedding_or_upsert() {
     points.lost_ack.set(true);
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
-    let error = indexing
-        .index_batch(revision, IndexCursor::default())
-        .unwrap_err();
+    let error = index_batch(&indexing, revision, IndexCursor::default()).unwrap_err();
     assert_eq!(
         luggage_domain::DomainError::from(error).effect,
         EffectStatus::Unknown
     );
     assert_eq!(
-        indexing
-            .index_batch(revision, IndexCursor::default())
-            .unwrap(),
+        index_batch(&indexing, revision, IndexCursor::default()).unwrap(),
         IndexBatch::Done
     );
     assert_eq!(embed.calls.get(), 1);
@@ -478,7 +487,7 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
         let points = Points::default();
         let indexing = Indexing::new(&store, &embed, &points, model());
         let mut cursor = IndexCursor::default();
-        while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+        while let IndexBatch::More(next) = index_batch(&indexing, revision, cursor).unwrap() {
             cursor = next;
         }
         let points = points.written.borrow();
@@ -503,7 +512,7 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
     let points = Points::default();
     assert_eq!(
         Indexing::new(&store, &embed, &points, model())
-            .index_batch(revision, IndexCursor::default())
+            .index_batch(revision, IndexCursor::default(), |_| Ok(()))
             .unwrap(),
         IndexBatch::Done
     );
@@ -568,7 +577,7 @@ fn chunk_boundaries_fall_back_by_token_density_without_losing_content() {
         let points = Points::default();
         let indexing = Indexing::new(&store, &DenseEmbed, &points, model());
         let mut cursor = IndexCursor::default();
-        while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+        while let IndexBatch::More(next) = index_batch(&indexing, revision, cursor).unwrap() {
             cursor = next;
         }
         let points = points.written.borrow();
@@ -608,13 +617,13 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
             losses: Some(0),
         };
         assert_eq!(
-            indexing.index_batch(revision, cursor).unwrap(),
+            index_batch(&indexing, revision, cursor).unwrap(),
             IndexBatch::More(next)
         );
         cursor = next;
     }
     assert_eq!(
-        indexing.index_batch(revision, cursor).unwrap(),
+        index_batch(&indexing, revision, cursor).unwrap(),
         IndexBatch::Done
     );
     assert_eq!(embed.calls.get(), 4);
@@ -637,7 +646,8 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
                     IndexCursor {
                         position: position as u64,
                         ..IndexCursor::default()
-                    }
+                    },
+                    |_| Ok(()),
                 )
                 .unwrap(),
             IndexBatch::Done
@@ -661,7 +671,7 @@ fn collection_recreated_by_another_caller_restarts_the_revision() {
         let indexing = Indexing::new(&store, &embed, points, model());
         let mut cursor = IndexCursor::default();
         for batch in 1..=text.len() * 2 {
-            match indexing.index_batch(revision, cursor).unwrap() {
+            match index_batch(&indexing, revision, cursor).unwrap() {
                 IndexBatch::More(next) => cursor = next,
                 IndexBatch::Done => return,
             }
@@ -689,6 +699,123 @@ fn collection_recreated_by_another_caller_restarts_the_revision() {
 }
 
 #[test]
+fn final_collection_check_restarts_after_loss() {
+    let full = "x".repeat(MAX_EMBEDDING_TOKENS - "note\n\n".len());
+    let revision = RevisionId::new(1).unwrap();
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
+    for case in [
+        "before final write",
+        "final points already found",
+        "blank closing batch",
+    ] {
+        let sections = [full.as_str(), "last"];
+        // The first call visits at most 16 windows; the last blank needs a closing call.
+        let mut blank_tail = vec!["first", "last"];
+        blank_tail.resize(17, " ");
+        let text = if case == "blank closing batch" {
+            blank_tail.as_slice()
+        } else {
+            &sections
+        };
+        let store = Sections {
+            text,
+            hash: 1,
+            stop: text.len(),
+        };
+        let points = Points::default();
+        let indexing = Indexing::new(&store, &embed, &points, model());
+        let start = IndexCursor::default();
+        let IndexBatch::More(last) = index_batch(&indexing, revision, start).unwrap() else {
+            panic!("expected closing batch: {case}");
+        };
+        let recreate = || {
+            points.lose_collection();
+            points.missing(&[]).unwrap();
+        };
+        if case == "final points already found" {
+            assert_eq!(
+                index_batch(&indexing, revision, last).unwrap(),
+                IndexBatch::Done
+            );
+        } else if case == "blank closing batch" {
+            assert_eq!(points.written.borrow().len(), 2);
+            recreate();
+        }
+        assert_eq!(
+            indexing
+                .index_batch(revision, last, |_| {
+                    assert_ne!(case, "blank closing batch", "no point lookup expected");
+                    recreate();
+                    Ok(())
+                })
+                .unwrap(),
+            IndexBatch::More(start),
+            "{case}"
+        );
+
+        let IndexBatch::More(last) = index_batch(&indexing, revision, start).unwrap() else {
+            panic!("expected closing batch on replay: {case}");
+        };
+        assert_eq!(
+            index_batch(&indexing, revision, last).unwrap(),
+            IndexBatch::Done
+        );
+        let written = points.written.borrow();
+        assert_eq!(written.len(), 2, "{case}");
+        assert_eq!(
+            written.iter().map(|point| point.1).collect::<BTreeSet<_>>(),
+            BTreeSet::from([text[0].len(), text[1].len()]),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn final_collection_check_outage_retries_without_embedding_or_upserting_again() {
+    let store = Store("one memory".into());
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
+    let points = Points::default();
+    let indexing = Indexing::new(&store, &embed, &points, model());
+    let revision = RevisionId::new(1).unwrap();
+    let cursor = IndexCursor::default();
+    points.fail_empty_lookup.set(true);
+    assert!(matches!(
+        index_batch(&indexing, revision, cursor),
+        Err(IndexError::Missing(VectorReadError(VectorError::Connect)))
+    ));
+    assert_eq!(points.written.borrow().len(), 1);
+    assert_eq!(
+        index_batch(&indexing, revision, cursor).unwrap(),
+        IndexBatch::Done
+    );
+    assert_eq!(embed.calls.get(), 1);
+    assert_eq!(points.written.borrow().len(), 1);
+}
+
+#[test]
+fn empty_revision_finishes_without_a_vector_store_call() {
+    let store = Sections {
+        text: &[],
+        hash: 1,
+        stop: 0,
+    };
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
+    let points = Points::default();
+    let indexing = Indexing::new(&store, &embed, &points, model());
+    assert_eq!(
+        index_batch(
+            &indexing,
+            RevisionId::new(1).unwrap(),
+            IndexCursor::default()
+        )
+        .unwrap(),
+        IndexBatch::Done
+    );
+    assert_eq!(points.lookups.get(), 0);
+    assert!(points.written.borrow().is_empty());
+}
+
+#[test]
 fn equal_text_in_different_revisions_and_positions_has_distinct_points() {
     let embed = Embed::new(MAX_EMBEDDING_TOKENS);
     let points = Points::default();
@@ -702,7 +829,8 @@ fn equal_text_in_different_revisions_and_positions_has_distinct_points() {
             Indexing::new(&store, &embed, &points, model())
                 .index_batch(
                     RevisionId::new(i64::from(hash)).unwrap(),
-                    IndexCursor::default()
+                    IndexCursor::default(),
+                    |_| Ok(()),
                 )
                 .unwrap(),
             IndexBatch::Done
@@ -728,11 +856,7 @@ fn partial_batch_replays_only_the_missing_input_and_point() {
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
-    let run = || {
-        indexing
-            .index_batch(revision, IndexCursor::default())
-            .unwrap()
-    };
+    let run = || index_batch(&indexing, revision, IndexCursor::default()).unwrap();
     assert_eq!(run(), IndexBatch::Done);
     assert_eq!(embed.calls.get(), 1);
     let mut expected = points.written.borrow().clone();
@@ -768,7 +892,7 @@ fn malformed_embeddings_from_a_port_never_reach_upsert() {
         let points = Points::default();
         let faulty = Faulty(response);
         assert!(matches!(
-            Indexing::new(&store, &faulty, &points, model()).index_batch(revision, IndexCursor::default()),
+            index_batch(&Indexing::new(&store, &faulty, &points, model()), revision, IndexCursor::default()),
             Err(luggage_application::IndexError::Embed(error)) if error == expected
         ));
         assert!(points.written.borrow().is_empty());

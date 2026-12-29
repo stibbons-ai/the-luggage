@@ -86,10 +86,15 @@ pub fn vector_store_contract(
     assert_eq!(confirmed.losses, first.losses);
     assert_eq!(count_points(), 1);
 
+    assert_eq!(store.missing(&[]).unwrap(), confirmed);
+
     lose_collection();
+    let empty = store.missing(&[]).unwrap();
+    assert!(empty.ids.is_empty());
+    assert!(empty.losses > confirmed.losses);
     let missing = store.missing(&[id, other]).unwrap();
     assert_eq!(missing.ids, [id, other]);
-    assert!(missing.losses > confirmed.losses);
+    assert_eq!(missing.losses, empty.losses);
 }
 
 fn point_id() -> PointId {

@@ -70,45 +70,55 @@ impl<'a> Indexing<'a> {
         }
     }
 
-    pub fn index_batch(
-        &self,
-        revision: RevisionId,
-        start: IndexCursor,
-    ) -> Result<IndexBatch, IndexError> {
-        self.index_batch_observing_losses(revision, start, |_| Ok(()))
-    }
-
     /// Advance only past confirmed points. Restart if the collection has been lost.
     /// Observe the absence count before any writes so callers can report loss before readiness.
-    pub fn index_batch_observing_losses(
+    pub fn index_batch(
         &self,
         revision: RevisionId,
         start: IndexCursor,
         observe: impl FnOnce(u64) -> Result<(), SemanticStoreError>,
     ) -> Result<IndexBatch, IndexError> {
         let (chunks, mut next) = self.plan(revision, start)?;
-        if chunks.is_empty() {
-            return Ok(next);
+        let losses = if chunks.is_empty() {
+            start.losses
+        } else {
+            let ids: Vec<_> = chunks.iter().map(|chunk| chunk.id).collect();
+            let missing = self.vectors.missing(&ids).map_err(IndexError::Missing)?;
+            observe(missing.losses).map_err(IndexError::Store)?;
+            if start
+                .losses
+                .is_some_and(|previous| previous != missing.losses)
+            {
+                return Ok(IndexBatch::More(IndexCursor::default()));
+            }
+            if missing.ids.iter().any(|id| !ids.contains(id)) {
+                return Err(IndexError::Missing(VectorError::ReplyInvalid.into()));
+            }
+            if !missing.ids.is_empty() {
+                self.upsert_missing(chunks, &missing.ids)?;
+            }
+            Some(missing.losses)
+        };
+        match &mut next {
+            IndexBatch::More(cursor) => cursor.losses = losses,
+            IndexBatch::Done => {
+                // A replacement may have appeared after the last lookup stamped its count.
+                if let Some(losses) = losses
+                    && self
+                        .vectors
+                        .missing(&[])
+                        .map_err(IndexError::Missing)?
+                        .losses
+                        != losses
+                {
+                    return Ok(IndexBatch::More(IndexCursor::default()));
+                }
+            }
         }
-        let ids: Vec<_> = chunks.iter().map(|chunk| chunk.id).collect();
-        let missing = self.vectors.missing(&ids).map_err(IndexError::Missing)?;
-        observe(missing.losses).map_err(IndexError::Store)?;
-        if start
-            .losses
-            .is_some_and(|previous| previous != missing.losses)
-        {
-            return Ok(IndexBatch::More(IndexCursor::default()));
-        }
-        if let IndexBatch::More(cursor) = &mut next {
-            cursor.losses = Some(missing.losses);
-        }
-        let missing = missing.ids;
-        if missing.is_empty() {
-            return Ok(next);
-        }
-        if missing.iter().any(|id| !ids.contains(id)) {
-            return Err(IndexError::Missing(VectorError::ReplyInvalid.into()));
-        }
+        Ok(next)
+    }
+
+    fn upsert_missing(&self, chunks: Vec<Chunk>, missing: &[PointId]) -> Result<(), IndexError> {
         let needed: Vec<_> = chunks
             .into_iter()
             .filter(|chunk| missing.contains(&chunk.id))
@@ -135,8 +145,7 @@ impl<'a> Indexing<'a> {
                 vector,
             })
             .collect();
-        self.vectors.upsert(&points).map_err(IndexError::Upsert)?;
-        Ok(next)
+        self.vectors.upsert(&points).map_err(IndexError::Upsert)
     }
 
     fn plan(
