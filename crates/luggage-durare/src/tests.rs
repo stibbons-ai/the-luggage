@@ -624,42 +624,79 @@ async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
 
 #[tokio::test]
 async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
-    check_collection_loss(false).await;
+    check_collection_loss(CollectionLoss::BetweenJobs).await;
 }
 
 #[tokio::test]
 async fn failed_ready_memory_query_does_not_consume_collection_loss() {
-    check_collection_loss(true).await;
+    check_collection_loss(CollectionLoss::FailedReadyMemoryQuery).await;
 }
 
-async fn check_collection_loss(fail_query: bool) {
+#[tokio::test]
+async fn collection_losses_at_final_check_and_replay_share_one_diagnostic() {
+    check_collection_loss(CollectionLoss::FinalCheckAndReplay).await;
+}
+
+enum CollectionLoss {
+    BetweenJobs,
+    FailedReadyMemoryQuery,
+    FinalCheckAndReplay,
+}
+
+async fn check_collection_loss(case: CollectionLoss) {
     use luggage_contracts::{FakeEmbedder, FakeVectorStore};
     use luggage_domain::JobState;
 
-    struct Vectors(Arc<FakeVectorStore>);
+    #[derive(Debug, PartialEq)]
+    enum Injection {
+        Disarmed,
+        BeforeFinalCheck,
+        BeforeReplayLookup,
+        Complete,
+    }
+
+    struct Vectors {
+        inner: Arc<FakeVectorStore>,
+        injection: Arc<Mutex<Injection>>,
+    }
+
     impl VectorStore for Vectors {
         fn missing(
             &self,
             ids: &[luggage_application::PointId],
         ) -> Result<luggage_application::MissingPoints, luggage_application::VectorReadError>
         {
-            self.0.missing(ids)
+            let mut injection = self.injection.lock().unwrap();
+            let next = match (&*injection, ids.is_empty()) {
+                (Injection::BeforeFinalCheck, true) => Some(Injection::BeforeReplayLookup),
+                (Injection::BeforeReplayLookup, false) => Some(Injection::Complete),
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.inner.lose_collection();
+                *injection = next;
+            }
+            self.inner.missing(ids)
         }
 
         fn upsert(
             &self,
             points: &[luggage_application::Point],
         ) -> Result<(), luggage_application::VectorError> {
-            self.0.upsert(points)
+            self.inner.upsert(points)
         }
     }
 
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir.path().join("vault"));
     let vectors = Arc::new(FakeVectorStore::default());
+    let injection = Arc::new(Mutex::new(Injection::Disarmed));
     let peers = Arc::new(SemanticPeers::new(
         FakeEmbedder::default(),
-        Vectors(vectors.clone()),
+        Vectors {
+            inner: vectors.clone(),
+            injection: injection.clone(),
+        },
         luggage_contracts::model(),
     ));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -688,7 +725,11 @@ async fn check_collection_loss(fail_query: bool) {
             .submit(
                 RequestId::new(request.into()).unwrap(),
                 keys.into_iter()
-                    .take(if fail_query { 1 } else { keys.len() })
+                    .take(if matches!(case, CollectionLoss::BetweenJobs) {
+                        keys.len()
+                    } else {
+                        1
+                    })
                     .map(|key| {
                         (
                             SourceKey::new(key.into()).unwrap(),
@@ -711,19 +752,26 @@ async fn check_collection_loss(fail_query: bool) {
                 events.lock().unwrap().is_empty(),
                 "first use of a new vault"
             );
-            if fail_query {
+            if matches!(case, CollectionLoss::FailedReadyMemoryQuery) {
                 faulty
                     .ready_memory_queries
                     .lock()
                     .unwrap()
                     .push(StoreFailure::Io);
             }
-            vectors.lose_collection();
+            if matches!(case, CollectionLoss::FinalCheckAndReplay) {
+                *injection.lock().unwrap() = Injection::BeforeFinalCheck;
+            } else {
+                vectors.lose_collection();
+            }
         }
     }
     workflows.shutdown().await;
+    if matches!(case, CollectionLoss::FinalCheckAndReplay) {
+        assert_eq!(*injection.lock().unwrap(), Injection::Complete);
+    }
     let mut expected = Vec::new();
-    if fail_query {
+    if matches!(case, CollectionLoss::FailedReadyMemoryQuery) {
         expected.push((
             ErrorCode::StorageFailed,
             "storage_io",
