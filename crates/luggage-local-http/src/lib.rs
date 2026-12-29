@@ -37,6 +37,21 @@ pub enum HttpError {
     BodyTruncated,
 }
 
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+                SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0),
+            ],
+        )
+        .connect_timeout(Duration::from_secs(1))
+}
+
 pub struct LocalHttp {
     origin: Url,
     client: Client,
@@ -57,20 +72,7 @@ impl LocalHttp {
     /// Construction, requests and final drop must all run outside an async executor.
     pub fn new(url: &str) -> Result<Self, HttpError> {
         let origin = loopback_origin(url).ok_or(HttpError::Url)?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .resolve_to_addrs(
-                "localhost",
-                &[
-                    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-                    SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0),
-                ],
-            )
-            .connect_timeout(Duration::from_secs(1))
-            .build()
-            .map_err(|_| HttpError::Client)?;
+        let client = client_builder().build().map_err(|_| HttpError::Client)?;
         Ok(Self { origin, client })
     }
 
@@ -128,5 +130,42 @@ impl LocalHttp {
             return Err(HttpError::BodyTooLarge);
         }
         Ok(Reply { status, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, net::TcpListener, sync::Arc, thread};
+
+    use super::*;
+
+    struct Refuse;
+    impl reqwest::dns::Resolve for Refuse {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::ready(Err("system resolver consulted".into())))
+        }
+    }
+
+    #[test]
+    fn localhost_never_reaches_the_resolver() {
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = peer.accept().unwrap();
+            let _ = socket.read(&mut [0; 1024]);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let http = LocalHttp {
+            origin: loopback_origin(&format!("http://localhost:{port}")).unwrap(),
+            client: client_builder()
+                .dns_resolver(Arc::new(Refuse))
+                .build()
+                .unwrap(),
+        };
+        let reply = http.request(Method::GET, "/", None, None, Duration::from_secs(3), 8);
+        assert_eq!(reply.map(|reply| reply.status), Ok(200));
+        server.join().unwrap();
     }
 }

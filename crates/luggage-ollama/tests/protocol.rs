@@ -251,6 +251,7 @@ fn distinguishes_refused_inputs_from_outages_and_overflow() {
                     serve_once(&listener, |request| {
                         assert_eq!(request.line.trim_end(), "POST /api/embed HTTP/1.1");
                         let input: Value = serde_json::from_slice(&request.body).unwrap();
+                        assert_eq!(input["model"], model().name());
                         assert_eq!(input["truncate"], false);
                         assert_eq!(input["options"]["num_ctx"], 32768);
                         if index == 0 {
@@ -320,6 +321,10 @@ fn invalid_tags_and_vectors_stop_the_embed_protocol() {
                 ("GET /api/tags", 200, tags(&"0".repeat(64))),
             ],
             EmbedError::ModelDigest,
+        ),
+        (
+            vec![valid_tags(), ("POST /api/embed", 400, "private".into())],
+            EmbedError::ReplyInvalid,
         ),
         (
             vec![valid_tags(), embed_reply(r#"{"embeddings":[]}"#)],

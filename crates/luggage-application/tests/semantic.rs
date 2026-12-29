@@ -548,6 +548,11 @@ fn chunk_boundaries_fall_back_by_token_density_without_losing_content() {
         ),
         ("character", "界".repeat(1001), 1500),
         ("CJK sentence", uneven(&[(1300, "。"), (1400, " ")]), 1303),
+        (
+            "byte window",
+            format!("{}\n\n{}", "a".repeat(8000), "a".repeat(1000)),
+            8002,
+        ),
     ] {
         let store = Store(text);
         let points = Points::default();

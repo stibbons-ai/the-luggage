@@ -200,9 +200,25 @@ async fn revision_fails_on_eight_consecutive_refusals() {
             vec![EmbedError::InputRefused; 8],
             Some("embedding_input_refused"),
         ),
-        (vec![EmbedError::ModelMissing; 8], None),
-        (vec![EmbedError::ModelDigest; 8], None),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        [
+            EmbedError::Timeout,
+            EmbedError::Transport,
+            EmbedError::Http,
+            EmbedError::ReplyTooLarge,
+            EmbedError::ReplyTruncated,
+            EmbedError::ReplyInvalid,
+            EmbedError::ModelMissing,
+            EmbedError::ModelDigest,
+            EmbedError::VectorCount,
+            EmbedError::VectorDimensions,
+            EmbedError::VectorNonFinite,
+            EmbedError::Tokenizer,
+        ]
+        .map(|error| (vec![error; 8], None)),
+    ) {
         cases.spawn(async move {
             let dir = tempfile::tempdir().unwrap();
             let (store, _) = SqliteStore::open(
