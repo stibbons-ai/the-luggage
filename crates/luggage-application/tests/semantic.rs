@@ -127,13 +127,17 @@ impl Embedder for Embed {
         self.inputs
             .borrow_mut()
             .extend(inputs.iter().map(|input| (*input).to_owned()));
-        Ok(vec![vec![1.0, 0.0]; inputs.len()])
+        Ok(inputs
+            .iter()
+            .map(|input| vec![input.len() as f32, 0.0])
+            .collect())
     }
 }
 
 #[derive(Default)]
 struct Points {
     written: RefCell<Vec<(usize, usize, PointId)>>,
+    upserted_vectors: RefCell<Vec<(u64, Vec<f32>)>>,
     lost_ack: Cell<bool>,
     losses: Cell<u64>,
     absent: Cell<bool>,
@@ -171,6 +175,11 @@ impl VectorStore for Points {
             points
                 .iter()
                 .map(|point| (point.payload.start, point.payload.end, point.id)),
+        );
+        self.upserted_vectors.borrow_mut().extend(
+            points
+                .iter()
+                .map(|point| (point.payload.position, point.vector.clone())),
         );
         if self.lost_ack.replace(false) {
             Err(VectorError::Timeout)
@@ -876,15 +885,25 @@ fn partial_batch_replays_only_the_missing_input_and_point() {
     let run = || index_batch(&indexing, revision, IndexCursor::default()).unwrap();
     assert_eq!(run(), IndexBatch::Done);
     assert_eq!(embed.calls.get(), 1);
+    assert_eq!(
+        *points.upserted_vectors.borrow(),
+        [
+            (0, vec![11.0, 0.0]),
+            (1, vec![13.0, 0.0]),
+            (2, vec![10.0, 0.0])
+        ]
+    );
     let mut expected = points.written.borrow().clone();
     assert_eq!(expected.len(), 3);
     points.written.borrow_mut().remove(1);
     let lost = expected.remove(1);
     expected.push(lost);
     embed.inputs.borrow_mut().clear();
+    points.upserted_vectors.borrow_mut().clear();
     assert_eq!(run(), IndexBatch::Done);
     assert_eq!(*embed.inputs.borrow(), ["note\n\nmissing"]);
     assert_eq!(*points.written.borrow(), expected);
+    assert_eq!(*points.upserted_vectors.borrow(), [(1, vec![13.0, 0.0])]);
 }
 
 #[test]
