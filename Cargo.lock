@@ -1236,6 +1236,7 @@ dependencies = [
 name = "luggage-local-http"
 version = "0.1.0"
 dependencies = [
+ "luggage-contracts",
  "reqwest",
 ]
 

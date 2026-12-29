@@ -19,13 +19,7 @@ async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
     use luggage_domain::{JobState, SemanticState};
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let vectors = FakeVectorStore::default();
     let held = vectors.hold_next_upsert();
     let peers = Arc::new(SemanticPeers::new(
@@ -94,15 +88,7 @@ async fn lost_semantic_commit_acknowledgement_retries_the_mark_without_reembeddi
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SqliteStore::open(
-                &dir.path().join("vault"),
-                VaultName::new("work".into()).unwrap(),
-                luggage_contracts::model(),
-            )
-            .unwrap()
-            .0,
-        );
+        let store = open_store(&dir.path().join("vault"));
         let faulty = Arc::new(Faulty {
             semantic_marks: Some(AtomicUsize::new(0)),
             ..Faulty::new(store.clone())
@@ -221,13 +207,7 @@ async fn revision_fails_on_eight_consecutive_refusals() {
     ) {
         cases.spawn(async move {
             let dir = tempfile::tempdir().unwrap();
-            let (store, _) = SqliteStore::open(
-                &dir.path().join("vault"),
-                VaultName::new("work".into()).unwrap(),
-                luggage_contracts::model(),
-            )
-            .unwrap();
-            let store = Arc::new(store);
+            let store = open_store(&dir.path().join("vault"));
             let expected = if permanent.is_some() {
                 SemanticState::Failed
             } else {
@@ -302,13 +282,7 @@ async fn refused_input_fails_only_its_revision() {
     use luggage_domain::{JobState, SemanticState};
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let peers = Arc::new(SemanticPeers::new(
         FakeEmbedder {
             refused: Some("bad input".into()),
@@ -397,13 +371,7 @@ async fn unsplittable_input_fails_its_revision() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let peers = Arc::new(SemanticPeers::new(
         OversizedInput(FakeEmbedder::default()),
         FakeVectorStore::default(),
@@ -494,13 +462,7 @@ async fn semantic_diagnostics_distinguish_read_and_write_effects() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let peers = Arc::new(SemanticPeers::new(
         FakeEmbedder::default(),
         VectorTimeouts::default(),
@@ -554,13 +516,7 @@ async fn empty_and_failed_extraction_finish_without_peer_calls() {
     use std::sync::atomic::Ordering;
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let embedder = FakeEmbedder::default();
     let vectors = FakeVectorStore::default();
     embedder.outage.store(true, Ordering::Relaxed);
@@ -614,6 +570,56 @@ async fn empty_and_failed_extraction_finish_without_peer_calls() {
     assert_eq!(seen.try_recv().unwrap(), "invalid_original_utf8");
     assert!(seen.try_recv().is_err());
     workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
+    use luggage_application::Extraction;
+    use luggage_domain::JobState;
+
+    for extracted in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir.path().join("vault"));
+        let job = Ingestion::new(store.clone(), |_: &JobId| {})
+            .submit(
+                RequestId::new("mixed".into()).unwrap(),
+                vec![
+                    (
+                        SourceKey::new("a".into()).unwrap(),
+                        b"# Note\nfirst".to_vec(),
+                    ),
+                    (
+                        SourceKey::new("b".into()).unwrap(),
+                        b"# Note\nsecond".to_vec(),
+                    ),
+                ],
+            )
+            .unwrap()
+            .job_id;
+        let revisions = store.job_revisions(&job).unwrap();
+        Extraction::new(store.as_ref(), &Markdown)
+            .run(revisions[extracted])
+            .unwrap();
+        let peers = test_peers();
+        let workflows = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        let result = timeout(Duration::from_secs(3), async {
+            while store.job(&job).unwrap().state() != JobState::Succeeded {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        workflows.shutdown().await;
+        assert!(result.is_ok(), "source {extracted} was already extracted");
+    }
 }
 
 #[tokio::test]
@@ -738,12 +744,7 @@ fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
 async fn pool_rejects_replaced_vault_on_new_connection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
+    let store = open_store(&path);
     let (path, identity) = location(&store);
     let pool = open_pool(&path, identity, 2).await.unwrap();
     let mut held = pool.acquire().await.unwrap();
@@ -823,13 +824,7 @@ async fn only_two_revisions_extract_at_once() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
     let (release, permits) = std::sync::mpsc::channel();
     let peers = test_peers();
@@ -894,23 +889,13 @@ async fn stopped_native_dispatch_signals_abandonment() {
 async fn panicked_start_signals_abandonment() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
+    let store = open_store(&path);
     let vault = location(&store);
     let abandoned = CancellationToken::new();
     let peers = test_peers();
-    let workflows = Workflows::launch(
-        vault,
-        Arc::new(store),
-        Markdown,
-        &peers,
-        abandoned.clone(),
-        |_| panic!("start callback panic"),
-    )
+    let workflows = Workflows::launch(vault, store, Markdown, &peers, abandoned.clone(), |_| {
+        panic!("start callback panic")
+    })
     .await
     .unwrap();
     let mut db = sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
@@ -935,13 +920,7 @@ async fn panicked_start_signals_abandonment() {
 #[tokio::test]
 async fn semantic_store_failures_never_fail_a_revision() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let faulty = Arc::new(Faulty {
         semantic_reads: Mutex::new(vec![Some(StoreFailure::Corrupt), None]),
         ..Faulty::new(store.clone())
@@ -1025,13 +1004,7 @@ async fn reconciles_semantic_only_work_without_scheduling_extraction() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("vault");
-        let (store, _) = SqliteStore::open(
-            &path,
-            VaultName::new("work".into()).unwrap(),
-            luggage_contracts::model(),
-        )
-        .unwrap();
-        let store = Arc::new(store);
+        let store = open_store(&path);
         let id = Ingestion::new(store.clone(), |_: &JobId| ())
             .submit(
                 RequestId::new("reconcile-semantic".into()).unwrap(),
@@ -1101,13 +1074,7 @@ async fn seeded_recovery(
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let job = Ingestion::new(store.clone(), |_: &JobId| ())
         .submit(
             RequestId::new("request".into()).unwrap(),
@@ -1369,12 +1336,7 @@ async fn rejects_incompatible_revision_workflow_state() {
 async fn full_disk_does_not_leave_future_commits_in_a_savepoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
+    let store = open_store(&path);
     let (path, identity) = location(&store);
     drop(store);
     let pool = open_pool(&path, identity, 1).await.unwrap();
@@ -1475,13 +1437,7 @@ impl Faulty {
 async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
     let (engine, provider) = seed_engine(&pool).await;
@@ -1658,13 +1614,7 @@ async fn scripted(
 ) -> Run {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (inner, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(inner);
+    let store = open_store(&path);
     let faulty = Arc::new(Faulty {
         revisions: Mutex::new(revisions),
         complete: Mutex::new(complete),
@@ -1707,13 +1657,7 @@ async fn scripted(
 #[tokio::test]
 async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let abandoned = CancellationToken::new();
     let peers = test_peers();
     let workflows = Workflows::launch(
@@ -1834,13 +1778,7 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
 async fn background_failures_are_attributed_once_to_their_jobs() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(
-        &path,
-        VaultName::new("work".into()).unwrap(),
-        luggage_contracts::model(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let faulty = Arc::new(Faulty {

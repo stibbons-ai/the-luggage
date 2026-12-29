@@ -98,6 +98,17 @@ struct Embed {
     inputs: RefCell<Vec<String>>,
     batch_limit: Option<usize>,
 }
+
+impl Embed {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: Cell::new(limit),
+            calls: Cell::new(0),
+            inputs: RefCell::default(),
+            batch_limit: None,
+        }
+    }
+}
 impl Embedder for Embed {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
         Ok(input.len())
@@ -177,12 +188,7 @@ fn model() -> EmbeddingModel<'static> {
 #[test]
 fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
     let store = Store("Grüße aus Köln.\n\n".repeat(2500));
-    let embed = Embed {
-        limit: Cell::new(600),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(600);
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
@@ -232,12 +238,7 @@ fn overflow_and_lost_ack_do_not_change_the_chunk_plan() {
 fn long_utf8_line_advances_in_bounded_windows_without_losing_text() {
     let store = Store("fn gruß() { let n = \"Ko\u{308}ln 🧳\"; }".repeat(32_768));
     assert!(store.0.len() > 1024 * 1024);
-    let embed = Embed {
-        limit: Cell::new(2048),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(2048);
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();
@@ -434,12 +435,7 @@ fn peer_errors_keep_their_distinct_diagnostic_context_and_effect() {
 #[test]
 fn lost_ack_is_reconciled_without_a_second_embedding_or_upsert() {
     let store = Store("this is the actual text".into());
-    let embed = Embed {
-        limit: Cell::new(4096),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(4096);
     let points = Points::default();
     points.lost_ack.set(true);
     let indexing = Indexing::new(&store, &embed, &points, model());
@@ -478,12 +474,7 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
             text.replace_range(start..start + separator.len(), separator);
         }
         let store = Store(text);
-        let embed = Embed {
-            limit: Cell::new(2048),
-            calls: Cell::new(0),
-            inputs: RefCell::default(),
-            batch_limit: None,
-        };
+        let embed = Embed::new(2048);
         let points = Points::default();
         let indexing = Indexing::new(&store, &embed, &points, model());
         let mut cursor = IndexCursor::default();
@@ -508,12 +499,7 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
     }
 
     let store = Store(format!("{}tail", " ".repeat(8192)));
-    let embed = Embed {
-        limit: Cell::new(2048),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(2048);
     let points = Points::default();
     assert_eq!(
         Indexing::new(&store, &embed, &points, model())
@@ -608,10 +594,8 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
         stop: text.len(),
     };
     let embed = Embed {
-        limit: Cell::new(MAX_EMBEDDING_TOKENS),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
         batch_limit: Some(MAX_EMBEDDING_TOKENS),
+        ..Embed::new(MAX_EMBEDDING_TOKENS)
     };
     let points = Points::default();
     let revision = RevisionId::new(1).unwrap();
@@ -671,12 +655,7 @@ fn collection_recreated_by_another_caller_restarts_the_revision() {
         hash: 1,
         stop: text.len(),
     };
-    let embed = Embed {
-        limit: Cell::new(MAX_EMBEDDING_TOKENS),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
     let revision = RevisionId::new(1).unwrap();
     let run = |points: &Points, lose_after| {
         let indexing = Indexing::new(&store, &embed, points, model());
@@ -711,12 +690,7 @@ fn collection_recreated_by_another_caller_restarts_the_revision() {
 
 #[test]
 fn equal_text_in_different_revisions_and_positions_has_distinct_points() {
-    let embed = Embed {
-        limit: Cell::new(MAX_EMBEDDING_TOKENS),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
     let points = Points::default();
     for hash in [1, 2] {
         let store = Sections {
@@ -750,12 +724,7 @@ fn partial_batch_replays_only_the_missing_input_and_point() {
         hash: 1,
         stop: 3,
     };
-    let embed = Embed {
-        limit: Cell::new(MAX_EMBEDDING_TOKENS),
-        calls: Cell::new(0),
-        inputs: RefCell::default(),
-        batch_limit: None,
-    };
+    let embed = Embed::new(MAX_EMBEDDING_TOKENS);
     let points = Points::default();
     let indexing = Indexing::new(&store, &embed, &points, model());
     let revision = RevisionId::new(1).unwrap();

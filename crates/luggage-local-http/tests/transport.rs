@@ -1,12 +1,13 @@
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::{TcpListener, TcpStream},
     process::Command,
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use luggage_contracts::http::serve_raw_once;
 use luggage_local_http::{HttpError, LocalHttp, Method};
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -19,33 +20,7 @@ fn serve(
     listener: TcpListener,
     response: impl FnOnce(TcpStream) + Send + 'static,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + WAIT;
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "peer received no request");
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(WAIT)).unwrap();
-        stream.set_write_timeout(Some(WAIT)).unwrap();
-        let mut read = BufReader::new(&stream);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert_ne!(read.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        response(stream);
-    })
+    thread::spawn(move || serve_raw_once(&listener, |_, socket| response(socket)))
 }
 
 fn http(listener: &TcpListener) -> LocalHttp {
