@@ -536,6 +536,16 @@ fn chunk_boundaries_fall_back_by_token_density_without_losing_content() {
             1301,
         ),
         ("space", uneven(&[(900, ". "), (1300, " ")]), 1301),
+        (
+            "dense prefix",
+            format!(
+                "{}\n\n{}{}",
+                "x".repeat(500),
+                "a".repeat(998),
+                "x".repeat(1500)
+            ),
+            502,
+        ),
         ("character", "界".repeat(1001), 1500),
         ("CJK sentence", uneven(&[(1300, "。"), (1400, " ")]), 1303),
     ] {
