@@ -9,6 +9,7 @@ pub use indexing::{
     IndexBatch, IndexCursor, IndexError, Indexing, MAX_EMBEDDING_TOKENS, MAX_INDEX_BATCH,
 };
 pub use ingestion::{Ingestion, MAX_JOB_SOURCES, WorkflowStart};
+pub use luggage_domain::EffectStatus;
 pub use semantic::{
     EmbedError, Embedder, MissingPoints, Point, PointId, PointPayload, SemanticMemory,
     SemanticStore, SemanticStoreError, VaultId, VectorError, VectorReadError, VectorStore,

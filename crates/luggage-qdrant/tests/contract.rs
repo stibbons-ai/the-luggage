@@ -34,7 +34,11 @@ fn real_qdrant_contract() {
         assert!(
             matches!(
                 result,
-                Ok(_) | Err(VectorReadError(VectorError::CollectionCreating))
+                Ok(_)
+                    | Err(VectorReadError {
+                        error: VectorError::CollectionCreating,
+                        effect: EffectStatus::NotApplied,
+                    })
             ),
             "{result:?}"
         );
@@ -228,8 +232,9 @@ fn rejects_unconfirmed_upserts_without_exposing_reply() {
 fn collection_absence_is_counted_once_even_when_creation_ack_is_lost() {
     const CONFIG: &str = r#"{"status":"ok","result":{"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}"#;
     const EMPTY: &str = r#"{"status":"ok","result":[]}"#;
-    for (script, first_losses, final_losses) in [
+    for (case, script, first_result, final_losses) in [
         (
+            "created",
             vec![
                 ("GET", 404, ""),
                 ("GET", 404, ""),
@@ -237,17 +242,71 @@ fn collection_absence_is_counted_once_even_when_creation_ack_is_lost() {
                 ("GET", 200, CONFIG),
                 ("POST", 200, EMPTY),
             ],
-            Some(1),
+            Ok(1),
             1,
         ),
         (
+            "lost creation reply",
             vec![("GET", 404, ""), ("GET", 404, ""), ("PUT", 0, "")],
-            None,
+            Err((VectorError::Transport, EffectStatus::Unknown)),
             1,
         ),
         (
+            "creation HTTP failure",
+            vec![("GET", 404, ""), ("GET", 404, ""), ("PUT", 500, "")],
+            Err((VectorError::Http, EffectStatus::Unknown)),
+            1,
+        ),
+        (
+            "created but check failed",
+            vec![
+                ("GET", 404, ""),
+                ("GET", 404, ""),
+                ("PUT", 200, ""),
+                ("GET", 500, ""),
+            ],
+            Err((VectorError::Http, EffectStatus::Applied)),
+            1,
+        ),
+        (
+            "created but point lookup failed",
+            vec![
+                ("GET", 404, ""),
+                ("GET", 404, ""),
+                ("PUT", 200, ""),
+                ("GET", 200, CONFIG),
+                ("POST", 500, ""),
+            ],
+            Err((VectorError::Http, EffectStatus::Applied)),
+            1,
+        ),
+        (
+            "another creator still creating",
+            vec![
+                ("GET", 404, ""),
+                ("GET", 404, ""),
+                ("PUT", 409, ""),
+                ("GET", 404, ""),
+            ],
+            Err((VectorError::CollectionCreating, EffectStatus::NotApplied)),
+            1,
+        ),
+        (
+            "another creator finished",
             vec![("GET", 404, ""), ("GET", 200, CONFIG), ("POST", 200, EMPTY)],
-            Some(0),
+            Ok(0),
+            0,
+        ),
+        (
+            "first check failed",
+            vec![("GET", 500, "")],
+            Err((VectorError::Http, EffectStatus::NotApplied)),
+            0,
+        ),
+        (
+            "point lookup on existing collection failed",
+            vec![("GET", 200, CONFIG), ("POST", 500, "")],
+            Err((VectorError::Http, EffectStatus::NotApplied)),
             0,
         ),
     ] {
@@ -277,15 +336,28 @@ fn collection_absence_is_counted_once_even_when_creation_ack_is_lost() {
                 }
             });
             let first = store.missing(&[id]);
-            if let Some(losses) = first_losses {
-                let first = first.unwrap();
-                assert_eq!((first.ids, first.losses), (vec![id], losses));
-            } else {
-                assert_eq!(first, Err(VectorError::Transport.into()));
-            }
             let second = store.missing(&[id]).unwrap();
-            assert_eq!((second.ids, second.losses), (vec![id], final_losses));
+            assert_eq!(
+                (second.ids, second.losses),
+                (vec![id], final_losses),
+                "{case}"
+            );
             server.join().unwrap();
+            match first_result {
+                Ok(losses) => {
+                    let first = first.unwrap();
+                    assert_eq!((first.ids, first.losses), (vec![id], losses), "{case}");
+                }
+                Err((error, effect)) => {
+                    let diagnostic = DomainError::from(first.unwrap_err());
+                    assert_eq!(
+                        diagnostic.cause,
+                        DomainError::from(VectorReadError::from(error)).cause,
+                        "{case}"
+                    );
+                    assert_eq!(diagnostic.effect, effect, "{case}");
+                }
+            }
         });
     }
 }

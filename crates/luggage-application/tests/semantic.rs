@@ -427,7 +427,7 @@ fn peer_errors_keep_their_distinct_diagnostic_context_and_effect() {
         ),
     ] {
         assert_mapping(
-            VectorReadError(error).into(),
+            VectorReadError::from(error).into(),
             ErrorCode::VectorStoreFailed,
             "vector_missing",
             cause,
@@ -441,6 +441,20 @@ fn peer_errors_keep_their_distinct_diagnostic_context_and_effect() {
             cause,
             Retryability::Retryable,
             write_effect,
+        );
+    }
+    for effect in [EffectStatus::Unknown, EffectStatus::Applied] {
+        assert_mapping(
+            VectorReadError {
+                error: VectorError::Transport,
+                effect,
+            }
+            .into(),
+            ErrorCode::VectorStoreFailed,
+            "vector_missing",
+            "vector_transport",
+            Retryability::Retryable,
+            effect,
         );
     }
 }
@@ -781,7 +795,10 @@ fn final_collection_check_outage_retries_without_embedding_or_upserting_again() 
     points.fail_empty_lookup.set(true);
     assert!(matches!(
         index_batch(&indexing, revision, cursor),
-        Err(IndexError::Missing(VectorReadError(VectorError::Connect)))
+        Err(IndexError::Missing(VectorReadError {
+            error: VectorError::Connect,
+            effect: EffectStatus::NotApplied,
+        }))
     ));
     assert_eq!(points.written.borrow().len(), 1);
     assert_eq!(

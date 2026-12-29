@@ -7,7 +7,7 @@ use std::{
 };
 
 use luggage_application::{
-    MissingPoints, Point, PointId, VaultId, VectorError, VectorReadError, VectorStore,
+    EffectStatus, MissingPoints, Point, PointId, VaultId, VectorError, VectorReadError, VectorStore,
 };
 use luggage_local_http::{HttpError, LocalHttp, Method, Reply};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,8 @@ impl Qdrant {
         })
     }
 
-    fn ensure_collection(&self) -> Result<(), VectorError> {
+    fn ensure_collection(&self) -> Result<EffectStatus, VectorReadError> {
+        let mut effect = EffectStatus::NotApplied;
         let mut reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
         if reply.status == 404 {
             let _guard = self.creating.lock().unwrap_or_else(PoisonError::into_inner);
@@ -48,33 +49,55 @@ impl Qdrant {
                 // A missing acknowledgement must not hide an observed absence.
                 self.losses.fetch_add(1, SeqCst);
                 let config = json!({"vectors": {"size": self.dimensions, "distance": "Cosine"}});
-                let created = self.send(
-                    Method::PUT,
-                    &self.collection,
-                    Some("timeout=2"),
-                    Some(&config),
-                )?;
-                if created.status != 409 && !created.success() {
-                    return Err(VectorError::Http);
+                let created = self
+                    .send(
+                        Method::PUT,
+                        &self.collection,
+                        Some("timeout=2"),
+                        Some(&config),
+                    )
+                    .map_err(|error| VectorReadError {
+                        error,
+                        effect: if error == VectorError::Connect {
+                            EffectStatus::NotApplied
+                        } else {
+                            EffectStatus::Unknown
+                        },
+                    })?;
+                let conflict = created.status == 409;
+                if !conflict {
+                    if !created.success() {
+                        return Err(VectorReadError {
+                            error: VectorError::Http,
+                            effect: EffectStatus::Unknown,
+                        });
+                    }
+                    effect = EffectStatus::Applied;
                 }
                 // Even another creator's success must match this vault's configuration.
-                reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
+                reply = self
+                    .send::<()>(Method::GET, &self.collection, None, None)
+                    .map_err(|error| VectorReadError { error, effect })?;
                 // A losing creator can see a registered collection before its shard is ready.
-                if created.status == 409 && matches!(reply.status, 404 | 500) {
-                    return Err(VectorError::CollectionCreating);
+                if conflict && matches!(reply.status, 404 | 500) {
+                    return Err(VectorReadError {
+                        error: VectorError::CollectionCreating,
+                        effect,
+                    });
                 }
             }
         }
-        let result: Value = decode(reply)?;
+        let read_error = |error| VectorReadError { error, effect };
+        let result: Value = decode(reply).map_err(read_error)?;
         let vectors = result
             .pointer("/config/params/vectors")
-            .ok_or(VectorError::ReplyInvalid)?;
+            .ok_or_else(|| read_error(VectorError::ReplyInvalid))?;
         if vectors.get("size").and_then(Value::as_u64) != Some(u64::from(self.dimensions))
             || vectors.get("distance").and_then(Value::as_str) != Some("Cosine")
         {
-            return Err(VectorError::CollectionMismatch);
+            return Err(read_error(VectorError::CollectionMismatch));
         }
-        Ok(())
+        Ok(effect)
     }
 
     fn send<T: Serialize>(
@@ -102,7 +125,7 @@ impl Qdrant {
 
 impl VectorStore for Qdrant {
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
-        self.ensure_collection()?;
+        let effect = self.ensure_collection()?;
         let losses = self.losses.load(SeqCst);
         if ids.is_empty() {
             return Ok(MissingPoints {
@@ -118,13 +141,17 @@ impl VectorStore for Qdrant {
         struct Found {
             id: String,
         }
-        let found: Vec<Found> =
-            decode(self.send(Method::POST, &self.points, None, Some(&request))?)?;
+        let read_error = |error| VectorReadError { error, effect };
+        let found: Vec<Found> = self
+            .send(Method::POST, &self.points, None, Some(&request))
+            .and_then(decode)
+            .map_err(read_error)?;
         let mut missing = ids.to_vec();
         for entry in found {
-            let id = PointId::parse(&entry.id).ok_or(VectorError::ReplyInvalid)?;
+            let id =
+                PointId::parse(&entry.id).ok_or_else(|| read_error(VectorError::ReplyInvalid))?;
             if !missing.contains(&id) {
-                return Err(VectorError::ReplyInvalid.into());
+                return Err(read_error(VectorError::ReplyInvalid));
             }
             missing.retain(|candidate| *candidate != id);
         }

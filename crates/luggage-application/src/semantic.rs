@@ -16,6 +16,7 @@ pub trait VectorStore {
     /// Check the collection's configuration, creating the collection if absent.
     /// Read the instance's absence count after that check and before looking up points.
     /// An empty list checks the collection and returns the count without looking up points.
+    /// On error, the effect describes collection creation by this call.
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError>;
     /// Return success only after every point is confirmed.
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError>;
@@ -190,17 +191,23 @@ pub enum VectorError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VectorReadError(pub VectorError);
+pub struct VectorReadError {
+    pub error: VectorError,
+    pub effect: EffectStatus,
+}
 
 impl From<VectorError> for VectorReadError {
     fn from(error: VectorError) -> Self {
-        Self(error)
+        Self {
+            error,
+            effect: EffectStatus::NotApplied,
+        }
     }
 }
 
 impl From<VectorReadError> for DomainError {
     fn from(error: VectorReadError) -> Self {
-        error.0.domain("vector_missing", EffectStatus::NotApplied)
+        error.error.domain("vector_missing", error.effect)
     }
 }
 
