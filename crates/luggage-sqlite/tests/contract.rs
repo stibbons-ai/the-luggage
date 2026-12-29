@@ -920,7 +920,7 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
     drop(app);
     leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=4")
+        .execute_batch("PRAGMA user_version=5")
         .unwrap();
     let pending = fs::read(&wal).unwrap();
     assert!(!pending.is_empty());

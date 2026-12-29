@@ -15,10 +15,9 @@ use axum::{
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use luggage_application::{
-    ExtractionStore, IngestionStore, SearchStore, SemanticStore, WorkflowStart,
+    ExtractionStore, IngestionStore, SearchStore, SemanticPeers, SemanticStore, WorkflowStart,
 };
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
-use luggage_durare::SemanticPeers;
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -745,7 +744,7 @@ mod tests {
             luggage_ollama::model(),
         )
         .unwrap();
-        let tools = Tools::new(store, |_| {});
+        let tools = Tools::new(Arc::new(store), |_| {});
         let token = "upload-timeout";
         let app = router(http(
             Sha256::digest(token).into(),
@@ -821,7 +820,7 @@ mod tests {
         let stop = CancellationToken::new();
         let state = http(
             Sha256::digest("token").into(),
-            &Tools::new(store, |_| {}),
+            &Tools::new(Arc::new(store), |_| {}),
             stop.clone(),
             None,
             Duration::from_millis(10),
@@ -918,12 +917,12 @@ mod tests {
             INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key) SELECT printf('%01000d', i) FROM n;
-            INSERT INTO revisions(source_id, hash) SELECT id, zeroblob(32) FROM sources;
+            INSERT INTO revisions(source_id, hash, recorded_at_unix_ms) SELECT id, zeroblob(32), 0 FROM sources;
             INSERT INTO originals(revision_id, original) SELECT id, x'' FROM revisions;
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
-            let tools = Tools::new(store, |_| {});
+            let tools = Tools::new(Arc::new(store), |_| {});
             let token = "stalled-receipt-test";
             let state = http(
                 Sha256::digest(token).into(),

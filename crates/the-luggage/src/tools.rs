@@ -1,10 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::request::Parts;
-use luggage_application::{Ingestion, IngestionStore, MAX_JOB_SOURCES, SearchStore};
+use luggage_application::{
+    Ingestion, IngestionStore, MAX_JOB_SOURCES, ReciprocalRankFusion, Search, SearchOutcome,
+    SearchStore, SearchStrategy,
+};
 use luggage_domain::{
-    DomainError, EffectStatus, ErrorCode, JobId, LexicalHit, RequestId, Retryability, SearchQuery,
-    SourceKey,
+    DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SearchFilters, SearchHit,
+    SearchLimit, SearchQuery, SourceKey,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -34,7 +37,8 @@ const SEARCH: &str = "luggage_search";
 type Start = Box<dyn Fn(&JobId) + Send + Sync>;
 
 pub struct Tools<S> {
-    ingestion: Arc<Ingestion<S, Start>>,
+    ingestion: Arc<Ingestion<Arc<S>, Start>>,
+    store: Arc<S>,
     submissions: OperationPool,
     status: OperationPool,
     search: OperationPool,
@@ -59,6 +63,7 @@ impl<S> Clone for Tools<S> {
     fn clone(&self) -> Self {
         Self {
             ingestion: self.ingestion.clone(),
+            store: self.store.clone(),
             submissions: self.submissions.clone(),
             status: self.status.clone(),
             search: self.search.clone(),
@@ -67,9 +72,10 @@ impl<S> Clone for Tools<S> {
 }
 
 impl<S: IngestionStore> Tools<S> {
-    pub fn new(store: S, start: impl Fn(&JobId) + Send + Sync + 'static) -> Self {
+    pub fn new(store: Arc<S>, start: impl Fn(&JobId) + Send + Sync + 'static) -> Self {
         Self {
-            ingestion: Arc::new(Ingestion::new(store, Box::new(start) as Start)),
+            ingestion: Arc::new(Ingestion::new(store.clone(), Box::new(start) as Start)),
+            store,
             submissions: OperationPool::new(),
             status: OperationPool::new(),
             search: OperationPool::new(),
@@ -204,19 +210,47 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 }
                 let query =
                     SearchQuery::new(query).ok_or_else(|| invalid(op, "invalid_search_query"))?;
+                let store = self.store.clone();
                 blocking(
                     &self.search,
                     op,
                     CALL_DEADLINE,
                     disconnected,
-                    move |deadline| app.search(&query, deadline),
+                    move |deadline| lexical_search(store.as_ref(), &query, deadline),
                 )
                 .await
-                .map(|result| wire::search(&result))
+                .map(|result| {
+                    wire::search(
+                        &result.vault,
+                        result.hits.iter().map(|hit| {
+                            wire::lexical_hit(
+                                &hit.key,
+                                hit.hash,
+                                hit.heading.as_deref(),
+                                hit.position,
+                                &hit.excerpt,
+                            )
+                        }),
+                    )
+                })
             }
             _ => Err(invalid(op, "unknown_tool")),
         }
     }
+}
+
+fn lexical_search(
+    store: &dyn SearchStore,
+    query: &SearchQuery,
+    deadline: std::time::Instant,
+) -> Result<SearchOutcome, DomainError> {
+    Search::new(store, &ReciprocalRankFusion).run(
+        query,
+        &SearchFilters::default(),
+        SearchLimit::default(),
+        SearchStrategy::Lexical,
+        deadline,
+    )
 }
 
 fn decode<T: DeserializeOwned>(value: Value, operation: &'static str) -> Result<T, DomainError> {
@@ -330,7 +364,7 @@ fn definitions() -> &'static [Tool; 3] {
                     "Find memories matching all words in the active vault. Punctuation separates words (C++ finds C); case and diacritics are ignored. Query: at most {} UTF-8 bytes and {} tokens per term without spaces. Returned headings: at most {} UTF-8 bytes.",
                     SearchQuery::MAX_BYTES,
                     SearchQuery::MAX_TOKENS_PER_PHRASE,
-                    LexicalHit::MAX_HEADING_BYTES,
+                    SearchHit::MAX_HEADING_BYTES,
                 ),
                 schema(json!({
                     "type": "object", "required": ["query", "mode"], "additionalProperties": false,
@@ -452,7 +486,7 @@ mod tests {
         });
         store.complete_revision(revision, &memories).unwrap();
 
-        let app = tools.ingestion.clone();
+        let store = tools.store.clone();
         let phrase = SearchQuery::new("0-".repeat(31) + "0").unwrap();
         let disconnected = CancellationToken::new();
         let error = blocking(
@@ -460,7 +494,7 @@ mod tests {
             "search",
             Duration::from_millis(40),
             &disconnected,
-            move |deadline| app.search(&phrase, deadline),
+            move |deadline| lexical_search(store.as_ref(), &phrase, deadline),
         )
         .await
         .unwrap_err();
@@ -469,13 +503,19 @@ mod tests {
             (ErrorCode::DeadlineExceeded, "operation_deadline")
         );
 
-        let app = tools.ingestion;
+        let store = tools.store;
         let next = blocking(
             &tools.search,
             "search",
             Duration::from_secs(1),
             &disconnected,
-            move |deadline| app.search(&SearchQuery::new("needle".into()).unwrap(), deadline),
+            move |deadline| {
+                lexical_search(
+                    store.as_ref(),
+                    &SearchQuery::new("needle".into()).unwrap(),
+                    deadline,
+                )
+            },
         )
         .await
         .expect("expired search still holds the slot");
@@ -488,10 +528,10 @@ mod tests {
         let (entered, started) = oneshot::channel();
         let (release, stalled) = mpsc::channel();
         let tools = Tools::new(
-            StalledStore {
+            Arc::new(StalledStore {
                 entered: Mutex::new(Some(entered)),
                 release: Mutex::new(stalled),
-            },
+            }),
             |_| {},
         );
         let app = tools.ingestion.clone();
@@ -566,10 +606,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_leaves_the_slot_to_a_request_still_being_served() {
         let tools = Tools::new(
-            StalledStore {
+            Arc::new(StalledStore {
                 entered: Mutex::new(None),
                 release: Mutex::new(mpsc::channel().1),
-            },
+            }),
             |_| {},
         );
         let serving = async {

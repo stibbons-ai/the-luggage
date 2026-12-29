@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use luggage_domain::{
-    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalHit, LexicalState, RequestId,
-    Retryability, SearchResult, SemanticState, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalState, RequestId,
+    Retryability, SearchHit, SearchLimit, SemanticState, SourceKey, SourceReceipt, VaultName,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -182,7 +182,7 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
             }
             Some(SourceReceipt {
                 key: SourceKey::new(source.key)?,
-                hash: hash(&source.sha256)?,
+                hash: ContentHash::parse(&source.sha256)?,
                 bytes: source.bytes,
                 lexical,
                 semantic,
@@ -210,7 +210,7 @@ fn search(reply: SearchReply, token: &str) -> Option<Value> {
     if reply.schema_version != 1
         || reply.mode != "lexical"
         || reply.vault.contains(token)
-        || reply.hits.len() > SearchResult::MAX_HITS
+        || reply.hits.len() > SearchLimit::default().get()
     {
         return None;
     }
@@ -222,34 +222,30 @@ fn search(reply: SearchReply, token: &str) -> Option<Value> {
             if hit.source.key.contains(token)
                 || hit.source.sha256.contains(token)
                 || hit.excerpt.is_empty()
-                || hit.excerpt.len() > LexicalHit::MAX_EXCERPT_BYTES
+                || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
                 || hit
                     .heading
                     .as_ref()
-                    .is_some_and(|heading| heading.len() > LexicalHit::MAX_HEADING_BYTES)
+                    .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
                 || hit.match_methods != ["lexical"]
             {
                 return None;
             }
-            Some(LexicalHit {
-                key: SourceKey::new(hit.source.key)?,
-                hash: hash(&hit.source.sha256)?,
-                heading: hit.heading,
-                position: hit.position,
-                excerpt: hit.excerpt,
-            })
+            let key = SourceKey::new(hit.source.key)?;
+            let encoded = wire::lexical_hit(
+                &key,
+                ContentHash::parse(&hit.source.sha256)?,
+                hit.heading.as_deref(),
+                hit.position,
+                &hit.excerpt,
+            );
+            keys.insert((key, hit.position)).then_some(encoded)
         })
         .collect::<Option<Vec<_>>>()?;
-    if hits
-        .iter()
-        .any(|hit| !keys.insert((&hit.key, hit.position)))
-    {
-        return None;
-    }
-    Some(wire::search(&SearchResult {
-        vault: VaultName::new(reply.vault)?,
-        hits,
-    }))
+    Some(wire::search(
+        &VaultName::new(reply.vault)?,
+        hits.into_iter(),
+    ))
 }
 
 fn failure(
@@ -283,20 +279,4 @@ fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-}
-
-fn hash(text: &str) -> Option<ContentHash> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    if text.len() != 64 {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(ContentHash::new(bytes))
 }

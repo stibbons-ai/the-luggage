@@ -2,15 +2,16 @@ use std::{error::Error, fmt};
 
 mod ingestion;
 pub use ingestion::{
-    AcceptedJob, ContentHash, EmbeddingModel, JobId, LexicalHit, Memory, RequestId, RevisionId,
-    SearchQuery, SearchResult, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EmbeddingModel, JobId, Memory, RequestId, RevisionId, SearchQuery,
+    SourceKey, SourceReceipt, VaultName,
 };
 
 macro_rules! named_enum {
-    ($name:ident { $($variant:ident = $text:literal),* $(,)? }) => {
+    ($(#[$enum_attr:meta])* $name:ident { $($(#[$variant_attr:meta])* $variant:ident = $text:literal),* $(,)? }) => {
+        $(#[$enum_attr])*
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum $name {
-            $($variant),*
+            $($(#[$variant_attr])* $variant),*
         }
 
         impl $name {
@@ -29,6 +30,11 @@ macro_rules! named_enum {
         }
     };
 }
+
+mod search;
+pub use search::{
+    MatchMethod, MemoryId, SearchFilters, SearchHit, SearchLimit, SearchMode, SourceType,
+};
 
 named_enum!(LexicalState {
     Pending = "pending",
@@ -72,6 +78,7 @@ named_enum!(ErrorCode {
     TransportFailed = "transport_failed",
     EmbeddingFailed = "embedding_failed",
     VectorStoreFailed = "vector_store_failed",
+    SemanticSearchUnavailable = "semantic_search_unavailable",
 });
 
 named_enum!(Retryability {

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Instant};
 
 use luggage_application::{
     EmbedError, Embedder, IndexBatch, IndexCursor, Indexing, MAX_EMBEDDING_TOKENS, SemanticMemory,
@@ -15,6 +15,10 @@ struct RecordingEmbedder {
 }
 
 impl Embedder for RecordingEmbedder {
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        self.ollama.embed_query(input, deadline)
+    }
+
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
         self.ollama.count_tokens(input)
     }

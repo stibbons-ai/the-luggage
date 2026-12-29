@@ -1,13 +1,16 @@
+mod search;
+
 use std::{
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use luggage_application::{
-    EffectStatus, MissingPoints, Point, PointId, VaultId, VectorError, VectorReadError, VectorStore,
+    EffectStatus, MissingPoints, Point, PointId, VaultId, VectorError, VectorMatch,
+    VectorReadError, VectorSearch, VectorStore,
 };
 use luggage_local_http::{HttpError, LocalHttp, Method, Reply};
 use serde::{Deserialize, Serialize};
@@ -87,17 +90,22 @@ impl Qdrant {
                 }
             }
         }
-        let read_error = |error| VectorReadError { error, effect };
-        let result: Value = decode(reply).map_err(read_error)?;
+        self.check_collection(reply)
+            .map_err(|error| VectorReadError { error, effect })?;
+        Ok(effect)
+    }
+
+    fn check_collection(&self, reply: Reply) -> Result<(), VectorError> {
+        let result: Value = decode(reply)?;
         let vectors = result
             .pointer("/config/params/vectors")
-            .ok_or_else(|| read_error(VectorError::ReplyInvalid))?;
+            .ok_or(VectorError::ReplyInvalid)?;
         if vectors.get("size").and_then(Value::as_u64) != Some(u64::from(self.dimensions))
             || vectors.get("distance").and_then(Value::as_str) != Some("Cosine")
         {
-            return Err(read_error(VectorError::CollectionMismatch));
+            return Err(VectorError::CollectionMismatch);
         }
-        Ok(effect)
+        Ok(())
     }
 
     fn send<T: Serialize>(
@@ -113,17 +121,19 @@ impl Qdrant {
             .map_err(|_| VectorError::Transport)?;
         self.http
             .request(method, path, query, body, DEADLINE, MAX_REPLY)
-            .map_err(|error| match error {
-                HttpError::Connect => VectorError::Connect,
-                HttpError::Timeout => VectorError::Timeout,
-                HttpError::BodyTooLarge => VectorError::ReplyTooLarge,
-                HttpError::BodyTruncated => VectorError::ReplyTruncated,
-                HttpError::Url | HttpError::Client | HttpError::Transport => VectorError::Transport,
-            })
+            .map_err(map_http)
     }
 }
 
 impl VectorStore for Qdrant {
+    fn search(
+        &self,
+        query: VectorSearch<'_>,
+        deadline: Instant,
+    ) -> Result<Vec<VectorMatch>, VectorError> {
+        self.search_page(query, deadline)
+    }
+
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
         let effect = self.ensure_collection()?;
         let losses = self.losses.load(SeqCst);
@@ -222,6 +232,16 @@ impl VectorStore for Qdrant {
             Status::Acknowledged => Err(VectorError::Acknowledged),
             Status::WaitTimeout => Err(VectorError::WaitTimeout),
         }
+    }
+}
+
+fn map_http(error: HttpError) -> VectorError {
+    match error {
+        HttpError::Connect => VectorError::Connect,
+        HttpError::Timeout => VectorError::Timeout,
+        HttpError::BodyTooLarge => VectorError::ReplyTooLarge,
+        HttpError::BodyTruncated => VectorError::ReplyTruncated,
+        HttpError::Url | HttpError::Client | HttpError::Transport => VectorError::Transport,
     }
 }
 

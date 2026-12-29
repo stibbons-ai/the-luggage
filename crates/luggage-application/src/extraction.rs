@@ -1,11 +1,7 @@
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    time::Instant,
-};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use luggage_domain::{
-    DomainError, EffectStatus, ErrorCode, JobId, Memory, Retryability, RevisionId, SearchQuery,
-    SearchResult,
+    DomainError, EffectStatus, ErrorCode, JobId, Memory, Retryability, RevisionId,
 };
 
 use crate::StoreError;
@@ -34,16 +30,6 @@ pub trait ExtractionStore {
     ) -> Result<(), StoreError>;
     /// Mark a pending revision failed; never overwrite a ready revision.
     fn fail_revision(&self, revision: RevisionId) -> Result<(), StoreError>;
-}
-
-pub trait SearchStore {
-    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError>;
-}
-
-impl<S: SearchStore + ?Sized> SearchStore for std::sync::Arc<S> {
-    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
-        (**self).search(query, deadline)
-    }
 }
 
 pub struct Extraction<'a, S, E> {

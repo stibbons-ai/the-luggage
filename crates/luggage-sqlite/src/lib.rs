@@ -1,4 +1,5 @@
 mod lexical;
+mod search;
 mod semantic;
 mod vault;
 
@@ -187,7 +188,13 @@ impl IngestionStore for SqliteStore {
             let mut source = tx
                 .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
                 .map_err(before_commit)?;
-            let mut revision = tx.prepare("INSERT INTO revisions(source_id, hash) SELECT id, ?2 FROM sources WHERE key=?1 ON CONFLICT(source_id, hash) DO NOTHING RETURNING id").map_err(before_commit)?;
+            let mut revision = tx
+                .prepare(
+                    "INSERT INTO revisions(source_id, hash, recorded_at_unix_ms)
+                 SELECT s.id, ?2, j.accepted_at_unix_ms FROM sources s JOIN jobs j ON j.id=?3
+                 WHERE s.key=?1 ON CONFLICT(source_id, hash) DO NOTHING RETURNING id",
+                )
+                .map_err(before_commit)?;
             let mut original = tx
                 .prepare("INSERT INTO originals(revision_id, original) VALUES (?1, ?2)")
                 .map_err(before_commit)?;
@@ -198,7 +205,7 @@ impl IngestionStore for SqliteStore {
                 let hash = input.hash.as_bytes();
                 source.execute([key]).map_err(before_commit)?;
                 let new_revision: Option<i64> = revision
-                    .query_row(params![key, hash], |row| row.get(0))
+                    .query_row(params![key, hash, job_id.as_str()], |row| row.get(0))
                     .optional()
                     .map_err(before_commit)?;
                 if let Some(id) = new_revision {
@@ -247,8 +254,8 @@ fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> Sto
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luggage_application::{Ingestion, SearchStore};
-    use luggage_domain::{Retryability, SearchQuery};
+    use luggage_application::{Ingestion, ReciprocalRankFusion, Search, SearchStrategy};
+    use luggage_domain::{Retryability, SearchFilters, SearchLimit, SearchQuery};
 
     #[test]
     fn maps_distinct_sqlite_failures() {
@@ -378,8 +385,11 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let store = &store;
             scope.spawn(move || {
-                send.send(store.search(
+                send.send(Search::new(store, &ReciprocalRankFusion).run(
                     &SearchQuery::new("missing".into()).unwrap(),
+                    &SearchFilters::default(),
+                    SearchLimit::default(),
+                    SearchStrategy::Lexical,
                     std::time::Instant::now() + Duration::from_secs(3),
                 ))
                 .unwrap();

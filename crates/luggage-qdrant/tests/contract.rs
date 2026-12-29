@@ -8,17 +8,104 @@ use std::{
 
 use luggage_application::{
     IndexBatch, IndexCursor, Indexing, Point, PointId, PointPayload, VaultId, VectorError,
-    VectorReadError, VectorStore,
+    VectorReadError, VectorSearch, VectorStore,
 };
 use luggage_contracts::{
     FakeEmbedder, FakeSemanticStore,
     http::{serve_once, serve_raw_once},
-    model, vector_store_contract,
+    model, vector_search_contract, vector_store_contract,
 };
 use luggage_domain::{ContentHash, DomainError, EffectStatus, RevisionId, SourceKey};
 use luggage_local_http::{LocalHttp, Method};
 use luggage_qdrant::Qdrant;
 use serde_json::{Value, json};
+
+#[test]
+fn search_without_collection_never_writes_or_dials_after_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Qdrant::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        VaultId::random(),
+        2,
+    )
+    .unwrap();
+    let hashes = [ContentHash::new([2; 32])];
+    let query = || VectorSearch {
+        vector: &[1., 0.],
+        revision_hashes: &hashes,
+        source: None,
+        excluded_memories: &[],
+        excluded_points: &[],
+    };
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        adapter.search(query(), Instant::now()).unwrap_err(),
+        VectorError::Timeout
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            serve_once(&listener, |request| {
+                assert!(request.line.starts_with("GET /collections/luggage-"));
+                (404, "".into())
+            })
+        });
+        let error = adapter
+            .search(query(), Instant::now() + Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(error, VectorError::CollectionMissing);
+        assert_eq!(error.search_failure().effect, EffectStatus::NotApplied);
+        server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+}
+
+#[test]
+fn search_deadline_bounds_a_stalled_query_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vault = VaultId::random();
+    let adapter = Qdrant::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        vault,
+        2,
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        let (release, stalled) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            collection_step(&listener, vault, "GET", 200);
+            serve_raw_once(&listener, |request, _| {
+                assert_eq!(
+                    request.line.trim_end(),
+                    format!("POST /collections/luggage-{vault}/points/query HTTP/1.1")
+                );
+                assert!(matches!(
+                    stalled.recv_timeout(Duration::from_secs(2)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+        });
+        let result = adapter.search(
+            VectorSearch {
+                vector: &[1., 0.],
+                revision_hashes: &[ContentHash::new([2; 32])],
+                source: None,
+                excluded_memories: &[],
+                excluded_points: &[],
+            },
+            Instant::now() + Duration::from_millis(500),
+        );
+        drop(release);
+        assert_eq!(result.unwrap_err(), VectorError::Timeout);
+    });
+}
 
 #[test]
 #[ignore = "requires isolated Qdrant 1.21.0; set LUGGAGE_TEST_QDRANT_URL"]
@@ -83,6 +170,26 @@ fn real_qdrant_contract() {
             assert_eq!(reply.status, 200);
         },
     );
+    vector_search_contract(&Qdrant::new(&url, VaultId::random(), 2).unwrap());
+    let hashes = [ContentHash::new([2; 32])];
+    let request = |vector| VectorSearch {
+        vector,
+        revision_hashes: &hashes,
+        source: None,
+        excluded_memories: &[],
+        excluded_points: &[],
+    };
+    assert_eq!(
+        Qdrant::new(&url, vault, 3)
+            .unwrap()
+            .search(
+                request(&[0., 1., 0.]),
+                Instant::now() + Duration::from_secs(3)
+            )
+            .unwrap_err(),
+        VectorError::CollectionMismatch,
+    );
+
     let fresh_vault = VaultId::random();
     let fresh = Qdrant::new(&url, fresh_vault, 2).unwrap();
     let id = PointId::parse("00000000-0000-8000-8000-000000000001").unwrap();
@@ -125,6 +232,17 @@ fn real_qdrant_contract() {
         json!({"query":[1.0,0.0],"limit":1}),
     );
     assert_eq!(found["result"]["points"][0]["id"], id.to_string());
+    let wrong_dimensions = http
+        .request(
+            Method::POST,
+            &format!("/collections/luggage-{fresh_vault}/points/query"),
+            None,
+            Some(br#"{"query":[1.0,0.0,0.0],"limit":1}"#.to_vec()),
+            Duration::from_secs(3),
+            4096,
+        )
+        .unwrap();
+    assert_eq!(wrong_dimensions.status, 400);
     assert_eq!(
         Qdrant::new(&url, vault, 3).unwrap().missing(&[]),
         Err(VectorError::CollectionMismatch.into())

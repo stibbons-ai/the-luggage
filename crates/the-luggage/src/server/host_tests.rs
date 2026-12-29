@@ -10,9 +10,13 @@ use std::{
 };
 
 use luggage_application::{
-    EmbedError, Embedder, PreparedSource, SemanticMemory, SemanticStoreError, StoreError,
+    EmbedError, Embedder, PreparedSource, RankedMemory, SemanticMemory, SemanticStoreError,
+    StoreError, VectorMatch,
 };
-use luggage_domain::{AcceptedJob, Memory, RevisionId, SearchQuery, SearchResult, VaultName};
+use luggage_domain::{
+    AcceptedJob, ContentHash, Memory, MemoryId, RevisionId, SearchFilters, SearchHit, SearchLimit,
+    SearchQuery, VaultName,
+};
 use rusqlite::Connection;
 
 use super::*;
@@ -167,6 +171,13 @@ impl SemanticStore for FaultStore {
 struct HostEmbedder;
 
 impl Embedder for HostEmbedder {
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        if Instant::now() >= deadline {
+            return Err(EmbedError::Timeout);
+        }
+        Ok(self.embed(&[input])?.pop().expect("singleton"))
+    }
+
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
         Ok(input.len())
     }
@@ -180,7 +191,44 @@ impl Embedder for HostEmbedder {
 }
 
 impl SearchStore for FaultStore {
-    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchResult, StoreError> {
+    fn vault_name(&self) -> &VaultName {
+        self.0.vault_name()
+    }
+
+    fn semantic_scope(
+        &self,
+        filters: &SearchFilters,
+        deadline: Instant,
+    ) -> Result<Vec<ContentHash>, StoreError> {
+        self.0.semantic_scope(filters, deadline)
+    }
+
+    fn resolve_chunks(
+        &self,
+        chunks: &[VectorMatch],
+        filters: &SearchFilters,
+        deadline: Instant,
+    ) -> Result<Vec<Option<MemoryId>>, StoreError> {
+        self.0.resolve_chunks(chunks, filters, deadline)
+    }
+
+    fn search_hits(
+        &self,
+        query: &SearchQuery,
+        filters: &SearchFilters,
+        ranked: &[RankedMemory],
+        limit: SearchLimit,
+        deadline: Instant,
+    ) -> Result<Vec<SearchHit>, StoreError> {
+        self.0.search_hits(query, filters, ranked, limit, deadline)
+    }
+
+    fn lexical_candidates(
+        &self,
+        query: &SearchQuery,
+        filters: &SearchFilters,
+        deadline: Instant,
+    ) -> Result<Vec<MemoryId>, StoreError> {
         if matches!(self.1, Fault::SearchHold) {
             hold("test_search_entered");
         }
@@ -203,7 +251,7 @@ impl SearchStore for FaultStore {
             }
             _ => deadline,
         };
-        self.0.search(query, deadline)
+        self.0.lexical_candidates(query, filters, deadline)
     }
 }
 

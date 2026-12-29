@@ -5,16 +5,18 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use luggage_application::{
     EmbedError, Embedder, MissingPoints, Point, PointId, PointPayload, SemanticStore, VectorError,
-    VectorReadError, VectorStore,
+    VectorMatch, VectorReadError, VectorSearch, VectorStore,
 };
 use luggage_domain::{ContentHash, EmbeddingModel, RevisionId, SourceKey};
 
 pub mod http;
+mod search;
+pub use search::search_store_contract;
 
 pub fn model() -> EmbeddingModel<'static> {
     EmbeddingModel::new(
@@ -40,6 +42,11 @@ pub fn embedder_contract(embedder: &dyn Embedder, dimensions: usize) {
         let single = embedder.embed(&[input]).unwrap();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].len(), dimensions);
+        let query = embedder
+            .embed_query(input, Instant::now() + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(query.len(), dimensions);
+        assert!(query.iter().zip(vector).all(|(a, b)| (a - b).abs() < 0.02));
         assert!(
             vector
                 .iter()
@@ -95,6 +102,79 @@ pub fn vector_store_contract(
     let missing = store.missing(&[id, other]).unwrap();
     assert_eq!(missing.ids, [id, other]);
     assert_eq!(missing.losses, empty.losses);
+}
+
+pub fn vector_search_contract(store: &dyn VectorStore) {
+    let source = SourceKey::new("\"\\\\".repeat(341) + "\"").unwrap();
+    let hash = ContentHash::new([2; 32]);
+    let query = |excluded_memories, excluded_points| VectorSearch {
+        vector: &[1., 0.],
+        revision_hashes: std::slice::from_ref(&hash),
+        source: Some(&source),
+        excluded_memories,
+        excluded_points,
+    };
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        store.search(query(&[], &[]), Instant::now()).unwrap_err(),
+        VectorError::Timeout
+    );
+    assert_eq!(
+        store.search(query(&[], &[]), deadline()).unwrap_err(),
+        VectorError::CollectionMissing
+    );
+    assert_eq!(store.missing(&[]).unwrap().losses, 1);
+
+    let point = |n, key, hash, position, vector| Point {
+        id: PointId::parse(&format!("00000000-0000-8000-8000-{n:012x}")).unwrap(),
+        payload: PointPayload {
+            key,
+            hash,
+            position,
+            start: n as usize,
+            end: n as usize + 1,
+        },
+        vector,
+    };
+    let mut points = (1..=70)
+        .map(|n| point(n, source.clone(), hash, 0, vec![1., 0.]))
+        .collect::<Vec<_>>();
+    points.extend((71..=140).map(|n| {
+        point(
+            n,
+            source.clone(),
+            ContentHash::new([3; 32]),
+            1,
+            vec![1., 0.],
+        )
+    }));
+    let other = SourceKey::new("other".into()).unwrap();
+    points.extend((141..=210).map(|n| point(n, other.clone(), hash, 2, vec![1., 0.])));
+    points.push(point(211, source.clone(), hash, 3, vec![900., 600.]));
+    points.push(point(212, source.clone(), hash, 4, vec![1., 0.1]));
+    for batch in points.chunks(16) {
+        store.upsert(batch).unwrap();
+    }
+
+    let first = store.search(query(&[], &[]), deadline()).unwrap();
+    assert_eq!(first.len(), 64);
+    assert!(first.iter().all(|hit| {
+        let payload = hit.payload.as_ref().unwrap();
+        payload.key == source && payload.hash == hash && payload.position == 0
+    }));
+    let excluded = std::slice::from_ref(first[0].payload.as_ref().unwrap());
+    let second = store.search(query(excluded, &[]), deadline()).unwrap();
+    assert_eq!(
+        second.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        [points[211].id, points[210].id]
+    );
+    let third = store
+        .search(query(excluded, &[second[0].id]), deadline())
+        .unwrap();
+    assert_eq!(
+        third.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        [points[210].id]
+    );
 }
 
 fn point_id() -> PointId {
@@ -167,6 +247,13 @@ impl Embedder for FakeEmbedder {
             .map(|input| vec![input.chars().count() as f32, 1.0])
             .collect())
     }
+
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        if Instant::now() >= deadline {
+            return Err(EmbedError::Timeout);
+        }
+        Ok(self.embed(&[input])?.pop().expect("singleton embedding"))
+    }
 }
 
 #[derive(Default)]
@@ -179,7 +266,7 @@ pub struct FakeVectorStore {
 
 #[derive(Default)]
 struct FakeCollection {
-    points: BTreeMap<PointId, Vec<f32>>,
+    points: BTreeMap<PointId, (PointPayload, Vec<f32>)>,
     losses: u64,
     exists: bool,
 }
@@ -239,16 +326,79 @@ impl VectorStore for FakeVectorStore {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| VectorError::Timeout)?;
         }
-        self.collection
-            .lock()
-            .unwrap()
-            .points
-            .extend(points.iter().map(|point| (point.id, point.vector.clone())));
+        self.collection.lock().unwrap().points.extend(
+            points
+                .iter()
+                .map(|point| (point.id, (point.payload.clone(), point.vector.clone()))),
+        );
         if self.lose_next_ack.swap(false, Relaxed) {
             Err(VectorError::Timeout)
         } else {
             Ok(())
         }
+    }
+
+    fn search(
+        &self,
+        query: VectorSearch<'_>,
+        deadline: Instant,
+    ) -> Result<Vec<VectorMatch>, VectorError> {
+        if Instant::now() >= deadline {
+            return Err(VectorError::Timeout);
+        }
+        if self.outage.load(Relaxed) {
+            return Err(VectorError::Connect);
+        }
+        let collection = self.collection.lock().unwrap();
+        if !collection.exists {
+            return Err(VectorError::CollectionMissing);
+        }
+        let norm = |vector: &[f32]| {
+            vector
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let query_norm = norm(query.vector);
+        let mut matches = Vec::new();
+        for (id, (payload, vector)) in &collection.points {
+            if !query.revision_hashes.contains(&payload.hash)
+                || query.source.is_some_and(|key| key != &payload.key)
+                || query.excluded_points.contains(id)
+                || query.excluded_memories.iter().any(|excluded| {
+                    excluded.key == payload.key
+                        && excluded.hash == payload.hash
+                        && excluded.position == payload.position
+                })
+            {
+                continue;
+            }
+            if vector.len() != query.vector.len() {
+                return Err(VectorError::Http);
+            }
+            let product = vector
+                .iter()
+                .zip(query.vector)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>();
+            let denominator = query_norm * norm(vector);
+            let score = if denominator == 0. {
+                0.
+            } else {
+                product / denominator
+            };
+            matches.push((score, *id, payload));
+        }
+        matches.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(matches
+            .into_iter()
+            .take(VectorSearch::PAGE_SIZE)
+            .map(|(_, id, payload)| VectorMatch {
+                id,
+                payload: Some(payload.clone()),
+            })
+            .collect())
     }
 }
 
@@ -355,6 +505,7 @@ mod tests {
 
     #[test]
     fn fakes_obey_the_shared_contracts() {
+        vector_search_contract(&FakeVectorStore::default());
         embedder_contract(&FakeEmbedder::default(), 2);
         let points = FakeVectorStore::default();
         vector_store_contract(
