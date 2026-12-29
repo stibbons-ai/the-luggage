@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs,
     future::pending,
-    net::{SocketAddr, TcpListener},
+    net::{TcpListener, ToSocketAddrs},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -21,7 +21,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
-use super::support::{Fixture, Server, job};
+use super::support::{Fixture, Server, job, run};
 
 const WAIT: Duration = Duration::from_secs(8);
 const MARKER: [f32; 4] = [0.127534, 0.872466, -0.343419, 0.905371];
@@ -37,8 +37,7 @@ fn vector() -> Vec<f32> {
 struct Peer(Option<oneshot::Sender<()>>, Option<thread::JoinHandle<()>>);
 
 impl Peer {
-    fn serve(address: SocketAddr, router: Router) -> Self {
-        let listener = TcpListener::bind(address).unwrap();
+    fn serve(listener: TcpListener, router: Router) -> Self {
         listener.set_nonblocking(true).unwrap();
         let (stop, closed) = oneshot::channel();
         Self(
@@ -67,14 +66,18 @@ impl Drop for Peer {
     }
 }
 
-fn local_pair() -> (SocketAddr, SocketAddr) {
-    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
-    let (a, b) = (bind(), bind());
-    (a.local_addr().unwrap(), b.local_addr().unwrap())
+fn bind(address: impl ToSocketAddrs) -> TcpListener {
+    run::with_spawn_lock(|| TcpListener::bind(address).unwrap())
 }
 
-fn fixture_for(ollama: SocketAddr, qdrant: SocketAddr) -> Fixture {
-    Fixture::with_peers(&format!("http://{ollama}"), &format!("http://{qdrant}"))
+fn local_pair() -> (Fixture, TcpListener, TcpListener) {
+    let ollama = bind("127.0.0.1:0");
+    let qdrant = bind("127.0.0.1:0");
+    let fixture = Fixture::with_peers(
+        &format!("http://{}", ollama.local_addr().unwrap()),
+        &format!("http://{}", qdrant.local_addr().unwrap()),
+    );
+    (fixture, ollama, qdrant)
 }
 
 type Entered = (Instant, Vec<String>);
@@ -85,7 +88,7 @@ async fn ollama_tags() -> Json<Value> {
     Json(json!({"models":[{"name":model.name(),"digest":model.digest()}]}))
 }
 
-fn ollama(address: SocketAddr, stall: Option<mpsc::Sender<Entered>>) -> (Peer, Embeddings) {
+fn ollama(listener: TcpListener, stall: Option<mpsc::Sender<Entered>>) -> (Peer, Embeddings) {
     let embeds = Embeddings::default();
     let router = Router::new().route("/api/tags", get(ollama_tags)).route(
         "/api/embed",
@@ -106,7 +109,7 @@ fn ollama(address: SocketAddr, stall: Option<mpsc::Sender<Entered>>) -> (Peer, E
             }
         }),
     );
-    (Peer::serve(address, router), embeds)
+    (Peer::serve(listener, router), embeds)
 }
 
 #[derive(Default)]
@@ -123,7 +126,7 @@ struct HeldWrite {
     release: oneshot::Sender<()>,
 }
 
-fn qdrant(address: SocketAddr, state: Arc<Points>) -> Peer {
+fn qdrant(listener: TcpListener, state: Arc<Points>) -> Peer {
     let router = Router::new()
         .route(
             "/collections/{collection}",
@@ -200,7 +203,7 @@ fn qdrant(address: SocketAddr, state: Arc<Points>) -> Peer {
             ),
         )
         .with_state(state);
-    Peer::serve(address, router)
+    Peer::serve(listener, router)
 }
 
 fn result(value: Value) -> Value {
@@ -319,7 +322,7 @@ fn assert_vector_absent(fixture: &Fixture) {
 
 #[test]
 fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
-    let (embeddings, index) = local_pair();
+    let (fixture, embeddings, index) = local_pair();
     let (_ollama, embeds) = ollama(embeddings, None);
     let (write_entered, writes) = mpsc::channel();
     let (lookup_entered, lookups) = mpsc::channel();
@@ -330,7 +333,6 @@ fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
         ..Points::default()
     });
     let _qdrant = qdrant(index, points.clone());
-    let fixture = fixture_for(embeddings, index);
     let mut server = fixture.start();
     let id = submit(
         &server,
@@ -365,13 +367,38 @@ fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
         assert!(!line.contains("private-"), "{line}");
         assert_no_vector(line.as_bytes());
     }
+
+    let db = Connection::open(&fixture.vault).unwrap();
+    let checkpoint_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_status w
+             JOIN operation_outputs o ON o.workflow_uuid=w.workflow_uuid
+             WHERE w.workflow_uuid LIKE 'semantic-%' AND o.function_name='index-revision')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        checkpoint_exists,
+        "semantic workflow did not checkpoint indexing"
+    );
+    let non_unit: i64 = db
+        .query_row(
+            "SELECT
+             (SELECT count(*) FROM operation_outputs WHERE coalesce(output,'__DBOS_NIL')<>'__DBOS_NIL' OR error IS NOT NULL) +
+             (SELECT count(*) FROM workflow_status WHERE coalesce(output,'__DBOS_NIL')<>'__DBOS_NIL' OR error IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(non_unit, 0, "workflow stored a non-unit output or error");
 }
 
 #[test]
 fn ollama_refusal_text_never_reaches_diagnostics_or_receipts() {
     use axum::{http::StatusCode, response::IntoResponse};
 
-    let (embeddings, index) = local_pair();
+    let (fixture, embeddings, index) = local_pair();
     let attempts = Arc::new(AtomicUsize::new(0));
     let calls = attempts.clone();
     let _ollama = Peer::serve(
@@ -394,7 +421,6 @@ fn ollama_refusal_text_never_reaches_diagnostics_or_receipts() {
         ),
     );
     let _qdrant = qdrant(index, Arc::new(Points::default()));
-    let fixture = fixture_for(embeddings, index);
     let mut server = fixture.start();
     let id = submit(&server, "redaction", &[("note", "needle")]);
     let failure = server.wait_for_cause("embedding_input_refused");
@@ -414,11 +440,18 @@ fn ollama_refusal_text_never_reaches_diagnostics_or_receipts() {
 #[test]
 fn outage_of_each_or_both_peers_does_not_block_lexical_and_recovers_live() {
     for (embedding_down, vector_down) in [(true, false), (false, true), (true, true)] {
-        let (embeddings, index) = local_pair();
+        let (fixture, embeddings, index) = local_pair();
+        let embedding_addr = embeddings.local_addr().unwrap();
+        let index_addr = index.local_addr().unwrap();
+        let (embeddings, index) = run::with_spawn_lock(|| {
+            (
+                (!embedding_down).then_some(embeddings),
+                (!vector_down).then_some(index),
+            )
+        });
         let points = Arc::new(Points::default());
-        let mut embed_peer = (!embedding_down).then(|| ollama(embeddings, None).0);
-        let mut vector_peer = (!vector_down).then(|| qdrant(index, points.clone()));
-        let fixture = fixture_for(embeddings, index);
+        let mut embed_peer = embeddings.map(|listener| ollama(listener, None).0);
+        let mut vector_peer = index.map(|listener| qdrant(listener, points.clone()));
         let mut server = fixture.start();
         let id = submit(
             &server,
@@ -435,14 +468,14 @@ fn outage_of_each_or_both_peers_does_not_block_lexical_and_recovers_live() {
         let failure = server.wait_for_cause(cause);
         assert!(failure["revision_id_sha256"].is_string());
         if vector_peer.is_none() {
-            vector_peer = Some(qdrant(index, points.clone()));
+            vector_peer = Some(qdrant(bind(index_addr), points.clone()));
         }
         if embedding_down {
             if vector_down {
                 server.wait_for_cause("embedding_connect");
                 assert_eq!(status(&server, &id)["semantic"], "pending");
             }
-            embed_peer = Some(ollama(embeddings, None).0);
+            embed_peer = Some(ollama(bind(embedding_addr), None).0);
         }
         succeeded(&server, &id);
         assert_eq!(points.saved.lock().unwrap().len(), 2);
@@ -453,8 +486,10 @@ fn outage_of_each_or_both_peers_does_not_block_lexical_and_recovers_live() {
 
 #[test]
 fn sigkill_during_both_outages_recovers_after_restart() {
-    let (embeddings, index) = local_pair();
-    let fixture = fixture_for(embeddings, index);
+    let (fixture, embeddings, index) = local_pair();
+    let embedding_addr = embeddings.local_addr().unwrap();
+    let index_addr = index.local_addr().unwrap();
+    run::with_spawn_lock(|| drop((embeddings, index)));
     let mut server = fixture.start();
     let id = submit(
         &server,
@@ -474,10 +509,10 @@ fn sigkill_during_both_outages_recovers_after_restart() {
     assert_lexical(&resumed, "Zug", "Zug fährt");
 
     let points = Arc::new(Points::default());
-    let _qdrant = qdrant(index, points.clone());
+    let _qdrant = qdrant(bind(index_addr), points.clone());
     resumed.wait_for_cause("embedding_connect");
     assert_eq!(status(&resumed, &id)["semantic"], "pending");
-    let (_ollama, _) = ollama(embeddings, None);
+    let (_ollama, _) = ollama(bind(embedding_addr), None);
     succeeded(&resumed, &id);
     resumed.terminate();
     assert_eq!(points.saved.lock().unwrap().len(), 2);
@@ -486,7 +521,7 @@ fn sigkill_during_both_outages_recovers_after_restart() {
 #[test]
 fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
     for stall_embeddings in [true, false] {
-        let (embeddings, index) = local_pair();
+        let (fixture, embeddings, index) = local_pair();
         let (enter, embeds) = mpsc::channel();
         let (_ollama, _) = ollama(embeddings, stall_embeddings.then_some(enter));
         let (enter, upserts) = mpsc::channel();
@@ -495,7 +530,6 @@ fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
             ..Points::default()
         });
         let _qdrant = qdrant(index, points.clone());
-        let fixture = fixture_for(embeddings, index);
         let mut server = fixture.start();
         let old = submit(
             &server,
@@ -548,11 +582,10 @@ fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
 
 #[test]
 fn sigkill_after_confirmed_upsert_reuses_points_without_reembedding() {
-    let (embeddings, index) = local_pair();
+    let (fixture, embeddings, index) = local_pair();
     let (_ollama, embeds) = ollama(embeddings, None);
     let points = Arc::new(Points::default());
     let _qdrant = qdrant(index, points.clone());
-    let fixture = fixture_for(embeddings, index);
     let mut server = fixture.start();
     let db = Connection::open(&fixture.vault).unwrap();
     db.execute_batch(
@@ -591,7 +624,7 @@ fn sigkill_after_confirmed_upsert_reuses_points_without_reembedding() {
 
 #[test]
 fn shared_revision_replays_partial_batch_and_waits_for_the_final_upsert() {
-    let (embeddings, index) = local_pair();
+    let (fixture, embeddings, index) = local_pair();
     let (_ollama, embeds) = ollama(embeddings, None);
     let (entered, writes) = mpsc::channel();
     let points = Arc::new(Points {
@@ -599,7 +632,6 @@ fn shared_revision_replays_partial_batch_and_waits_for_the_final_upsert() {
         ..Points::default()
     });
     let _qdrant = qdrant(index, points.clone());
-    let fixture = fixture_for(embeddings, index);
     let server = fixture.start();
     let body: String = (0..18)
         .map(|i| format!("# Heading {i}\n\nnote {i}\n\n"))
@@ -653,10 +685,13 @@ fn shared_revision_replays_partial_batch_and_waits_for_the_final_upsert() {
 #[test]
 #[ignore = "requires isolated Qdrant 1.21.0; set LUGGAGE_TEST_QDRANT_URL"]
 fn stores_semantic_points_through_real_qdrant() {
-    let (embeddings, _) = local_pair();
-    let (_ollama, _) = ollama(embeddings, None);
+    let embeddings = bind("127.0.0.1:0");
     let qdrant = std::env::var("LUGGAGE_TEST_QDRANT_URL").expect("isolated Qdrant required");
-    let fixture = Fixture::with_peers(&format!("http://{embeddings}"), &qdrant);
+    let fixture = Fixture::with_peers(
+        &format!("http://{}", embeddings.local_addr().unwrap()),
+        &qdrant,
+    );
+    let (_ollama, _) = ollama(embeddings, None);
     let mut server = fixture.start();
     let id = submit(
         &server,

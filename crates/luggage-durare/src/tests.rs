@@ -1,4 +1,7 @@
-use std::fs;
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 use luggage_application::{
     Ingestion, IngestionStore, SearchStore, SemanticMemory, SemanticStoreError, StoreError,
@@ -61,6 +64,102 @@ async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
     .await
     .unwrap();
     workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_semantic_commit_acknowledgement_retries_the_mark_without_reembedding() {
+    use luggage_application::{EmbedError, Embedder};
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{EffectStatus, JobState, SemanticState};
+
+    struct CountedEmbedder(FakeEmbedder, Arc<AtomicUsize>);
+    impl Embedder for CountedEmbedder {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            self.0.count_tokens(input)
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.1.fetch_add(inputs.len(), Relaxed);
+            self.0.embed(inputs)
+        }
+    }
+
+    for (refused, state, job_state, expected_embeds) in [
+        (None, SemanticState::Ready, JobState::Succeeded, 1),
+        (
+            Some("needle".into()),
+            SemanticState::Failed,
+            JobState::Accepted,
+            8,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SqliteStore::open(
+                &dir.path().join("vault"),
+                VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model(),
+            )
+            .unwrap()
+            .0,
+        );
+        let faulty = Arc::new(Faulty {
+            semantic_marks: Some(AtomicUsize::new(0)),
+            ..Faulty::new(store.clone())
+        });
+        let embeds = Arc::new(AtomicUsize::new(0));
+        let peers = Arc::new(SemanticPeers::new(
+            CountedEmbedder(
+                FakeEmbedder {
+                    refused,
+                    ..FakeEmbedder::default()
+                },
+                embeds.clone(),
+            ),
+            FakeVectorStore::default(),
+            luggage_contracts::model(),
+        ));
+        let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let workflows = Workflows::launch(
+            location(&store),
+            faulty.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            move |error| {
+                if error.operation == "semantic" {
+                    send.send((error.cause, error.effect)).unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let job = Ingestion::new(store.clone(), workflows.start_port())
+            .submit(
+                RequestId::new("lost-ack".into()).unwrap(),
+                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        let marks = faulty.semantic_marks.as_ref().unwrap();
+        timeout(Duration::from_secs(15), async {
+            assert_eq!(
+                seen.recv().await,
+                Some(("storage_io", EffectStatus::Unknown))
+            );
+            assert_eq!(store.job(&job).unwrap().semantic(), state);
+            while marks.load(Relaxed) < 2 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("lost acknowledgement did not retry the semantic mark");
+        workflows.shutdown().await;
+        let receipt = store.job(&job).unwrap();
+        assert_eq!((receipt.semantic(), receipt.state()), (state, job_state));
+        assert_eq!(marks.load(Relaxed), 2);
+        assert_eq!(embeds.load(Relaxed), expected_embeds);
+    }
 }
 
 #[tokio::test]
@@ -1119,6 +1218,7 @@ struct Faulty {
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
+    semantic_marks: Option<AtomicUsize>,
 }
 
 impl Faulty {
@@ -1133,7 +1233,17 @@ impl Faulty {
             member_gate: None,
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
+            semantic_marks: None,
         }
+    }
+
+    fn acknowledge_semantic_mark(&self) -> Result<(), SemanticStoreError> {
+        if let Some(marks) = &self.semantic_marks
+            && marks.fetch_add(1, Relaxed) == 0
+        {
+            return Err(StoreError::extract_commit(StoreFailure::Io).into());
+        }
+        Ok(())
     }
 
     fn scans(&self) -> usize {
@@ -1291,11 +1401,13 @@ impl SemanticStore for Faulty {
     }
 
     fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
-        self.inner.mark_semantic_ready(id)
+        self.inner.mark_semantic_ready(id)?;
+        self.acknowledge_semantic_mark()
     }
 
     fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
-        self.inner.mark_semantic_failed(id)
+        self.inner.mark_semantic_failed(id)?;
+        self.acknowledge_semantic_mark()
     }
 
     fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {

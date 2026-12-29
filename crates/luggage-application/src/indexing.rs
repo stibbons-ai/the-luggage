@@ -222,45 +222,48 @@ impl<'a> Indexing<'a> {
             }
             tokens = count(&mut input, end)?;
         }
-        if (end < text.len() || !end_of_memory)
-            && let Some(boundary) = natural_boundary(&text[..end])
-            && boundary < end
-        {
-            let boundary_tokens = count(&mut input, boundary)?;
-            if (tokens.div_ceil(2)..=MAX_EMBEDDING_TOKENS).contains(&boundary_tokens) {
-                return Ok((boundary, input, boundary_tokens));
+        if end < text.len() || !end_of_memory {
+            let mut tried = [0; 4];
+            for (i, boundary) in natural_boundaries(&text[..end]).enumerate() {
+                if boundary == end {
+                    break;
+                }
+                if tried[..i].contains(&boundary) {
+                    continue;
+                }
+                tried[i] = boundary;
+                let boundary_tokens = count(&mut input, boundary)?;
+                if (tokens.div_ceil(2)..=MAX_EMBEDDING_TOKENS).contains(&boundary_tokens) {
+                    return Ok((boundary, input, boundary_tokens));
+                }
             }
-            input.truncate(context);
-            input.push_str(&text[..end]);
+            if input.len() < context + end {
+                input.truncate(context);
+                input.push_str(&text[..end]);
+            }
         }
         Ok((end, input, tokens))
     }
 }
 
-fn natural_boundary(text: &str) -> Option<usize> {
-    let tail = text.ceil_char_boundary(text.len() / 2);
-    let tail_text = &text[tail..];
-    let paragraph = ["\n\n", "\r\n\r\n"]
-        .into_iter()
-        .filter_map(|separator| tail_text.rfind(separator).map(|at| at + separator.len()))
-        .max();
-    let end = paragraph
-        .or_else(|| tail_text.rfind('\n').map(|at| at + 1))
-        .or_else(|| {
-            tail_text.char_indices().rev().find_map(|(at, c)| {
-                let end = at + c.len_utf8();
-                (matches!(c, '.' | '!' | '?' | '。' | '！' | '？')
-                    && tail_text[end..].starts_with(char::is_whitespace))
-                .then_some(end)
-            })
-        })
-        .or_else(|| {
-            tail_text
-                .char_indices()
-                .rev()
-                .find_map(|(at, c)| c.is_whitespace().then_some(at + c.len_utf8()))
-        });
-    end.map(|end| tail + end)
+fn natural_boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
+    (0..4).filter_map(move |rank| match rank {
+        0 => ["\n\n", "\r\n\r\n"]
+            .into_iter()
+            .filter_map(|separator| text.rfind(separator).map(|at| at + separator.len()))
+            .max(),
+        1 => text.rfind('\n').map(|at| at + 1),
+        2 => text.char_indices().rev().find_map(|(at, c)| {
+            let end = at + c.len_utf8();
+            (matches!(c, '。' | '！' | '？')
+                || (matches!(c, '.' | '!' | '?') && text[end..].starts_with(char::is_whitespace)))
+            .then_some(end)
+        }),
+        _ => text
+            .char_indices()
+            .rev()
+            .find_map(|(at, c)| c.is_whitespace().then_some(at + c.len_utf8())),
+    })
 }
 
 fn point_id(payload: &PointPayload, input: &str) -> PointId {

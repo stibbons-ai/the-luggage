@@ -21,6 +21,7 @@ CREATE TABLE revisions (
     hash BLOB NOT NULL CHECK (length(hash) = 32),
     lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
     semantic TEXT NOT NULL DEFAULT 'pending' CHECK (semantic IN ('pending', 'ready', 'failed')),
+    CHECK (lexical = 'ready' OR semantic = lexical),
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)
 ) STRICT;

@@ -503,6 +503,63 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
 }
 
 #[test]
+fn chunk_boundaries_fall_back_by_token_density_without_losing_content() {
+    struct DenseEmbed;
+    impl Embedder for DenseEmbed {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            let light = input.bytes().filter(|&b| b == b'a').count();
+            Ok(light.div_ceil(32)
+                + 3 * input.chars().filter(|c| matches!(c, 'x' | '界')).count()
+                + 16)
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            for input in inputs {
+                assert!(self.count_tokens(input).unwrap() <= MAX_EMBEDDING_TOKENS);
+            }
+            Ok(vec![vec![1.0, 0.0]; inputs.len()])
+        }
+    }
+
+    let uneven = |separators: &[(usize, &str)]| {
+        let mut text = format!("{}{}", "a".repeat(950), "x".repeat(2050));
+        for &(start, separator) in separators {
+            text.replace_range(start..start + separator.len(), separator);
+        }
+        text
+    };
+    let revision = RevisionId::new(1).unwrap();
+    for (case, text, first_end) in [
+        (
+            "line",
+            uneven(&[(900, "\n\n"), (1300, "\n"), (1400, " ")]),
+            1301,
+        ),
+        ("space", uneven(&[(900, ". "), (1300, " ")]), 1301),
+        ("character", "界".repeat(1001), 1500),
+        ("CJK sentence", uneven(&[(1300, "。"), (1400, " ")]), 1303),
+    ] {
+        let store = Store(text);
+        let points = Points::default();
+        let indexing = Indexing::new(&store, &DenseEmbed, &points, model());
+        let mut cursor = IndexCursor::default();
+        while let IndexBatch::More(next) = indexing.index_batch(revision, cursor).unwrap() {
+            cursor = next;
+        }
+        let points = points.written.borrow();
+        assert_eq!(points[0].1, first_end, "{case}");
+        let mut previous = 0;
+        for &(start, end, _) in points.iter() {
+            assert!(end > start, "{case}");
+            assert!(store.0[previous..start].trim().is_empty(), "{case}");
+            assert!(store.0.is_char_boundary(end), "{case}");
+            previous = end;
+        }
+        assert!(store.0[previous..].trim().is_empty(), "{case}");
+    }
+}
+
+#[test]
 fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
     let full = "x".repeat(MAX_EMBEDDING_TOKENS - "note\n\n".len());
     let text = [full.as_str(), &full, &full, "short A", "short B"];

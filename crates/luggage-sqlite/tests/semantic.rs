@@ -1,7 +1,8 @@
 use luggage_application::{ExtractionStore, Ingestion, IngestionStore, SemanticStore};
 use luggage_contracts::{CONTRACT_TEXT, model, semantic_store_contract};
 use luggage_domain::{
-    EmbeddingModel, JobState, LexicalState, Memory, RequestId, SemanticState, SourceKey, VaultName,
+    DomainError, EffectStatus, EmbeddingModel, JobState, LexicalState, Memory, RequestId,
+    SemanticState, SourceKey, VaultName,
 };
 use luggage_sqlite::SqliteStore;
 use rusqlite::Connection;
@@ -76,6 +77,98 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     let failed_extraction = reopened.job(&c).unwrap();
     assert_eq!(failed_extraction.lexical(), LexicalState::Failed);
     assert_eq!(failed_extraction.semantic(), SemanticState::Failed);
+}
+
+#[test]
+fn schema_rejects_semantic_readiness_inconsistent_with_extraction() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    let job = Ingestion::new(store.clone(), |_: &luggage_domain::JobId| {})
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"note".to_vec())],
+        )
+        .unwrap();
+    let revision = store.job_revisions(&job.job_id).unwrap()[0];
+    let db = Connection::open(path).unwrap();
+    for (lexical, semantic) in [("failed", "pending"), ("pending", "ready")] {
+        let error = db
+            .execute(
+                "UPDATE revisions SET lexical=?1, semantic=?2 WHERE id=?3",
+                rusqlite::params![lexical, semantic, revision.get()],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+            "{lexical}/{semantic}"
+        );
+    }
+    let receipt = store.job(&job.job_id).unwrap();
+    assert_eq!(receipt.lexical(), LexicalState::Pending);
+    assert_eq!(receipt.semantic(), SemanticState::Pending);
+}
+
+#[test]
+fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    let app = Ingestion::new(store.clone(), |_: &luggage_domain::JobId| {});
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE deferred (revision_id INTEGER REFERENCES revisions(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    for (key, state) in [
+        ("ready", SemanticState::Ready),
+        ("failed", SemanticState::Failed),
+    ] {
+        let job = app
+            .submit(
+                RequestId::new(key.into()).unwrap(),
+                vec![(SourceKey::new(key.into()).unwrap(), b"note".to_vec())],
+            )
+            .unwrap();
+        let revision = store.job_revisions(&job.job_id).unwrap()[0];
+        store
+            .complete_revision(
+                revision,
+                &[Memory {
+                    text: "note",
+                    heading: None,
+                }],
+            )
+            .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fault AFTER UPDATE OF semantic ON revisions
+             BEGIN INSERT INTO deferred VALUES (-1); END;",
+        )
+        .unwrap();
+
+        let mark = || {
+            if state == SemanticState::Ready {
+                store.mark_semantic_ready(revision)
+            } else {
+                store.mark_semantic_failed(revision)
+            }
+        };
+        let error = DomainError::from(mark().unwrap_err());
+        assert_eq!(
+            (error.cause, error.effect),
+            ("storage_constraint", EffectStatus::Unknown),
+            "{key}"
+        );
+        assert_eq!(
+            store.job(&job.job_id).unwrap().semantic(),
+            SemanticState::Pending
+        );
+
+        db.execute_batch("DROP TRIGGER fault").unwrap();
+        mark().unwrap();
+        assert_eq!(store.job(&job.job_id).unwrap().semantic(), state);
+    }
 }
 
 #[test]
