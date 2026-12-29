@@ -21,11 +21,15 @@ pub fn wait(child: &mut Child, limit: Duration) -> ExitStatus {
     }
 }
 
-// Keep concurrently spawned test children from inheriting each other's pipes.
-pub fn spawn(command: &mut Command) -> Child {
+// Keep test children from inheriting pipes or listeners before close-on-exec is set.
+pub fn with_spawn_lock<T>(action: impl FnOnce() -> T) -> T {
     static SPAWN: Mutex<()> = Mutex::new(());
     let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn().unwrap()
+    action()
+}
+
+pub fn spawn(command: &mut Command) -> Child {
+    with_spawn_lock(|| command.spawn().unwrap())
 }
 
 pub fn output(command: &mut Command) -> Output {

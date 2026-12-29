@@ -1,0 +1,734 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    future::pending,
+    net::{TcpListener, ToSocketAddrs},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, post},
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
+
+use super::support::{Fixture, Server, job, run};
+
+const WAIT: Duration = Duration::from_secs(8);
+const MARKER: [f32; 4] = [0.127534, 0.872466, -0.343419, 0.905371];
+
+fn vector() -> Vec<f32> {
+    MARKER
+        .into_iter()
+        .cycle()
+        .take(luggage_ollama::model().dimensions() as usize)
+        .collect()
+}
+
+struct Peer(Option<oneshot::Sender<()>>, Option<thread::JoinHandle<()>>);
+
+impl Peer {
+    fn serve(listener: TcpListener, router: Router) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let (stop, closed) = oneshot::channel();
+        Self(
+            Some(stop),
+            Some(thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                        tokio::select! {
+                            _ = closed => (),
+                            result = axum::serve(listener, router) => result.unwrap(),
+                        }
+                    });
+            })),
+        )
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+
+fn bind(address: impl ToSocketAddrs) -> TcpListener {
+    run::with_spawn_lock(|| TcpListener::bind(address).unwrap())
+}
+
+fn local_pair() -> (Fixture, TcpListener, TcpListener) {
+    let ollama = bind("127.0.0.1:0");
+    let qdrant = bind("127.0.0.1:0");
+    let fixture = Fixture::with_peers(
+        &format!("http://{}", ollama.local_addr().unwrap()),
+        &format!("http://{}", qdrant.local_addr().unwrap()),
+    );
+    (fixture, ollama, qdrant)
+}
+
+type Entered = (Instant, Vec<String>);
+type Embeddings = Arc<Mutex<Vec<Vec<String>>>>;
+
+async fn ollama_tags() -> Json<Value> {
+    let model = luggage_ollama::model();
+    Json(json!({"models":[{"name":model.name(),"digest":model.digest()}]}))
+}
+
+fn ollama(listener: TcpListener, stall: Option<mpsc::Sender<Entered>>) -> (Peer, Embeddings) {
+    let embeds = Embeddings::default();
+    let router = Router::new().route("/api/tags", get(ollama_tags)).route(
+        "/api/embed",
+        post({
+            let embeds = embeds.clone();
+            move |Json(body): Json<Value>| async move {
+                assert_eq!(body["truncate"], false);
+                assert_eq!(body["options"]["num_ctx"], 32768);
+                let inputs: Vec<String> = serde_json::from_value(body["input"].clone()).unwrap();
+                let count = inputs.len();
+                if let Some(stall) = stall {
+                    stall.send((Instant::now(), inputs)).unwrap();
+                    pending::<()>().await;
+                } else {
+                    embeds.lock().unwrap().push(inputs);
+                }
+                Json(json!({"embeddings":vec![vector(); count]}))
+            }
+        }),
+    );
+    (Peer::serve(listener, router), embeds)
+}
+
+#[derive(Default)]
+struct Points {
+    saved: Mutex<BTreeMap<String, Value>>,
+    upserts: AtomicUsize,
+    writes: Option<mpsc::Sender<HeldWrite>>,
+    ack_first: bool,
+    lookup: Option<(mpsc::Sender<()>, Notify)>,
+}
+
+struct HeldWrite {
+    entry: Entered,
+    release: oneshot::Sender<()>,
+}
+
+fn qdrant(listener: TcpListener, state: Arc<Points>) -> Peer {
+    let router = Router::new()
+        .route(
+            "/collections/{collection}",
+            get(|| async {
+                Json(result(
+                    json!({"config":{"params":{"vectors":{"size":2560,"distance":"Cosine"}}}}),
+                ))
+            }),
+        )
+        .route(
+            "/collections/{collection}/points",
+            post(
+                |State(state): State<Arc<Points>>, Json(body): Json<Value>| async move {
+                    let found: Vec<_> = {
+                        let saved = state.saved.lock().unwrap();
+                        body["ids"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|id| saved.contains_key(id.as_str().unwrap()))
+                            .map(|id| json!({"id":id}))
+                            .collect()
+                    };
+                    if !found.is_empty()
+                        && let Some((entered, release)) = &state.lookup
+                    {
+                        entered.send(()).unwrap();
+                        release.notified().await;
+                    }
+                    Json(result(Value::Array(found)))
+                },
+            )
+            .put(
+                |State(state): State<Arc<Points>>, Json(body): Json<Value>| async move {
+                    let n = state.upserts.fetch_add(1, Relaxed);
+                    let points = body["points"].as_array().unwrap();
+                    for point in points {
+                        let vector = point["vector"].as_array().unwrap();
+                        assert_eq!(vector.len(), 2560);
+                        for (value, marker) in vector.iter().zip(MARKER) {
+                            assert_eq!(value.as_f64().unwrap() as f32, marker);
+                        }
+                    }
+                    if let Some(entered) = &state.writes {
+                        let (release, held) = oneshot::channel();
+                        let ids = points
+                            .iter()
+                            .map(|p| p["id"].as_str().unwrap().to_owned())
+                            .collect();
+                        entered
+                            .send(HeldWrite {
+                                entry: (Instant::now(), ids),
+                                release,
+                            })
+                            .unwrap();
+                        if held.await.is_err() {
+                            return Json(result(json!({"status":"wait_timeout"})));
+                        }
+                    }
+                    let mut saved = state.saved.lock().unwrap();
+                    for point in points {
+                        saved.insert(
+                            point["id"].as_str().unwrap().to_owned(),
+                            point["payload"].clone(),
+                        );
+                    }
+                    let status = if state.ack_first && n == 0 {
+                        "acknowledged"
+                    } else {
+                        "completed"
+                    };
+                    Json(result(json!({"status":status})))
+                },
+            ),
+        )
+        .with_state(state);
+    Peer::serve(listener, router)
+}
+
+fn result(value: Value) -> Value {
+    json!({"status":"ok","result":value})
+}
+
+fn submit(server: &Server, request: &str, sources: &[(&str, &str)]) -> String {
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|(key, content)| json!({"key":key,"content":content}))
+        .collect();
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({"request_id":request,"sources":sources}),
+    );
+    let accepted = &reply["result"]["structuredContent"];
+    assert_eq!(accepted["state"], "accepted", "{reply}");
+    accepted["job_id"].as_str().unwrap().to_owned()
+}
+
+fn status(server: &Server, id: &str) -> Value {
+    server.tool("luggage_job", json!({"job_id":id}))["result"]["structuredContent"].clone()
+}
+
+fn succeeded(server: &Server, id: &str) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let receipt = status(server, id);
+        if receipt["state"] == "succeeded" {
+            assert_eq!(receipt["lexical"], "ready");
+            assert_eq!(receipt["semantic"], "ready");
+            assert!(
+                receipt["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|source| source["semantic"] == "ready")
+            );
+            return receipt;
+        }
+        assert_eq!(receipt["semantic"], "pending", "{receipt}");
+        assert!(Instant::now() < deadline, "{receipt}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_lexical(server: &Server, query: &str, body: &str) {
+    let reply = server.tool("luggage_search", json!({"mode":"lexical","query":query}));
+    assert_eq!(
+        reply["result"]["structuredContent"]["hits"][0]["excerpt"], body,
+        "{reply}"
+    );
+}
+
+fn vector_markers(data: &[u8]) -> (bool, bool) {
+    let bytes = MARKER.map(f32::to_le_bytes);
+    let bytes = bytes.as_flattened();
+    let text = b"0.127534,0.872466,-0.343419,0.905371";
+    let stripped: Vec<_> = data
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    (
+        data.windows(bytes.len()).any(|window| window == bytes),
+        stripped.windows(text.len()).any(|window| window == text),
+    )
+}
+
+fn assert_no_vector(data: &[u8]) {
+    assert_eq!(vector_markers(data), (false, false));
+}
+
+#[test]
+fn vector_scanner_detects_binary_and_json_in_scratch_vault() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch("CREATE TABLE scanner_positive(value)")
+        .unwrap();
+    let bytes = MARKER.map(f32::to_le_bytes);
+    db.execute(
+        "INSERT INTO scanner_positive VALUES (?1)",
+        [bytes.as_flattened()],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    db.execute(
+        "INSERT INTO scanner_positive VALUES (?1)",
+        [serde_json::to_string(&MARKER).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        vector_markers(&fs::read(&fixture.vault).unwrap()),
+        (true, false)
+    );
+    assert!(vector_markers(&fs::read(fixture.vault.with_extension("sqlite-wal")).unwrap()).1);
+    assert!(vector_markers(format!("{MARKER:?}").as_bytes()).1);
+    assert!(vector_markers(format!("{MARKER:#?}").as_bytes()).1);
+    server.stop_and_logs();
+}
+
+fn assert_vector_absent(fixture: &Fixture) {
+    for path in [&fixture.vault, &fixture.vault.with_extension("sqlite-wal")] {
+        assert_no_vector(&fs::read(path).unwrap());
+    }
+    let db = Connection::open(&fixture.vault).unwrap();
+    for table in ["workflow_status", "operation_outputs"] {
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..columns {
+                match row.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(data)
+                    | rusqlite::types::ValueRef::Blob(data) => assert_no_vector(data),
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, embeds) = ollama(embeddings, None);
+    let (write_entered, writes) = mpsc::channel();
+    let (lookup_entered, lookups) = mpsc::channel();
+    let points = Arc::new(Points {
+        writes: Some(write_entered),
+        lookup: Some((lookup_entered, Notify::new())),
+        ack_first: true,
+        ..Points::default()
+    });
+    let _qdrant = qdrant(index, points.clone());
+    let mut server = fixture.start();
+    let id = submit(
+        &server,
+        "held",
+        &[("private-source", "private-content needle")],
+    );
+    let held = writes.recv_timeout(WAIT).unwrap();
+    assert_eq!(status(&server, &id)["semantic"], "pending");
+    assert_eq!(status(&server, &id)["state"], "accepted");
+    assert_vector_absent(&fixture);
+    held.release.send(()).unwrap();
+    let failure = server.wait_for_cause("vector_acknowledged_only");
+    assert_eq!(failure["code"], "vector_store_failed");
+    assert_eq!(failure["operation"], "vector_upsert");
+    assert_eq!(failure["effect"], "unknown");
+    assert!(failure["revision_id_sha256"].is_string());
+    lookups.recv_timeout(WAIT).unwrap();
+    assert_eq!(points.saved.lock().unwrap().len(), 1);
+    let receipt = status(&server, &id);
+    assert_eq!(receipt["lexical"], "ready");
+    assert_eq!(receipt["semantic"], "pending");
+    assert_eq!(receipt["state"], "accepted");
+    points.lookup.as_ref().unwrap().1.notify_one();
+    let ready = succeeded(&server, &id);
+    assert_eq!(embeds.lock().unwrap().len(), 1);
+    assert_eq!(points.upserts.load(Relaxed), 1);
+    let cli = job(server.address.port(), &id, true);
+    assert!(cli.status.success(), "{cli:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), ready);
+    assert_vector_absent(&fixture);
+    let logs = server.stop_and_logs();
+    for line in &logs {
+        assert!(!line.contains("private-"), "{line}");
+    }
+    assert_no_vector(logs.join("\n").as_bytes());
+
+    let db = Connection::open(&fixture.vault).unwrap();
+    let checkpoint_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_status w
+             JOIN operation_outputs o ON o.workflow_uuid=w.workflow_uuid
+             WHERE w.workflow_uuid LIKE 'semantic-%' AND o.function_name='index-revision')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        checkpoint_exists,
+        "semantic workflow did not checkpoint indexing"
+    );
+    let non_unit: i64 = db
+        .query_row(
+            "SELECT
+             (SELECT count(*) FROM operation_outputs WHERE coalesce(output,'__DBOS_NIL')<>'__DBOS_NIL' OR error IS NOT NULL) +
+             (SELECT count(*) FROM workflow_status WHERE coalesce(output,'__DBOS_NIL')<>'__DBOS_NIL' OR error IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(non_unit, 0, "workflow stored a non-unit output or error");
+}
+
+#[test]
+fn ollama_refusal_text_never_reaches_diagnostics_or_receipts() {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    let (fixture, embeddings, index) = local_pair();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let _ollama = Peer::serve(
+        embeddings,
+        Router::new().route("/api/tags", get(ollama_tags)).route(
+            "/api/embed",
+            post(move || {
+                let attempt = calls.fetch_add(1, Relaxed);
+                async move {
+                    if matches!(attempt, 0 | 2) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"error":"private-body \"with escapes\""}"#,
+                        )
+                            .into_response();
+                    }
+                    Json(json!({"embeddings":[vector()]})).into_response()
+                }
+            }),
+        ),
+    );
+    let _qdrant = qdrant(index, Arc::new(Points::default()));
+    let mut server = fixture.start();
+    let id = submit(&server, "redaction", &[("note", "needle")]);
+    let failure = server.wait_for_cause("embedding_input_refused");
+    assert_eq!(failure["retryability"], "retryable");
+    assert_eq!(failure["effect"], "not_applied");
+    let ready = succeeded(&server, &id);
+    assert!(!ready.to_string().contains("private-body"));
+    let cli = job(server.address.port(), &id, true);
+    assert!(cli.status.success(), "{cli:?}");
+    assert!(!String::from_utf8_lossy(&cli.stdout).contains("private-body"));
+    assert_eq!(attempts.load(Relaxed), 4);
+    for line in server.stop_and_logs() {
+        assert!(!line.contains("private-body"), "{line}");
+    }
+}
+
+#[test]
+fn outage_of_each_or_both_peers_does_not_block_lexical_and_recovers_live() {
+    for (embedding_down, vector_down) in [(true, false), (false, true), (true, true)] {
+        let (fixture, embeddings, index) = local_pair();
+        let embedding_addr = embeddings.local_addr().unwrap();
+        let index_addr = index.local_addr().unwrap();
+        let (embeddings, index) = run::with_spawn_lock(|| {
+            (
+                (!embedding_down).then_some(embeddings),
+                (!vector_down).then_some(index),
+            )
+        });
+        let points = Arc::new(Points::default());
+        let mut embed_peer = embeddings.map(|listener| ollama(listener, None).0);
+        let mut vector_peer = index.map(|listener| qdrant(listener, points.clone()));
+        let mut server = fixture.start();
+        let id = submit(
+            &server,
+            "outage",
+            &[("de", "Grüße aus Köln"), ("en", "English needle")],
+        );
+        assert_eq!(server.ready(&id)["state"], "accepted");
+        assert_lexical(&server, "Grüße", "Grüße aus Köln");
+        let cause = if vector_down {
+            "vector_connect"
+        } else {
+            "embedding_connect"
+        };
+        let failure = server.wait_for_cause(cause);
+        assert!(failure["revision_id_sha256"].is_string());
+        if vector_peer.is_none() {
+            vector_peer = Some(qdrant(bind(index_addr), points.clone()));
+        }
+        if embedding_down {
+            if vector_down {
+                server.wait_for_cause("embedding_connect");
+                assert_eq!(status(&server, &id)["semantic"], "pending");
+            }
+            embed_peer = Some(ollama(bind(embedding_addr), None).0);
+        }
+        succeeded(&server, &id);
+        assert_eq!(points.saved.lock().unwrap().len(), 2);
+        server.terminate();
+        drop((embed_peer, vector_peer));
+    }
+}
+
+#[test]
+fn sigkill_during_both_outages_recovers_after_restart() {
+    let (fixture, embeddings, index) = local_pair();
+    let embedding_addr = embeddings.local_addr().unwrap();
+    let index_addr = index.local_addr().unwrap();
+    run::with_spawn_lock(|| drop((embeddings, index)));
+    let mut server = fixture.start();
+    let id = submit(
+        &server,
+        "restart",
+        &[("de", "Zug fährt"), ("en", "Railway travels")],
+    );
+    assert_eq!(server.ready(&id)["semantic"], "pending");
+    server.wait_for_cause("vector_connect");
+    server.child.kill().unwrap();
+    assert!(!server.child.wait().unwrap().success());
+
+    let mut resumed = fixture.start();
+    let pending = status(&resumed, &id);
+    assert_eq!(pending["state"], "accepted");
+    assert_eq!(pending["lexical"], "ready");
+    assert_eq!(pending["semantic"], "pending");
+    assert_lexical(&resumed, "Zug", "Zug fährt");
+
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(bind(index_addr), points.clone());
+    resumed.wait_for_cause("embedding_connect");
+    assert_eq!(status(&resumed, &id)["semantic"], "pending");
+    let (_ollama, _) = ollama(bind(embedding_addr), None);
+    succeeded(&resumed, &id);
+    resumed.terminate();
+    assert_eq!(points.saved.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn two_stalled_semantic_calls_leave_extraction_search_and_shutdown_running() {
+    for stall_embeddings in [true, false] {
+        let (fixture, embeddings, index) = local_pair();
+        let (enter, embeds) = mpsc::channel();
+        let (_ollama, _) = ollama(embeddings, stall_embeddings.then_some(enter));
+        let (enter, upserts) = mpsc::channel();
+        let points = Arc::new(Points {
+            writes: (!stall_embeddings).then_some(enter),
+            ..Points::default()
+        });
+        let _qdrant = qdrant(index, points.clone());
+        let mut server = fixture.start();
+        let old = submit(
+            &server,
+            "old",
+            &["a", "b", "e", "f", "g", "h", "i", "j"].map(|key| (key, "old note")),
+        );
+        let mut held = Vec::new();
+        let mut entered = |wait| {
+            if stall_embeddings {
+                embeds.recv_timeout(wait).unwrap()
+            } else {
+                let write = upserts.recv_timeout(wait).unwrap();
+                held.push(write.release);
+                write.entry
+            }
+        };
+        let (first, first_ids) = entered(WAIT);
+        // Qdrant's shorter deadline is three seconds: a single retrying worker cannot pass.
+        let overlap_deadline = first + Duration::from_secs(2);
+        let (second, second_ids) =
+            entered(overlap_deadline.saturating_duration_since(Instant::now()));
+        assert!(second < overlap_deadline);
+        assert!(
+            first_ids.iter().all(|id| !second_ids.contains(id)),
+            "{first_ids:?} {second_ids:?}"
+        );
+        let no_third = Duration::from_millis(200);
+        let third = if stall_embeddings {
+            embeds.recv_timeout(no_third).map(|_| ())
+        } else {
+            upserts.recv_timeout(no_third).map(|_| ())
+        };
+        assert_eq!(third, Err(mpsc::RecvTimeoutError::Timeout));
+        let next = submit(&server, "next", &[("c", "fresh needle"), ("d", "fourth")]);
+        assert_eq!(server.ready(&next)["state"], "accepted");
+        assert_lexical(&server, "needle", "fresh needle");
+        let third = if stall_embeddings {
+            embeds.try_recv().map(|_| ())
+        } else {
+            upserts.try_recv().map(|_| ())
+        };
+        assert_eq!(third, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(status(&server, &old)["semantic"], "pending");
+        let start = Instant::now();
+        server.terminate();
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        assert!(points.saved.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn sigkill_after_confirmed_upsert_reuses_points_without_reembedding() {
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, embeds) = ollama(embeddings, None);
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(index, points.clone());
+    let mut server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_ready BEFORE UPDATE OF semantic ON revisions
+        WHEN NEW.semantic='ready' BEGIN SELECT RAISE(FAIL, 'test veto'); END;",
+    )
+    .unwrap();
+    let id = submit(&server, "after-upsert", &[("private-source", "needle")]);
+    let event = server.wait_for_cause("storage_constraint");
+    assert_eq!(event["operation"], "semantic");
+    assert_eq!(status(&server, &id)["semantic"], "pending");
+    assert_eq!(points.upserts.load(Relaxed), 1);
+    let original = points.saved.lock().unwrap().clone();
+    assert_eq!(original.len(), 1);
+    let payload = original.values().next().unwrap();
+    assert_eq!(
+        payload,
+        &json!({"source_key":"private-source", "revision_hash":server.ready(&id)["sources"][0]["sha256"], "position":0,"start":0,"end":6})
+    );
+    assert_vector_absent(&fixture);
+    assert_no_vector(server.kill_and_logs().join("\n").as_bytes());
+    assert_vector_absent(&fixture);
+    db.execute_batch("DROP TRIGGER reject_ready").unwrap();
+    let resumed = fixture.start();
+    succeeded(&resumed, &id);
+    assert_eq!(*points.saved.lock().unwrap(), original);
+    assert_eq!(points.upserts.load(Relaxed), 1);
+    assert_eq!(embeds.lock().unwrap().len(), 1);
+    assert_vector_absent(&fixture);
+    assert_no_vector(resumed.stop_and_logs().join("\n").as_bytes());
+}
+
+#[test]
+fn shared_revision_replays_partial_batch_and_waits_for_the_final_upsert() {
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, embeds) = ollama(embeddings, None);
+    let (entered, writes) = mpsc::channel();
+    let points = Arc::new(Points {
+        writes: Some(entered),
+        ..Points::default()
+    });
+    let _qdrant = qdrant(index, points.clone());
+    let server = fixture.start();
+    let body: String = (0..18)
+        .map(|i| format!("# Heading {i}\n\nnote {i}\n\n"))
+        .collect();
+    let shared = &[("shared", body.as_str())];
+    let first_job = submit(&server, "first", shared);
+    let second_job = submit(&server, "second", shared);
+    assert_ne!(first_job, second_job);
+    let first = writes.recv_timeout(WAIT).unwrap();
+    assert_eq!(first.entry.1.len(), 16);
+    first.release.send(()).unwrap();
+    let interrupted = writes.recv_timeout(WAIT).unwrap();
+    assert_eq!(interrupted.entry.1.len(), 2);
+    let original = points.saved.lock().unwrap().clone();
+    assert_eq!(original.len(), 16);
+    for id in [&first_job, &second_job] {
+        assert_eq!(status(&server, id)["semantic"], "pending");
+    }
+    assert!(original.values().all(|p| p["start"] == 0));
+    server.kill_and_logs();
+    drop(interrupted.release);
+
+    let resumed = fixture.start();
+    let last = writes.recv_timeout(WAIT).unwrap();
+    assert_eq!(interrupted.entry.1, last.entry.1);
+    assert_eq!(*points.saved.lock().unwrap(), original);
+    {
+        let embeds = embeds.lock().unwrap();
+        assert_eq!(embeds.len(), 3);
+        assert_eq!(embeds[0].len(), 16);
+        assert_eq!(embeds[1].len(), 2);
+        assert_eq!(embeds[2], embeds[1]);
+    }
+    for id in [&first_job, &second_job] {
+        let receipt = status(&resumed, id);
+        assert_eq!(receipt["lexical"], "ready");
+        assert_eq!(receipt["semantic"], "pending");
+        assert_eq!(receipt["state"], "accepted");
+    }
+    last.release.send(()).unwrap();
+    for id in [&first_job, &second_job] {
+        succeeded(&resumed, id);
+    }
+    let saved = points.saved.lock().unwrap();
+    assert_eq!(saved.len(), 18);
+    assert!(original.iter().all(|(id, payload)| &saved[id] == payload));
+    drop(saved);
+    resumed.stop_and_logs();
+}
+
+#[test]
+#[ignore = "requires isolated Qdrant 1.21.0; set LUGGAGE_TEST_QDRANT_URL"]
+fn stores_semantic_points_through_real_qdrant() {
+    let embeddings = bind("127.0.0.1:0");
+    let qdrant = std::env::var("LUGGAGE_TEST_QDRANT_URL").expect("isolated Qdrant required");
+    let fixture = Fixture::with_peers(
+        &format!("http://{}", embeddings.local_addr().unwrap()),
+        &qdrant,
+    );
+    let (_ollama, _) = ollama(embeddings, None);
+    let mut server = fixture.start();
+    let id = submit(
+        &server,
+        "qdrant",
+        &[("fixture", "Qdrant confirms this vector")],
+    );
+    succeeded(&server, &id);
+    server.terminate();
+    let (vault, _) = luggage_sqlite::SqliteStore::open(
+        &fixture.vault,
+        luggage_domain::VaultName::new("work".into()).unwrap(),
+        luggage_ollama::model(),
+    )
+    .unwrap();
+    let reply = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap()
+        .post(format!(
+            "{}/collections/luggage-{}/points/scroll",
+            qdrant.trim_end_matches('/'),
+            vault.vault_id()
+        ))
+        .json(&json!({"with_payload":true,"with_vector":false}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    let points = reply["result"]["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0]["payload"]["source_key"], "fixture");
+    assert_eq!(points[0]["payload"].as_object().unwrap().len(), 5);
+}

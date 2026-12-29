@@ -18,8 +18,12 @@ use durare::{
     STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED, STATUS_PENDING, STATUS_SUCCESS, SqliteProvider,
     StateProvider, WorkflowOptions, WorkflowQueue,
 };
-use luggage_application::{ExtractionStore, MemoryExtractor, StoreError, WorkflowStart};
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
+use luggage_application::{
+    Embedder, ExtractionStore, MemoryExtractor, SemanticStore, VectorStore, WorkflowStart,
+};
+use luggage_domain::{
+    DomainError, EffectStatus, EmbeddingModel, ErrorCode, JobId, Retryability, RevisionId,
+};
 use sqlx::{
     Connection, Executor, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -43,6 +47,7 @@ const HEALTH_INTERVAL: Duration = if cfg!(test) {
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
 const JOBS: &str = "jobs";
 const REVISIONS: &str = "extraction";
+const SEMANTIC: &str = "semantic";
 
 /// Receives each distinct failure once, not once per attempt.
 type Log = Arc<dyn Fn(&DomainError) + Send + Sync>;
@@ -81,13 +86,39 @@ fn revision_options(id: RevisionId) -> WorkflowOptions {
     WorkflowOptions::with_id(format!("revision-{}", id.get())).queue(REVISIONS)
 }
 
-struct EngineRuntime(Option<Runtime>);
+fn semantic_options(id: RevisionId) -> WorkflowOptions {
+    WorkflowOptions::with_id(format!("semantic-{}", id.get())).queue(SEMANTIC)
+}
+
+struct EngineRuntime(Option<Runtime>, CancellationToken);
 
 impl Drop for EngineRuntime {
     fn drop(&mut self) {
+        self.1.cancel();
         if let Some(runtime) = self.0.take() {
             // Tokio cannot interrupt a running blocking call. Process exit is the write barrier.
             runtime.shutdown_background();
+        }
+    }
+}
+
+/// Own these peers outside async executors for the lifetime of the workflows.
+pub struct SemanticPeers {
+    embedder: Box<dyn Embedder + Send + Sync>,
+    vectors: Box<dyn VectorStore + Send + Sync>,
+    model: EmbeddingModel<'static>,
+}
+
+impl SemanticPeers {
+    pub fn new(
+        embedder: impl Embedder + Send + Sync + 'static,
+        vectors: impl VectorStore + Send + Sync + 'static,
+        model: EmbeddingModel<'static>,
+    ) -> Self {
+        Self {
+            embedder: Box::new(embedder),
+            vectors: Box::new(vectors),
+            model,
         }
     }
 }
@@ -172,11 +203,12 @@ impl Workflows {
         vault: (PathBuf, (u64, u64)),
         store: Arc<S>,
         extractor: E,
+        peers: &Arc<SemanticPeers>,
         abandoned: CancellationToken,
         log: impl Fn(&DomainError) + Send + Sync + 'static,
     ) -> Result<Self, DomainError>
     where
-        S: ExtractionStore + Send + Sync + 'static,
+        S: ExtractionStore + SemanticStore + Send + Sync + 'static,
         E: MemoryExtractor + Send + Sync + 'static,
     {
         for (variable, pinned) in [("DBOS__APPVERSION", VERSION), ("DBOS__VMID", EXECUTOR)] {
@@ -188,21 +220,27 @@ impl Workflows {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name("luggage-durare")
             .worker_threads(2)
-            .max_blocking_threads(4)
+            // Two semantic calls, two extractions, one job read, one reconciliation read.
+            .max_blocking_threads(6)
             .enable_all()
             .build()
             .map_err(|_| failed("workflow_runtime_unavailable"))?;
         let handle = runtime.handle().clone();
-        let runtime = EngineRuntime(Some(runtime));
         let stop = CancellationToken::new();
+        let runtime = EngineRuntime(Some(runtime), stop.clone());
         let log: Log = Arc::new(log);
         let work = Arc::new(work::Work {
             store,
             extractor,
             abandoned: abandoned.clone(),
             stop: stop.clone(),
+            reconciled: CancellationToken::new(),
             log: log.clone(),
+            jobs: tokio::sync::Semaphore::new(1),
             extraction: tokio::sync::Semaphore::new(2),
+            semantic: tokio::sync::Semaphore::new(2),
+            evaluated_losses: Default::default(),
+            peers: Arc::downgrade(peers),
         });
         let launch = handle.spawn(async move {
             let (engine, provider) = startup_bound(Instant::now() + STARTUP_DEADLINE, async {
@@ -214,6 +252,7 @@ impl Workflows {
                 let mut builder = DurableEngine::builder(provider.clone());
                 let jobs = work.clone();
                 let extraction = work.clone();
+                let semantic = work.clone();
                 builder
                     .app_version(VERSION)
                     .executor_id(EXECUTOR)
@@ -222,8 +261,11 @@ impl Workflows {
                     .register(JOBS, move |ctx, job: String| jobs.clone().job(ctx, job))
                     .register(REVISIONS, move |ctx, id: i64| {
                         extraction.clone().revision(ctx, id)
+                    })
+                    .register(SEMANTIC, move |ctx, id: i64| {
+                        semantic.clone().semantic(ctx, id)
                     });
-                for (name, workers) in [(JOBS, 1), (REVISIONS, 2)] {
+                for (name, workers) in [(JOBS, 1), (REVISIONS, 2), (SEMANTIC, 2)] {
                     builder.register_queue(
                         WorkflowQueue::new(name)
                             .worker_concurrency(workers)
@@ -246,6 +288,7 @@ impl Workflows {
             })
             .await?;
             reconcile(&engine, provider.as_ref(), &work.store, STARTUP_DEADLINE).await?;
+            work.reconciled.cancel();
             Ok::<_, DomainError>(engine)
         });
         let engine = launch
@@ -349,20 +392,24 @@ async fn existing(
     }
 }
 
-async fn read<S: Send + Sync + 'static, T: Send + 'static>(
+async fn read<
+    S: Send + Sync + 'static,
+    T: Send + 'static,
+    E: Into<DomainError> + Send + 'static,
+>(
     store: &Arc<S>,
-    query: impl FnOnce(&S) -> Result<T, StoreError> + Send + 'static,
+    query: impl FnOnce(&S) -> Result<T, E> + Send + 'static,
 ) -> Result<T, DomainError> {
     let store = store.clone();
     spawn_blocking(move || query(&store))
         .await
         .map_err(|_| failed("workflow_reconciliation_task_failed"))?
-        .map_err(DomainError::from)
+        .map_err(Into::into)
 }
 
 /// One pass over accepted work the engine has lost or already finished. Rows the
 /// engine still runs stay with its own launch recovery.
-async fn reconcile<S: ExtractionStore + Send + Sync + 'static>(
+async fn reconcile<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
     engine: &DurableEngine,
     provider: &SqliteProvider,
     store: &Arc<S>,
@@ -379,7 +426,7 @@ async fn reconcile<S: ExtractionStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn reconcile_job<S: ExtractionStore + Send + Sync + 'static>(
+async fn reconcile_job<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
     engine: &DurableEngine,
     provider: &SqliteProvider,
     store: &Arc<S>,
@@ -391,30 +438,39 @@ async fn reconcile_job<S: ExtractionStore + Send + Sync + 'static>(
     let id = options.workflow_id.as_deref().unwrap();
     let parent = startup_bound(deadline, existing(provider, id, JOBS)).await?;
     let members = job.clone();
+    let mut lexical_pending = false;
     for revision in startup_bound(
         deadline,
         read(store, move |store| store.job_revisions(&members)),
     )
     .await?
     {
-        startup_bound(deadline, async {
+        lexical_pending |= startup_bound(deadline, async {
             let options = revision_options(revision);
             let id = options.workflow_id.as_deref().unwrap();
             let state = existing(provider, id, REVISIONS).await?;
-            // A new parent starts its missing children. An existing one may have
-            // checkpointed the start already, so replay would not repeat it.
-            if state == Existing::Active
-                || (state == Existing::Missing && parent == Existing::Missing)
-            {
-                return Ok(());
-            }
             // Read the vault after the engine: a run finishing in between is not pending.
             if read(store, move |store| store.revision_is_pending(revision)).await? {
-                repair(engine, state, REVISIONS, options, revision.get())
+                // A new parent starts its missing children. An existing one may have
+                // checkpointed the start already, so replay would not repeat it.
+                if state != Existing::Missing || parent != Existing::Missing {
+                    repair(engine, state, REVISIONS, options, revision.get())
+                        .await
+                        .map_err(&failed)?;
+                }
+                return Ok(true);
+            }
+            let options = semantic_options(revision);
+            let id = options.workflow_id.as_deref().unwrap();
+            let state = existing(provider, id, SEMANTIC).await?;
+            if state != Existing::Active
+                && read(store, move |store| store.semantic_is_pending(revision)).await?
+            {
+                repair(engine, state, SEMANTIC, options, revision.get())
                     .await
                     .map_err(&failed)?;
             }
-            Ok(())
+            Ok(false)
         })
         .await
         .map_err(|mut error| {
@@ -422,12 +478,15 @@ async fn reconcile_job<S: ExtractionStore + Send + Sync + 'static>(
             error
         })?;
     }
-    startup_bound(deadline, async {
-        repair(engine, parent, JOBS, options, job.as_str())
-            .await
-            .map_err(&failed)
-    })
-    .await
+    if lexical_pending {
+        startup_bound(deadline, async {
+            repair(engine, parent, JOBS, options, job.as_str())
+                .await
+                .map_err(&failed)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 async fn repair(

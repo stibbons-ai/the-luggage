@@ -12,7 +12,12 @@ fn symlink_retarget_after_verification_does_not_redirect_durare() {
     let verified = dir.path().join("verified");
     let other = dir.path().join("other");
     for vault in [&verified, &other] {
-        SqliteStore::open(vault, VaultName::new("work".into()).unwrap()).unwrap();
+        SqliteStore::open(
+            vault,
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
     }
     let original = fs::read(&other).unwrap();
     std::os::unix::fs::symlink(&verified, &path).unwrap();
@@ -25,12 +30,9 @@ fn symlink_retarget_after_verification_does_not_redirect_durare() {
     host.await_ready();
     let job = receipt(host.submit("verified"));
     ready(&host, &job["job_id"]);
-    host.terminate(Duration::from_secs(3));
     let db = Connection::open(&verified).unwrap();
-    let count: i64 = db
-        .query_row("SELECT count(*) FROM workflow_status", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(count, 2);
+    wait_for_workflow_success(&db, &format!("job-{}", job["job_id"].as_str().unwrap()), 1);
+    host.terminate(Duration::from_secs(3));
     assert_eq!(fs::read(other).unwrap(), original);
     assert!(!dir.path().join("other-wal").exists());
 }
@@ -86,7 +88,7 @@ fn reconciliation_panic_is_redacted_and_attributed_to_job_and_revision() {
     );
     db.execute_batch(
         "UPDATE sources SET active_revision_id=NULL;
-         UPDATE revisions SET lexical='pending';",
+         UPDATE revisions SET lexical='pending', semantic='pending';",
     )
     .unwrap();
     drop(db);
@@ -496,8 +498,14 @@ fn wait_for_workflow_success(db: &Connection, parent: &str, children: usize) {
             .collect::<Vec<_>>(),
         ids
     );
-    for id in &ids {
-        assert_eq!(checkpoints(db, id), [("extract-revision".into(), None)]);
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            checkpoints(db, id),
+            [
+                ("extract-revision".into(), None),
+                ("semantic".into(), Some(format!("semantic-{}", index + 1))),
+            ]
+        );
     }
 }
 
@@ -710,6 +718,8 @@ fn server_keeps_vault_lock_until_process_exit() {
             token: TOKEN.into(),
             vault: VaultName::new("work".into()).unwrap(),
             vault_path: path.into(),
+            ollama_url: "http://127.0.0.1:0".parse().unwrap(),
+            qdrant_url: "http://127.0.0.1:0".parse().unwrap(),
         };
         if let Err(error) = serve(config, abandoned) {
             wire::log_failure(Uuid::new_v4(), &error);

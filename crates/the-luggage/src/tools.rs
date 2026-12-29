@@ -318,7 +318,7 @@ fn definitions() -> &'static [Tool; 3] {
             ),
             Tool::new(
                 JOB,
-                "Read an accepted ingestion job, including job and source lexical readiness.",
+                "Read lexical and semantic readiness for a job and its sources.",
                 schema(json!({
                     "type": "object", "required": ["job_id"], "additionalProperties": false,
                     "properties": {"job_id": {"type": "string"}},
@@ -423,6 +423,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &dir.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let store = Arc::new(store);

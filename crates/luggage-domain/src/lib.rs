@@ -2,8 +2,8 @@ use std::{error::Error, fmt};
 
 mod ingestion;
 pub use ingestion::{
-    AcceptedJob, ContentHash, JobId, LexicalHit, Memory, RequestId, RevisionId, SearchQuery,
-    SearchResult, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EmbeddingModel, JobId, LexicalHit, Memory, RequestId, RevisionId,
+    SearchQuery, SearchResult, SourceKey, SourceReceipt, VaultName,
 };
 
 macro_rules! named_enum {
@@ -36,6 +36,28 @@ named_enum!(LexicalState {
     Failed = "failed",
 });
 
+named_enum!(SemanticState {
+    Pending = "pending",
+    Ready = "ready",
+    Failed = "failed",
+});
+
+impl SemanticState {
+    pub fn valid_for(self, lexical: LexicalState) -> bool {
+        matches!(
+            (lexical, self),
+            (LexicalState::Pending, Self::Pending)
+                | (LexicalState::Failed, Self::Failed)
+                | (LexicalState::Ready, _)
+        )
+    }
+}
+
+named_enum!(JobState {
+    Accepted = "accepted",
+    Succeeded = "succeeded",
+});
+
 named_enum!(ErrorCode {
     InvalidRequest = "invalid_request",
     RequestConflict = "request_conflict",
@@ -48,6 +70,8 @@ named_enum!(ErrorCode {
     PayloadTooLarge = "payload_too_large",
     ConfigurationFailed = "configuration_failed",
     TransportFailed = "transport_failed",
+    EmbeddingFailed = "embedding_failed",
+    VectorStoreFailed = "vector_store_failed",
 });
 
 named_enum!(Retryability {

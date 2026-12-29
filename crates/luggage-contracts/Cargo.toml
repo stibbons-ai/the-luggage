@@ -1,0 +1,12 @@
+[package]
+name = "luggage-contracts"
+edition.workspace = true
+publish = false
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+luggage-application = { path = "../luggage-application", version = "0.1.0" }
+luggage-domain = { path = "../luggage-domain", version = "0.1.0" }

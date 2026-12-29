@@ -65,6 +65,9 @@ _Avoid_: Completion, submission
 **Lexical readiness**:
 Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
 
+**Semantic readiness**:
+Whether a source revision's required chunks have been confirmed in the vector index: pending, ready or failed. A job aggregates semantic readiness the same way it aggregates lexical readiness.
+
 **Ingestion success**:
 The point at which every required source is retained, its memories are lexically searchable and all required embeddings are indexed for semantic search.
 _Avoid_: Acceptance

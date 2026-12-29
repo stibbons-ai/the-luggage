@@ -4,6 +4,8 @@ mod peer;
 mod refusals;
 #[path = "server/resilience.rs"]
 mod resilience;
+#[path = "server/semantic.rs"]
+mod semantic;
 mod support;
 
 use std::{

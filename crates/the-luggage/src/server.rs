@@ -14,8 +14,11 @@ use axum::{
 };
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use luggage_application::{ExtractionStore, IngestionStore, SearchStore, WorkflowStart};
+use luggage_application::{
+    ExtractionStore, IngestionStore, SearchStore, SemanticStore, WorkflowStart,
+};
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
+use luggage_durare::SemanticPeers;
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -59,7 +62,20 @@ struct Http<S> {
 pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
     let token = Sha256::digest(config.token.as_bytes()).into();
     drop(config.token);
-    let (store, created) = SqliteStore::open(&config.vault_path, config.vault)?;
+    let model = luggage_ollama::model();
+    let (store, created) = SqliteStore::open(&config.vault_path, config.vault, model)?;
+    // Build without contacting either peer; the last owner drops outside Tokio.
+    let peers = Arc::new(SemanticPeers::new(
+        luggage_ollama::Ollama::new(config.ollama_url.as_str())
+            .map_err(|_| startup("ollama_client_unavailable"))?,
+        luggage_qdrant::Qdrant::new(
+            config.qdrant_url.as_str(),
+            store.vault_id(),
+            model.dimensions(),
+        )
+        .map_err(|_| startup("qdrant_client_unavailable"))?,
+        model,
+    ));
     // Engine threads can write after the store drops; the kernel releases the lock at process exit.
     std::mem::forget(store.lock()?);
     if created {
@@ -73,16 +89,20 @@ pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), D
         token,
         store,
         vault,
+        &peers,
         abandoned,
     )
 }
 
-fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
+fn host<
+    S: IngestionStore + SearchStore + ExtractionStore + SemanticStore + Send + Sync + 'static,
+>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: S,
     vault: (PathBuf, (u64, u64)),
+    peers: &Arc<SemanticPeers>,
     abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     install_panic_hook();
@@ -91,7 +111,15 @@ fn host<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'stati
         .enable_all()
         .build()
         .map_err(|_| startup("runtime_unavailable"))?;
-    let result = runtime.block_on(run(listen, hosts, token, Arc::new(store), vault, abandoned));
+    let result = runtime.block_on(run(
+        listen,
+        hosts,
+        token,
+        Arc::new(store),
+        vault,
+        peers,
+        abandoned,
+    ));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -113,12 +141,15 @@ fn startup(cause: &'static str) -> DomainError {
     wire::failure(ErrorCode::Internal, "serve", cause)
 }
 
-async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + 'static>(
+async fn run<
+    S: IngestionStore + SearchStore + ExtractionStore + SemanticStore + Send + Sync + 'static,
+>(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
     token: [u8; 32],
     store: Arc<S>,
     vault: (PathBuf, (u64, u64)),
+    peers: &Arc<SemanticPeers>,
     abandoned: CancellationToken,
 ) -> Result<(), DomainError> {
     let mut term = signal(SignalKind::terminate()).map_err(|_| startup("signal_unavailable"))?;
@@ -134,6 +165,7 @@ async fn run<S: IngestionStore + SearchStore + ExtractionStore + Send + Sync + '
         vault,
         store.clone(),
         luggage_markdown::Markdown,
+        peers,
         abandoned.clone(),
         |error| wire::log_failure(Uuid::new_v4(), error),
     );
@@ -710,6 +742,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &temp.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let tools = Tools::new(store, |_| {});
@@ -782,6 +815,7 @@ mod tests {
         let (store, _) = SqliteStore::open(
             &temp.path().join("vault"),
             VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
         )
         .unwrap();
         let stop = CancellationToken::new();
@@ -874,8 +908,12 @@ mod tests {
         async fn start(write_deadline: Duration) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("vault");
-            let (store, _) =
-                SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+            let (store, _) = SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_ollama::model(),
+            )
+            .unwrap();
             Connection::open(path).unwrap().execute_batch("
             INSERT INTO jobs(id, request_id, accepted_at_unix_ms) VALUES ('large', 'large', 0);
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)

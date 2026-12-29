@@ -3,7 +3,7 @@ use std::time::Instant;
 use luggage_application::{ExtractionStore, SearchStore, StoreError, StoreFailure};
 use luggage_domain::{
     ContentHash, JobId, LexicalHit, LexicalState, Memory, RevisionId, SearchQuery, SearchResult,
-    SourceKey,
+    SemanticState, SourceKey,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -42,7 +42,8 @@ const UNFINISHED_JOBS: &str = "SELECT DISTINCT j.id FROM revisions r INDEXED BY 
     CROSS JOIN job_revisions jr INDEXED BY job_revisions_source_revision
         ON jr.source_id=r.source_id AND jr.revision_id=r.id
     CROSS JOIN jobs j ON j.id=jr.job_id
-    WHERE r.lexical='pending' ORDER BY j.sequence";
+    WHERE r.lexical='pending' OR (r.lexical='ready' AND r.semantic='pending')
+    ORDER BY j.sequence";
 
 #[cfg(test)]
 #[test]
@@ -51,6 +52,7 @@ fn reconciliation_plan_starts_with_pending_revisions_and_seeks_membership_and_jo
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         luggage_domain::VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let db = store.extraction.lock().unwrap();
@@ -61,10 +63,12 @@ fn reconciliation_plan_starts_with_pending_revisions_and_seeks_membership_and_jo
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    let revision_scans: Vec<_> = details
+        .iter()
+        .filter(|detail| detail.starts_with("SCAN r "))
+        .collect();
     assert!(
-        details
-            .iter()
-            .any(|detail| detail.starts_with("SCAN r ") && detail.contains("pending_revisions")),
+        revision_scans.len() == 1 && revision_scans[0].contains("pending_revisions"),
         "{details:?}"
     );
     assert!(
@@ -222,9 +226,14 @@ impl SqliteStore {
         } else {
             LexicalState::Failed
         };
+        let semantic = match memories {
+            Some([]) => SemanticState::Ready,
+            Some(_) => SemanticState::Pending,
+            None => SemanticState::Failed,
+        };
         tx.execute(
-            "UPDATE revisions SET lexical=?2 WHERE id=?1",
-            params![revision.get(), state.as_str()],
+            "UPDATE revisions SET lexical=?2, semantic=?3 WHERE id=?1",
+            params![revision.get(), state.as_str(), semantic.as_str()],
         )
         .map_err(extraction_error)?;
         if state == LexicalState::Ready {

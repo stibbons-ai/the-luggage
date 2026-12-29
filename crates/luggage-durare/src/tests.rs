@@ -1,11 +1,812 @@
-use std::fs;
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
-use luggage_application::{Ingestion, IngestionStore, SearchStore, StoreFailure};
+use luggage_application::{
+    Ingestion, IngestionStore, SearchStore, SemanticMemory, SemanticStoreError, StoreError,
+    StoreFailure,
+};
 use luggage_domain::{LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName};
 use luggage_markdown::Markdown;
 use luggage_sqlite::SqliteStore;
 
 use super::*;
+
+#[tokio::test]
+async fn semantic_waits_for_vector_confirmation_and_then_finishes() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{JobState, SemanticState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let vectors = FakeVectorStore::default();
+    let held = vectors.hold_next_upsert();
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        vectors,
+        luggage_contracts::model(),
+    ));
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("hold-vector".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    held.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let receipt = store.job(&job).unwrap();
+    assert_eq!(receipt.lexical(), LexicalState::Ready);
+    assert_eq!(receipt.semantic(), SemanticState::Pending);
+    assert_eq!(receipt.state(), JobState::Accepted);
+    held.release.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_semantic_commit_acknowledgement_retries_the_mark_without_reembedding() {
+    use luggage_application::{EmbedError, Embedder};
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{EffectStatus, JobState, SemanticState};
+
+    struct CountedEmbedder(FakeEmbedder, Arc<AtomicUsize>);
+    impl Embedder for CountedEmbedder {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            self.0.count_tokens(input)
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.1.fetch_add(inputs.len(), Relaxed);
+            self.0.embed(inputs)
+        }
+    }
+
+    for (refused, state, job_state, expected_embeds) in [
+        (None, SemanticState::Ready, JobState::Succeeded, 1),
+        (
+            Some("needle".into()),
+            SemanticState::Failed,
+            JobState::Accepted,
+            8,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir.path().join("vault"));
+        let faulty = Arc::new(Faulty {
+            semantic_marks: Some(AtomicUsize::new(0)),
+            ..Faulty::new(store.clone())
+        });
+        let embeds = Arc::new(AtomicUsize::new(0));
+        let peers = Arc::new(SemanticPeers::new(
+            CountedEmbedder(
+                FakeEmbedder {
+                    refused,
+                    ..FakeEmbedder::default()
+                },
+                embeds.clone(),
+            ),
+            FakeVectorStore::default(),
+            luggage_contracts::model(),
+        ));
+        let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let workflows = Workflows::launch(
+            location(&store),
+            faulty.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            move |error| {
+                if error.operation == "semantic" {
+                    send.send((error.cause, error.effect)).unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let job = Ingestion::new(store.clone(), workflows.start_port())
+            .submit(
+                RequestId::new("lost-ack".into()).unwrap(),
+                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        let marks = faulty.semantic_marks.as_ref().unwrap();
+        timeout(Duration::from_secs(15), async {
+            assert_eq!(
+                seen.recv().await,
+                Some(("storage_io", EffectStatus::Unknown))
+            );
+            assert_eq!(store.job(&job).unwrap().semantic(), state);
+            while marks.load(Relaxed) < 2 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("lost acknowledgement did not retry the semantic mark");
+        workflows.shutdown().await;
+        let receipt = store.job(&job).unwrap();
+        assert_eq!((receipt.semantic(), receipt.state()), (state, job_state));
+        assert_eq!(marks.load(Relaxed), 2);
+        assert_eq!(embeds.load(Relaxed), expected_embeds);
+    }
+}
+
+#[tokio::test]
+async fn revision_fails_on_eight_consecutive_refusals() {
+    use luggage_application::{EmbedError, Embedder};
+    use luggage_contracts::FakeVectorStore;
+    use luggage_domain::SemanticState;
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Script(Arc<AtomicUsize>, Mutex<VecDeque<EmbedError>>);
+    impl Embedder for Script {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            Ok(input.len())
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = self.1.lock().unwrap().pop_front() {
+                return Err(error);
+            }
+            Ok(vec![vec![1.0, 0.0]; inputs.len()])
+        }
+    }
+
+    let mut interrupted = vec![EmbedError::InputRefused; 8];
+    interrupted.insert(4, EmbedError::Connect);
+    let mut context_limit = vec![EmbedError::InputRefused; 7];
+    context_limit.push(EmbedError::ContextLimit);
+    let mut cases = tokio::task::JoinSet::new();
+    for (script, permanent) in [
+        (vec![EmbedError::InputRefused; 7], None),
+        (interrupted, None),
+        (context_limit, Some("embedding_context_limit")),
+        (
+            vec![EmbedError::InputRefused; 8],
+            Some("embedding_input_refused"),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        [
+            EmbedError::Timeout,
+            EmbedError::Transport,
+            EmbedError::Http,
+            EmbedError::ReplyTooLarge,
+            EmbedError::ReplyTruncated,
+            EmbedError::ReplyInvalid,
+            EmbedError::ModelMissing,
+            EmbedError::ModelDigest,
+            EmbedError::VectorCount,
+            EmbedError::VectorDimensions,
+            EmbedError::VectorNonFinite,
+            EmbedError::Tokenizer,
+        ]
+        .map(|error| (vec![error; 8], None)),
+    ) {
+        cases.spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open_store(&dir.path().join("vault"));
+            let expected = if permanent.is_some() {
+                SemanticState::Failed
+            } else {
+                SemanticState::Ready
+            };
+            let expected_attempts = script.len() + usize::from(permanent.is_none());
+            let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let peers = Arc::new(SemanticPeers::new(
+                Script(attempts.clone(), Mutex::new(script.into())),
+                FakeVectorStore::default(),
+                luggage_contracts::model(),
+            ));
+            let workflows = Workflows::launch(
+                location(&store),
+                store.clone(),
+                Markdown,
+                &peers,
+                CancellationToken::new(),
+                move |error| send.send((error.cause, error.retryability)).unwrap(),
+            )
+            .await
+            .unwrap();
+            let started = Instant::now();
+            let job = Ingestion::new(store.clone(), workflows.start_port())
+                .submit(
+                    RequestId::new("refusal-streak".into()).unwrap(),
+                    vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+                )
+                .unwrap()
+                .job_id;
+            let actual = timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = store.job(&job).unwrap().semantic();
+                    if state != SemanticState::Pending {
+                        break state;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let elapsed = started.elapsed();
+            workflows.shutdown().await;
+            assert_eq!(
+                (actual, attempts.load(Ordering::Relaxed)),
+                (expected, expected_attempts)
+            );
+            if let Some(cause) = permanent {
+                assert!(
+                    elapsed >= Duration::from_millis(6_350),
+                    "{cause} reached failed state after {elapsed:?}"
+                );
+            }
+            let mut failures = Vec::new();
+            while let Ok((cause, retryability)) = seen.try_recv() {
+                if retryability == luggage_domain::Retryability::Permanent {
+                    failures.push(cause);
+                }
+            }
+            assert_eq!(failures, permanent.into_iter().collect::<Vec<_>>());
+        });
+    }
+    while let Some(result) = cases.join_next().await {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn refused_input_fails_only_its_revision() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{JobState, SemanticState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder {
+            refused: Some("bad input".into()),
+            ..FakeEmbedder::default()
+        },
+        FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("refused".into()).unwrap(),
+            [("a", "bad input"), ("b", "good note"), ("c", " \n")]
+                .map(|(key, content)| {
+                    (
+                        SourceKey::new(key.into()).unwrap(),
+                        content.as_bytes().to_vec(),
+                    )
+                })
+                .into(),
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(15), async {
+        assert_eq!(seen.recv().await, Some("embedding_input_refused"));
+        assert_ne!(
+            store.job(&id).unwrap().sources[0].semantic,
+            SemanticState::Failed
+        );
+        loop {
+            let receipt = store.job(&id).unwrap();
+            if receipt.semantic() == SemanticState::Failed {
+                assert_eq!(receipt.state(), JobState::Accepted);
+                assert_eq!(
+                    receipt
+                        .sources
+                        .iter()
+                        .map(|source| source.semantic)
+                        .collect::<Vec<_>>(),
+                    [
+                        SemanticState::Failed,
+                        SemanticState::Ready,
+                        SemanticState::Ready
+                    ],
+                );
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsplittable_input_fails_its_revision() {
+    use luggage_application::{EmbedError, Embedder, MAX_EMBEDDING_TOKENS};
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{Retryability, SemanticState};
+
+    struct OversizedInput(FakeEmbedder);
+
+    impl Embedder for OversizedInput {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            if input.starts_with("huge") {
+                Ok(MAX_EMBEDDING_TOKENS + 1)
+            } else {
+                self.0.count_tokens(input)
+            }
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.embed(inputs)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let peers = Arc::new(SemanticPeers::new(
+        OversizedInput(FakeEmbedder::default()),
+        FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send((error.cause, error.retryability)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("unsplittable".into()).unwrap(),
+            vec![(SourceKey::new("huge".into()).unwrap(), b"x".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    let state = timeout(Duration::from_secs(10), async {
+        loop {
+            let state = store.job(&job).unwrap().semantic();
+            if state != SemanticState::Pending {
+                break state;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    workflows.shutdown().await;
+    assert_eq!(
+        state.expect("unsplittable input left the revision pending"),
+        SemanticState::Failed
+    );
+    let mut diagnostics = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        diagnostics.push(event);
+    }
+    assert_eq!(
+        diagnostics,
+        [("embedding_input_unsplittable", Retryability::Permanent)]
+    );
+}
+
+#[test]
+fn semantic_retry_delay_caps_at_thirty_seconds() {
+    let delay = (0..20).fold(Duration::from_millis(50), |delay, _| {
+        work::semantic_delay(delay)
+    });
+    assert_eq!(delay, Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn semantic_diagnostics_distinguish_read_and_write_effects() {
+    use luggage_application::{
+        MissingPoints, Point, PointId, VectorError, VectorReadError, VectorStore,
+    };
+    use luggage_contracts::FakeEmbedder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct VectorTimeouts {
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl VectorStore for VectorTimeouts {
+        fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(VectorError::Timeout.into());
+            }
+            Ok(MissingPoints {
+                ids: ids.to_vec(),
+                losses: 0,
+            })
+        }
+
+        fn upsert(&self, _: &[Point]) -> Result<(), VectorError> {
+            if self.writes.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(VectorError::Timeout);
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        VectorTimeouts::default(),
+        luggage_contracts::model(),
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((error.operation, error.cause, error.effect))
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("diagnostics".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != luggage_domain::JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            ("vector_missing", "vector_timeout", EffectStatus::NotApplied),
+            ("vector_upsert", "vector_timeout", EffectStatus::Unknown),
+        ]
+    );
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_and_failed_extraction_finish_without_peer_calls() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::SemanticState;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let embedder = FakeEmbedder::default();
+    let vectors = FakeVectorStore::default();
+    embedder.outage.store(true, Ordering::Relaxed);
+    vectors.outage.store(true, Ordering::Relaxed);
+    let peers = Arc::new(SemanticPeers::new(
+        embedder,
+        vectors,
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("no-input".into()).unwrap(),
+            [("empty", b" \n".as_slice()), ("invalid", &[0xff])]
+                .map(|(key, raw)| (SourceKey::new(key.into()).unwrap(), raw.to_vec()))
+                .into(),
+        )
+        .unwrap()
+        .job_id;
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let finished: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM workflow_status WHERE name='semantic' AND status='SUCCESS'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if finished == 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = store.job(&job).unwrap();
+    assert_eq!(receipt.sources[0].semantic, SemanticState::Ready);
+    assert_eq!(receipt.sources[1].semantic, SemanticState::Failed);
+    assert_eq!(seen.try_recv().unwrap(), "invalid_original_utf8");
+    assert!(seen.try_recv().is_err());
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
+    use luggage_application::Extraction;
+    use luggage_domain::JobState;
+
+    for extracted in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir.path().join("vault"));
+        let job = Ingestion::new(store.clone(), |_: &JobId| {})
+            .submit(
+                RequestId::new("mixed".into()).unwrap(),
+                vec![
+                    (
+                        SourceKey::new("a".into()).unwrap(),
+                        b"# Note\nfirst".to_vec(),
+                    ),
+                    (
+                        SourceKey::new("b".into()).unwrap(),
+                        b"# Note\nsecond".to_vec(),
+                    ),
+                ],
+            )
+            .unwrap()
+            .job_id;
+        let revisions = store.job_revisions(&job).unwrap();
+        Extraction::new(store.as_ref(), &Markdown)
+            .run(revisions[extracted])
+            .unwrap();
+        let peers = test_peers();
+        let workflows = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        let result = timeout(Duration::from_secs(5), async {
+            while store.job(&job).unwrap().state() != JobState::Succeeded {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        workflows.shutdown().await;
+        assert!(result.is_ok(), "source {extracted} was already extracted");
+    }
+}
+
+#[tokio::test]
+async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
+    check_collection_loss(CollectionLoss::BetweenJobs).await;
+}
+
+#[tokio::test]
+async fn failed_ready_memory_query_does_not_consume_collection_loss() {
+    check_collection_loss(CollectionLoss::FailedReadyMemoryQuery).await;
+}
+
+#[tokio::test]
+async fn collection_losses_at_final_check_and_replay_share_one_diagnostic() {
+    check_collection_loss(CollectionLoss::FinalCheckAndReplay).await;
+}
+
+enum CollectionLoss {
+    BetweenJobs,
+    FailedReadyMemoryQuery,
+    FinalCheckAndReplay,
+}
+
+async fn check_collection_loss(case: CollectionLoss) {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::JobState;
+
+    #[derive(Debug, PartialEq)]
+    enum Injection {
+        Disarmed,
+        BeforeFinalCheck,
+        BeforeReplayLookup,
+        Complete,
+    }
+
+    struct Vectors {
+        inner: Arc<FakeVectorStore>,
+        injection: Arc<Mutex<Injection>>,
+    }
+
+    impl VectorStore for Vectors {
+        fn missing(
+            &self,
+            ids: &[luggage_application::PointId],
+        ) -> Result<luggage_application::MissingPoints, luggage_application::VectorReadError>
+        {
+            let mut injection = self.injection.lock().unwrap();
+            let next = match (&*injection, ids.is_empty()) {
+                (Injection::BeforeFinalCheck, true) => Some(Injection::BeforeReplayLookup),
+                (Injection::BeforeReplayLookup, false) => Some(Injection::Complete),
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.inner.lose_collection();
+                *injection = next;
+            }
+            self.inner.missing(ids)
+        }
+
+        fn upsert(
+            &self,
+            points: &[luggage_application::Point],
+        ) -> Result<(), luggage_application::VectorError> {
+            self.inner.upsert(points)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let vectors = Arc::new(FakeVectorStore::default());
+    let injection = Arc::new(Mutex::new(Injection::Disarmed));
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        Vectors {
+            inner: vectors.clone(),
+            injection: injection.clone(),
+        },
+        luggage_contracts::model(),
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let faulty = Arc::new(Faulty::new(store.clone()));
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            recorded.lock().unwrap().push((
+                error.code,
+                error.cause,
+                error.effect,
+                error.retryability,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let app = Ingestion::new(store.clone(), workflows.start_port());
+    for (request, keys) in [("first", ["a", "b"]), ("second", ["c", "d"])] {
+        let job = app
+            .submit(
+                RequestId::new(request.into()).unwrap(),
+                keys.into_iter()
+                    .take(if matches!(case, CollectionLoss::BetweenJobs) {
+                        keys.len()
+                    } else {
+                        1
+                    })
+                    .map(|key| {
+                        (
+                            SourceKey::new(key.into()).unwrap(),
+                            b"# Note\nneedle".to_vec(),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+            .job_id;
+        timeout(Duration::from_secs(5), async {
+            while store.job(&job).unwrap().state() != JobState::Succeeded {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if request == "first" {
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "first use of a new vault"
+            );
+            if matches!(case, CollectionLoss::FailedReadyMemoryQuery) {
+                faulty
+                    .ready_memory_queries
+                    .lock()
+                    .unwrap()
+                    .push(StoreFailure::Io);
+            }
+            if matches!(case, CollectionLoss::FinalCheckAndReplay) {
+                *injection.lock().unwrap() = Injection::BeforeFinalCheck;
+            } else {
+                vectors.lose_collection();
+            }
+        }
+    }
+    workflows.shutdown().await;
+    if matches!(case, CollectionLoss::FinalCheckAndReplay) {
+        assert_eq!(*injection.lock().unwrap(), Injection::Complete);
+    }
+    let mut expected = Vec::new();
+    if matches!(case, CollectionLoss::FailedReadyMemoryQuery) {
+        expected.push((
+            ErrorCode::StorageFailed,
+            "storage_io",
+            EffectStatus::NotApplied,
+            Retryability::Retryable,
+        ));
+    }
+    expected.push((
+        ErrorCode::VectorStoreFailed,
+        "vector_collection_missing",
+        EffectStatus::NotApplied,
+        Retryability::Retryable,
+    ));
+    assert_eq!(*events.lock().unwrap(), expected);
+}
+
+fn open_store(path: &Path) -> Arc<SqliteStore> {
+    Arc::new(
+        SqliteStore::open(
+            path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap()
+        .0,
+    )
+}
+
+fn test_peers() -> Arc<SemanticPeers> {
+    Arc::new(SemanticPeers::new(
+        luggage_contracts::FakeEmbedder::default(),
+        luggage_contracts::FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ))
+}
 
 fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
     let (path, identity) = store.location();
@@ -16,7 +817,7 @@ fn location(store: &SqliteStore) -> (PathBuf, (u64, u64)) {
 async fn pool_rejects_replaced_vault_on_new_connection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = open_store(&path);
     let (path, identity) = location(&store);
     let pool = open_pool(&path, identity, 2).await.unwrap();
     let mut held = pool.acquire().await.unwrap();
@@ -96,14 +897,10 @@ async fn only_two_revisions_extract_at_once() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
     let (release, permits) = std::sync::mpsc::channel();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         store.clone(),
@@ -111,6 +908,7 @@ async fn only_two_revisions_extract_at_once() {
             entered,
             release: Mutex::new(permits),
         },
+        &peers,
         CancellationToken::new(),
         |_| (),
     )
@@ -164,10 +962,11 @@ async fn stopped_native_dispatch_signals_abandonment() {
 async fn panicked_start_signals_abandonment() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = open_store(&path);
     let vault = location(&store);
     let abandoned = CancellationToken::new();
-    let workflows = Workflows::launch(vault, Arc::new(store), Markdown, abandoned.clone(), |_| {
+    let peers = test_peers();
+    let workflows = Workflows::launch(vault, store, Markdown, &peers, abandoned.clone(), |_| {
         panic!("start callback panic")
     })
     .await
@@ -188,6 +987,52 @@ async fn panicked_start_signals_abandonment() {
     timeout(Duration::from_secs(2), abandoned.cancelled())
         .await
         .unwrap();
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn semantic_store_failures_never_fail_a_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let faulty = Arc::new(Faulty {
+        semantic_reads: Mutex::new(vec![Some(StoreFailure::Corrupt), None]),
+        ..Faulty::new(store.clone())
+    });
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let abandoned = CancellationToken::new();
+    let peers = test_peers();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        Markdown,
+        &peers,
+        abandoned.clone(),
+        move |error| send.send(error.cause).unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("semantic-store-failure".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    timeout(Duration::from_secs(5), async {
+        assert_eq!(seen.recv().await, Some("workflow_blocking_task_failed"));
+        assert_eq!(seen.recv().await, Some("storage_corrupt"));
+        loop {
+            let receipt = store.job(&id).unwrap();
+            if receipt.state() == luggage_domain::JobState::Succeeded {
+                break;
+            }
+            assert_eq!(receipt.semantic(), luggage_domain::SemanticState::Pending);
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!abandoned.is_cancelled());
     workflows.shutdown().await;
 }
 
@@ -212,11 +1057,82 @@ async fn seed_engine(pool: &SqlitePool) -> (DurableEngine, Arc<SqliteProvider>) 
         .app_version(VERSION)
         .executor_id(EXECUTOR)
         .register(JOBS, |_, _: String| async { Ok(()) })
-        .register(REVISIONS, |_, _: i64| async { Ok(()) });
-    for name in [JOBS, REVISIONS] {
+        .register(REVISIONS, |_, _: i64| async { Ok(()) })
+        .register(SEMANTIC, |_, _: i64| async { Ok(()) });
+    for name in [JOBS, REVISIONS, SEMANTIC] {
         builder.register_queue(WorkflowQueue::new(name));
     }
     (builder.build().await.unwrap(), provider)
+}
+
+#[tokio::test]
+async fn reconciles_semantic_only_work_without_scheduling_extraction() {
+    for state in [
+        None,
+        Some(STATUS_ERROR),
+        Some(STATUS_SUCCESS),
+        Some(STATUS_CANCELLED),
+        Some(STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED),
+        Some(STATUS_PENDING),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault");
+        let store = open_store(&path);
+        let id = Ingestion::new(store.clone(), |_: &JobId| ())
+            .submit(
+                RequestId::new("reconcile-semantic".into()).unwrap(),
+                vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        let revision = store.job_revisions(&id).unwrap()[0];
+        luggage_application::Extraction::new(store.as_ref(), &Markdown)
+            .run(revision)
+            .unwrap();
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        if let Some(state) = state {
+            let (engine, _) = seed_engine(&pool).await;
+            engine
+                .start::<_, ()>(SEMANTIC, revision.get(), semantic_options(revision))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE workflow_status SET status=?, executor_id='', queue_name=NULL")
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let peers = test_peers();
+        let workflows = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while store.job(&id).unwrap().semantic() == luggage_domain::SemanticState::Pending {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.job(&id).unwrap().state(),
+            luggage_domain::JobState::Succeeded,
+            "{state:?}"
+        );
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM workflow_status")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(names, [SEMANTIC], "{state:?}");
+        workflows.shutdown().await;
+    }
 }
 
 async fn recovered(parent_state: Option<&str>, revision_state: Option<&str>) {
@@ -231,8 +1147,7 @@ async fn seeded_recovery(
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let job = Ingestion::new(store.clone(), |_: &JobId| ())
         .submit(
             RequestId::new("request".into()).unwrap(),
@@ -299,10 +1214,12 @@ async fn seeded_recovery(
         pool.close().await;
     }
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let launch = Workflows::launch(
         location(&store),
         store.clone(),
         Markdown,
+        &peers,
         abandoned.clone(),
         |e| panic!("{e}"),
     )
@@ -411,12 +1328,12 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
     // Lose the child after repair deleted it but before repair could restart it.
     for sql in [
         "UPDATE workflow_status SET status='CANCELLED' WHERE name='jobs'",
-        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%'",
-        "DELETE FROM workflow_status WHERE name='extraction'",
+        "DELETE FROM operation_outputs WHERE workflow_uuid LIKE 'revision-%' OR workflow_uuid LIKE 'semantic-%'",
+        "DELETE FROM workflow_status WHERE name IN ('extraction', 'semantic')",
         "UPDATE sources SET active_revision_id=NULL",
         "INSERT INTO memory_fts(memory_fts, rowid, body) SELECT 'delete', id, body FROM memories",
         "DELETE FROM memories",
-        "UPDATE revisions SET lexical='pending'",
+        "UPDATE revisions SET lexical='pending', semantic='pending'",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -426,6 +1343,7 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
         location(&run.store),
         run.store.clone(),
         Markdown,
+        &run.peers,
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -491,7 +1409,7 @@ async fn rejects_incompatible_revision_workflow_state() {
 async fn full_disk_does_not_leave_future_commits_in_a_savepoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let store = open_store(&path);
     let (path, identity) = location(&store);
     drop(store);
     let pool = open_pool(&path, identity, 1).await.unwrap();
@@ -554,6 +1472,9 @@ struct Faulty {
     scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
+    semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
+    ready_memory_queries: Mutex<Vec<StoreFailure>>,
+    semantic_marks: Option<AtomicUsize>,
 }
 
 impl Faulty {
@@ -567,7 +1488,19 @@ impl Faulty {
             scan_gate: None,
             member_gate: None,
             member_delay: Duration::ZERO,
+            semantic_reads: Mutex::default(),
+            ready_memory_queries: Mutex::default(),
+            semantic_marks: None,
         }
+    }
+
+    fn acknowledge_semantic_mark(&self) -> Result<(), SemanticStoreError> {
+        if let Some(marks) = &self.semantic_marks
+            && marks.fetch_add(1, Relaxed) == 0
+        {
+            return Err(StoreError::extract_commit(StoreFailure::Io).into());
+        }
+        Ok(())
     }
 
     fn scans(&self) -> usize {
@@ -579,8 +1512,7 @@ impl Faulty {
 async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
     let (engine, provider) = seed_engine(&pool).await;
@@ -702,8 +1634,46 @@ impl ExtractionStore for Faulty {
     }
 }
 
+impl SemanticStore for Faulty {
+    fn pending_memory(
+        &self,
+        id: RevisionId,
+        position: u64,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<SemanticMemory>, SemanticStoreError> {
+        let scripted = self.semantic_reads.lock().unwrap().pop();
+        match scripted {
+            Some(None) => panic!("semantic vault read panicked"),
+            Some(Some(cause)) => return Err(StoreError::extract(cause).into()),
+            None => (),
+        }
+        self.inner.pending_memory(id, position, offset, max_bytes)
+    }
+
+    fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.inner.mark_semantic_ready(id)?;
+        self.acknowledge_semantic_mark()
+    }
+
+    fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+        self.inner.mark_semantic_failed(id)?;
+        self.acknowledge_semantic_mark()
+    }
+
+    fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
+        self.inner.semantic_is_pending(id)
+    }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        next(&self.ready_memory_queries)?;
+        self.inner.has_ready_memories()
+    }
+}
+
 struct Run {
     _root: tempfile::TempDir,
+    peers: Arc<SemanticPeers>,
     store: Arc<SqliteStore>,
     faulty: Arc<Faulty>,
     job: JobId,
@@ -720,8 +1690,7 @@ async fn scripted(
 ) -> Run {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (inner, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-    let store = Arc::new(inner);
+    let store = open_store(&path);
     let faulty = Arc::new(Faulty {
         revisions: Mutex::new(revisions),
         complete: Mutex::new(complete),
@@ -731,10 +1700,12 @@ async fn scripted(
     let causes = Arc::new(Mutex::new(Vec::new()));
     let abandoned = CancellationToken::new();
     let seen = causes.clone();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         faulty.clone(),
         Markdown,
+        &peers,
         abandoned.clone(),
         move |e| seen.lock().unwrap().push(e.cause),
     )
@@ -749,6 +1720,7 @@ async fn scripted(
         .job_id;
     Run {
         _root: root,
+        peers,
         store,
         faulty,
         job,
@@ -761,17 +1733,14 @@ async fn scripted(
 #[tokio::test]
 async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
-        &dir.path().join("vault"),
-        VaultName::new("work".into()).unwrap(),
-    )
-    .unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&dir.path().join("vault"));
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         store.clone(),
         Markdown,
+        &peers,
         abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -854,6 +1823,7 @@ async fn transient_failures_retry_and_log_each_cause_once() {
         location(&run.store),
         run.faulty.clone(),
         Markdown,
+        &run.peers,
         run.abandoned.clone(),
         |error| panic!("{error}"),
     )
@@ -884,8 +1854,7 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
 async fn background_failures_are_attributed_once_to_their_jobs() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-    let store = Arc::new(store);
+    let store = open_store(&path);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let faulty = Arc::new(Faulty {
@@ -893,10 +1862,12 @@ async fn background_failures_are_attributed_once_to_their_jobs() {
         ..Faulty::new(store.clone())
     });
     let abandoned = CancellationToken::new();
+    let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
         faulty,
         Markdown,
+        &peers,
         abandoned.clone(),
         move |error| {
             log.lock().unwrap().push((
@@ -1009,6 +1980,7 @@ async fn shutdown_interrupts_endless_retry_and_the_next_launch_finishes() {
         location(&run.store),
         run.store.clone(),
         Markdown,
+        &run.peers,
         run.abandoned,
         |e| panic!("{e}"),
     )

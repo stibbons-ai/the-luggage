@@ -4,7 +4,12 @@ members = [
     "crates/luggage-application",
     "crates/luggage-sqlite",
     "crates/luggage-markdown",
-    "crates/the-luggage", "crates/luggage-durare",
+    "crates/the-luggage",
+    "crates/luggage-durare",
+    "crates/luggage-contracts",
+    "crates/luggage-local-http",
+    "crates/luggage-ollama",
+    "crates/luggage-qdrant",
 ]
 resolver = "3"
 

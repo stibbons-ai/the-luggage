@@ -1,0 +1,13 @@
+[package]
+name = "luggage-local-http"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking"] }
+
+[dev-dependencies]
+luggage-contracts = { path = "../luggage-contracts" }

@@ -1,6 +1,6 @@
 # Adopt Durare after vault acceptance
 
-Status: Accepted; accepts [ADR 0031](0031-use-durare-for-source-revision-workflows.md) with the amendments below. Amends [ADR 0011](0011-drive-ingestion-from-durable-state.md), [ADR 0014](0014-validate-source-revision-workflows-before-selecting-durare.md) and [ADR 0033](0033-delay-new-crate-releases.md).
+Status: Accepted; amended by [ADR 0035](0035-confirm-semantic-indexing-before-success.md). Accepts [ADR 0031](0031-use-durare-for-source-revision-workflows.md) with the amendments below. Amends [ADR 0011](0011-drive-ingestion-from-durable-state.md), [ADR 0014](0014-validate-source-revision-workflows-before-selecting-durare.md) and [ADR 0033](0033-delay-new-crate-releases.md).
 
 `IngestionStore::submit` alone takes custody of originals, jobs and membership in one vault transaction. This vault-owned acceptance replaces the Durare-owned acceptance in ADR 0031. If any revision is still pending after the commit, a non-blocking call asks Durare to store the ID-only `job-<job ID>` workflow. The receipt does not wait for that write. The adapter retries that start until it lands or the process stops. Each job fans out over all its revisions in fixed order; checkpointed starts under stable `revision-<revision ID>` identities are replay-safe. A revision ID is never reused. The vault commits memories, index and lexical readiness together, including the active revision pointer. A replay after that commit is a no-op.
 

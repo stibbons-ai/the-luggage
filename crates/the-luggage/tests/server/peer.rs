@@ -113,8 +113,8 @@ fn protocol(data: &Value) -> Value {
 fn receipt() -> Value {
     json!({
         "schema_version": 1, "job_id": "missing", "request_id": "request", "vault": "work",
-        "state": "accepted", "lexical": "pending", "accepted_at_unix_ms": 1,
-        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"}],
+        "state": "accepted", "lexical": "pending", "semantic": "pending", "accepted_at_unix_ms": 1,
+        "sources": [{"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending", "semantic": "pending"}],
     })
 }
 
@@ -176,6 +176,11 @@ fn malformed_replies_are_refused_without_echoing_them() {
         without(receipt(), "", "sources"),
         without(receipt(), "", "lexical"),
         without(receipt(), source, "lexical"),
+        without(receipt(), "", "semantic"),
+        without(receipt(), source, "semantic"),
+        with(receipt(), "/semantic", json!("ready")),
+        with(receipt(), "/sources/0/semantic", json!(MARKER)),
+        with(receipt(), "/state", json!("succeeded")),
         with(receipt(), "/lexical", json!("ready")),
         with(receipt(), "/sources/0/lexical", json!(MARKER)),
         without(receipt(), source, "sha256"),
@@ -245,15 +250,119 @@ fn malformed_replies_are_refused_without_echoing_them() {
 }
 
 #[test]
+fn client_accepts_success_only_for_consistent_source_readiness() {
+    let mut reply = receipt();
+    for field in [
+        "/lexical",
+        "/semantic",
+        "/sources/0/lexical",
+        "/sources/0/semantic",
+    ] {
+        reply = with(reply, field, json!("ready"));
+    }
+    let wrongly_accepted = envelope(structured(false, &reply)).to_string();
+    let output = lookup(peer(200, wrongly_accepted), true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("invalid_server_response"));
+
+    let succeeded = with(reply, "/state", json!("succeeded"));
+    let body = envelope(structured(false, &succeeded)).to_string();
+    let output = lookup(peer(200, body.clone()), true);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        succeeded
+    );
+    let output = lookup(peer(200, body), false);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("succeeded") && text.matches("semantic: ready").count() == 2,
+        "{text}"
+    );
+}
+
+#[test]
+fn client_checks_each_source_readiness_pair_and_prints_mixed_readiness() {
+    for (lexical, semantic, accepted) in [
+        ("pending", "pending", true),
+        ("pending", "ready", false),
+        ("pending", "failed", false),
+        ("ready", "pending", true),
+        ("ready", "ready", true),
+        ("ready", "failed", true),
+        ("failed", "pending", false),
+        ("failed", "ready", false),
+        ("failed", "failed", true),
+    ] {
+        let mut reply = receipt();
+        reply["sources"][0]["lexical"] = json!(lexical);
+        reply["sources"][0]["semantic"] = json!(semantic);
+        reply["lexical"] = json!(lexical);
+        reply["semantic"] = json!(semantic);
+        if (lexical, semantic) == ("ready", "ready") {
+            reply["state"] = json!("succeeded");
+        }
+        let output = lookup(
+            peer(200, envelope(structured(false, &reply)).to_string()),
+            true,
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            output.status.success(),
+            accepted,
+            "{lexical}/{semantic}: {value}"
+        );
+        if accepted {
+            assert_eq!(value, reply);
+        } else {
+            assert_eq!(value["error"]["cause"], "invalid_server_response");
+        }
+    }
+
+    let mut mixed = receipt();
+    mixed["lexical"] = json!("ready");
+    mixed["sources"][0]["lexical"] = json!("ready");
+    let mut second = mixed["sources"][0].clone();
+    second["key"] = json!("b");
+    second["semantic"] = json!("ready");
+    mixed["sources"].as_array_mut().unwrap().push(second);
+    let output = lookup(
+        peer(200, envelope(structured(false, &mixed)).to_string()),
+        false,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = rendered.lines().collect();
+    assert!(
+        lines[0].starts_with("Job missing: accepted in work")
+            && lines[0].ends_with("(lexical: ready; semantic: pending)"),
+        "{rendered}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("  a (")
+            && line.ends_with("lexical: ready; semantic: pending)")),
+        "{rendered}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("  b (")
+                && line.ends_with("lexical: ready; semantic: ready)")),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn duplicate_receipt_source_keys_are_refused_in_both_output_modes() {
     for hash in ["ab".repeat(32), "cd".repeat(32)] {
         let reply = with(
             receipt(),
             "/sources",
             json!([
-                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
-                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending"},
-                {"key": "a", "sha256": hash, "bytes": 3, "lexical": "pending"},
+                {"key": "a", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending", "semantic": "pending"},
+                {"key": "z", "sha256": "ab".repeat(32), "bytes": 3, "lexical": "pending", "semantic": "pending"},
+                {"key": "a", "sha256": hash, "bytes": 3, "lexical": "pending", "semantic": "pending"},
             ]),
         );
         let body = envelope(structured(false, &reply)).to_string();

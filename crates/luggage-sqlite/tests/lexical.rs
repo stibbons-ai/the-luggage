@@ -38,6 +38,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let (_, revision) = submit_revision(&store, "phrases", 1);
@@ -87,6 +88,7 @@ fn expired_search_leaves_the_connection_usable() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let (_, revision) = submit_revision(&store, "expired", 1);
@@ -133,7 +135,12 @@ fn expired_search_leaves_the_connection_usable() {
 fn pending_revision_without_original_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let (_, revision) = submit_revision(&store, "orphan", 1);
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute(
@@ -152,7 +159,12 @@ fn pending_revision_without_original_is_corrupt() {
 fn duplicate_memory_position_in_one_revision_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let (_, revision) = submit_revision(&store, "duplicate", 1);
     store
         .complete_revision(
@@ -188,7 +200,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault");
-        let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+        let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap(), luggage_contracts::model()).unwrap();
         let (_, old) = submit_revision(&store, "old", 1);
         store.complete_revision(old, &[Memory {text: "needle old", heading: None}]).unwrap();
         let (job, next) = submit_revision(&store, "new", 2);
@@ -235,9 +247,13 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let open = || {
-        SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-            .unwrap()
-            .0
+        SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap()
+        .0
     };
     let store = open();
     let (_, revision) = submit_revision(&store, "rank", 1);
@@ -279,6 +295,7 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let (_, revision) = submit_revision(&store, "rank", 1);
@@ -319,7 +336,12 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
 fn active_revision_follows_latest_ready_submission_not_completion_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     rusqlite::Connection::open(path)
         .unwrap()
         .execute_batch("CREATE TRIGGER clock_steps_back AFTER INSERT ON jobs
@@ -392,6 +414,7 @@ fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let (_, revision) = submit_revision(&store, "large", 1);
@@ -441,6 +464,7 @@ fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
     let (store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
     )
     .unwrap();
     let (_, revision) = submit_revision(&store, "phrases", 1);
@@ -481,7 +505,12 @@ fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
 fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let job = JobId::new("lexical".into()).unwrap();
     store
         .submit(
@@ -592,8 +621,18 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
-    let (observer, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (observer, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let started = std::cell::RefCell::new(Vec::new());
     let app = Ingestion::new(store, |id: &JobId| {
         assert_eq!(observer.job(id).unwrap().lexical(), LexicalState::Pending);
@@ -648,7 +687,10 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
         ]
     );
     assert_eq!(observer.job_revisions(&mixed.job_id).unwrap(), revisions);
-    assert_eq!(observer.unfinished_jobs().unwrap(), [other.job_id]);
+    assert_eq!(
+        observer.unfinished_jobs().unwrap(),
+        [mixed.job_id, other.job_id]
+    );
     assert_eq!(started.borrow().len(), 2);
 }
 
@@ -656,7 +698,12 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
 fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
-    let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap()).unwrap();
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
     let job = JobId::new("long".into()).unwrap();
     store
         .submit(

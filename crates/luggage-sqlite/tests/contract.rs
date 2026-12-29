@@ -12,9 +12,13 @@ fn ingestion(store: SqliteStore) -> Ingestion<SqliteStore, impl WorkflowStart> {
 }
 
 fn open(path: &Path) -> SqliteStore {
-    SqliteStore::open(path, VaultName::new("work".into()).unwrap())
-        .unwrap()
-        .0
+    SqliteStore::open(
+        path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap()
+    .0
 }
 
 #[test]
@@ -395,7 +399,11 @@ fn concurrent_first_open_and_replay_converge() {
         let work = || {
             barrier.wait();
             // Unwrap after the barrier: a failed open must not strand the other thread.
-            let store = SqliteStore::open(&path, VaultName::new("work".into()).unwrap());
+            let store = SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model(),
+            );
             barrier.wait();
             let app = ingestion(store.unwrap().0);
             submit(&app, "same", &[("a", b"a")]).unwrap().job_id
@@ -630,7 +638,11 @@ fn orphan_sidecars_are_preserved_without_creating_a_vault() {
         for suffix in suffixes {
             fs::write(dir.path().join(format!("vault{suffix}")), suffix).unwrap();
         }
-        let result = SqliteStore::open(&path, VaultName::new("work".into()).unwrap());
+        let result = SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        );
         assert_eq!(
             result.err().map(|error| error.cause),
             Some("orphaned_vault_sidecars")
@@ -659,10 +671,14 @@ fn opens_a_symlink_to_a_vault_but_refuses_a_dangling_symlink() {
     let dangling = dir.path().join("dangling");
     symlink(dir.path().join("missing"), &dangling).unwrap();
     assert_eq!(
-        SqliteStore::open(&dangling, VaultName::new("work".into()).unwrap())
-            .err()
-            .unwrap()
-            .cause,
+        SqliteStore::open(
+            &dangling,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model()
+        )
+        .err()
+        .unwrap()
+        .cause,
         "vault_not_regular_file"
     );
 }
@@ -709,9 +725,13 @@ fn refuses_a_version_one_vault_without_rewriting() {
         });
         let main = fs::read(&path).unwrap();
 
-        let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-            .err()
-            .expect("version 1 must be refused");
+        let error = SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .err()
+        .expect("version 1 must be refused");
         assert_eq!(error.cause, "unsupported_vault_schema");
         assert_eq!(fs::read(path).unwrap(), main);
         if let Some(bytes) = pending_bytes {
@@ -761,9 +781,13 @@ fn refused_wal_identities_leave_main_and_sidecars_unchanged() {
             if !pending {
                 assert!(before[1].is_none() && before[2].is_none());
             }
-            let error = SqliteStore::open(&path, VaultName::new("other".into()).unwrap())
-                .err()
-                .unwrap();
+            let error = SqliteStore::open(
+                &path,
+                VaultName::new("other".into()).unwrap(),
+                luggage_contracts::model(),
+            )
+            .err()
+            .unwrap();
             assert_eq!(error.cause, cause);
             assert!(
                 snapshot() == before,
@@ -856,9 +880,13 @@ fn interrupted_checkpoint_leaves_wrong_vault_unchanged() {
     let wal = dir.path().join("vault-wal");
     let snapshot = || [fs::read(&path).unwrap(), fs::read(&wal).unwrap()];
     let before = snapshot();
-    let error = SqliteStore::open(&path, VaultName::new("other".into()).unwrap())
-        .err()
-        .unwrap();
+    let error = SqliteStore::open(
+        &path,
+        VaultName::new("other".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.cause, "vault_identity_mismatch");
     assert!(snapshot() == before);
 }
@@ -872,9 +900,13 @@ fn refuses_truncated_vault_without_wal_without_rewriting() {
     main.truncate(main.len() / 2);
     fs::write(&path, &main).unwrap();
     assert!(!dir.path().join("vault-wal").exists());
-    let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-        .err()
-        .unwrap();
+    let error = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.cause, "storage_corrupt");
     assert_eq!(fs::read(path).unwrap(), main);
 }
@@ -888,7 +920,7 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
     drop(app);
     leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=3")
+        .execute_batch("PRAGMA user_version=4")
         .unwrap();
     let pending = fs::read(&wal).unwrap();
     assert!(!pending.is_empty());
@@ -910,9 +942,13 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     );
     drop(immutable);
 
-    let error = SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-        .err()
-        .expect("partial WAL cannot recover the truncated vault");
+    let error = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .err()
+    .expect("partial WAL cannot recover the truncated vault");
     assert_eq!(error.cause, "storage_corrupt");
     assert_eq!(fs::read(path).unwrap(), main);
     assert_eq!(fs::read(wal).unwrap(), pending);
@@ -932,7 +968,7 @@ fn all_opens_succeed_during_commits_and_checkpoints() {
             (0..ROUNDS)
                 .filter_map(|_| {
                     start.wait();
-                    SqliteStore::open(&path, name.clone())
+                    SqliteStore::open(&path, name.clone(), luggage_contracts::model())
                         .err()
                         .map(|error| error.cause)
                 })
@@ -973,10 +1009,14 @@ fn refuses_incompatible_changes_in_wal_without_changing_main_or_wal() {
         let pending = fs::read(&wal).unwrap();
         assert!(!pending.is_empty());
         assert_eq!(
-            SqliteStore::open(&path, VaultName::new("work".into()).unwrap())
-                .err()
-                .unwrap()
-                .cause,
+            SqliteStore::open(
+                &path,
+                VaultName::new("work".into()).unwrap(),
+                luggage_contracts::model()
+            )
+            .err()
+            .unwrap()
+            .cause,
             cause
         );
         assert_eq!(fs::read(path).unwrap(), main);
@@ -989,9 +1029,13 @@ fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
     let attempt = |path: &Path, name: &str, cause: &str, diagnostic| {
         let before = fs::read(path).unwrap();
-        let error = SqliteStore::open(path, VaultName::new(name.into()).unwrap())
-            .err()
-            .unwrap();
+        let error = SqliteStore::open(
+            path,
+            VaultName::new(name.into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.cause, cause);
         assert_eq!(error.diagnostic_code, diagnostic);
         assert_eq!(fs::read(path).unwrap(), before);
@@ -1011,18 +1055,26 @@ fn refuses_foreign_invalid_and_incompatible_files_without_rewriting() {
     drop(db);
     attempt(&path, "work", "unsupported_vault_schema", None);
     assert_eq!(
-        SqliteStore::open(dir.path(), VaultName::new("work".into()).unwrap())
-            .err()
-            .unwrap()
-            .cause,
+        SqliteStore::open(
+            dir.path(),
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model()
+        )
+        .err()
+        .unwrap()
+        .cause,
         "vault_not_regular_file"
     );
     let missing = dir.path().join("missing/vault.sqlite");
     assert_eq!(
-        SqliteStore::open(&missing, VaultName::new("work".into()).unwrap())
-            .err()
-            .unwrap()
-            .cause,
+        SqliteStore::open(
+            &missing,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model()
+        )
+        .err()
+        .unwrap()
+        .cause,
         "vault_parent_missing"
     );
 }

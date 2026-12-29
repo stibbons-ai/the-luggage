@@ -397,7 +397,7 @@ fn cli_preserves_wrong_path_refusal() {
 #[test]
 fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     let fixture = Fixture::new();
-    let server = fixture.start();
+    let mut server = fixture.start();
     let ingest = |request, content| {
         let accepted = server.tool(
             "luggage_ingest",
@@ -413,6 +413,7 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     // Extraction must not meet the damage below: an unreadable job stops the server.
     server.ready(&first);
     server.ready(&second);
+    server.wait_for_cause("vector_connect");
     let db = Connection::open(&fixture.vault).unwrap();
     db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
         .unwrap();
@@ -452,11 +453,8 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     assert_failure(&first, "storage_other");
     let logs = server.stop_and_logs();
     assert_attributed(&logs, &errors);
-    let diagnostics = logs
-        .iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["fields"]["message"] == "operation_failed")
-        .map(|event| event["fields"].get("diagnostic_code").cloned())
+    let diagnostics = super::support::foreground_failures(&logs)
+        .map(|fields| fields.get("diagnostic_code").cloned())
         .collect::<Vec<_>>();
     let sql_error = Some(json!(rusqlite::ffi::SQLITE_ERROR));
     assert_eq!(
@@ -491,7 +489,7 @@ fn oversize_search_phrase_agrees_over_mcp_and_cli_without_echoes() {
 #[test]
 fn search_storage_failures_agree_over_mcp_and_cli_without_echoes() {
     let fixture = Fixture::new();
-    let server = fixture.start();
+    let mut server = fixture.start();
     let accepted = server.tool("luggage_ingest", json!({
         "request_id": "find", "sources": [{"key":"private-key","content":"# private-heading\nprivate-query"}]
     }));
@@ -500,6 +498,7 @@ fn search_storage_failures_agree_over_mcp_and_cli_without_echoes() {
             .as_str()
             .unwrap(),
     );
+    server.wait_for_cause("vector_connect");
     let db = Connection::open(&fixture.vault).unwrap();
     let mut errors = Vec::new();
     for (sql, cause) in [
@@ -531,11 +530,8 @@ fn search_storage_failures_agree_over_mcp_and_cli_without_echoes() {
     for marker in ["private-query", "private-heading", "private-key", TOKEN] {
         assert!(!logs.iter().any(|line| line.contains(marker)), "{logs:?}");
     }
-    let diagnostic = logs
-        .iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["fields"]["message"] == "operation_failed")
-        .map(|event| event["fields"]["diagnostic_code"].as_i64())
+    let diagnostic = super::support::foreground_failures(&logs)
+        .map(|fields| fields["diagnostic_code"].as_i64())
         .collect::<Vec<_>>();
     let corrupt = Some(i64::from(rusqlite::ffi::SQLITE_CORRUPT_VTAB));
     let sql = Some(i64::from(rusqlite::ffi::SQLITE_ERROR));

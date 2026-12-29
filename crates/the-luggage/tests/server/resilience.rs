@@ -788,7 +788,7 @@ fn startup_failure_flushes_a_complete_log_event() {
     let fixture = Fixture::new();
     let (db, job) = seed_revision(&fixture);
     db.execute_batch(
-        "UPDATE revisions SET lexical='pending' WHERE id=1;
+        "UPDATE revisions SET lexical='pending', semantic='pending' WHERE id=1;
         UPDATE workflow_status SET status='INCOMPATIBLE' WHERE workflow_uuid='revision-1';",
     )
     .unwrap();
