@@ -142,14 +142,14 @@ impl Ollama {
             )
             .map_err(map_http)?;
         if !reply.success() {
-            #[derive(Deserialize)]
-            struct Refusal {
-                error: String,
-            }
             let error = match reply.status {
                 400 => {
-                    let refusal: Refusal = decode(&reply.body)?;
-                    if refusal.error == "the input length exceeds the context length" {
+                    let refusal: serde_json::Value = decode(&reply.body)?;
+                    let message = refusal
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or(EmbedError::ReplyInvalid)?;
+                    if message == "the input length exceeds the context length" {
                         EmbedError::ContextLimit
                     } else {
                         EmbedError::InputRefused

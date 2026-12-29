@@ -301,6 +301,7 @@ fn invalid_tags_and_vectors_stop_the_embed_protocol() {
     );
     let valid_tags = || ("GET /api/tags", 200, tags(model().digest()));
     let embed_reply = |body: &str| ("POST /api/embed", 200, body.to_owned());
+    let bad_request = |body: &str| vec![valid_tags(), ("POST /api/embed", 400, body.to_owned())];
     let duplicate = json!({"models":[
         {"name":model().name(),"digest":model().digest()},
         {"name":model().name(),"digest":model().digest()}
@@ -322,10 +323,9 @@ fn invalid_tags_and_vectors_stop_the_embed_protocol() {
             ],
             EmbedError::ModelDigest,
         ),
-        (
-            vec![valid_tags(), ("POST /api/embed", 400, "private".into())],
-            EmbedError::ReplyInvalid,
-        ),
+        (bad_request("private"), EmbedError::ReplyInvalid),
+        (bad_request(r#"["x"]"#), EmbedError::ReplyInvalid),
+        (bad_request(r#"["x","y"]"#), EmbedError::ReplyInvalid),
         (
             vec![valid_tags(), embed_reply(r#"{"embeddings":[]}"#)],
             EmbedError::VectorCount,
