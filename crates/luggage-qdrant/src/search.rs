@@ -41,9 +41,11 @@ impl Qdrant {
         let hashes = query
             .revision_hashes
             .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        let mut must = vec![json!({"key":"revision_hash", "match":{"any":hashes}})];
+            .map(|hash| Value::String(hash.to_string()))
+            .collect();
+        let mut revision = json!({"key":"revision_hash", "match":{}});
+        revision["match"]["any"] = Value::Array(hashes);
+        let mut must = vec![revision];
         if let Some(source) = query.source {
             must.push(exact("source_key", source.as_str()));
         }
@@ -61,13 +63,15 @@ impl Qdrant {
         if !query.excluded_points.is_empty() {
             must_not.push(json!({"has_id": query.excluded_points.iter().map(ToString::to_string).collect::<Vec<_>>()}));
         }
-        let request = json!({
+        let mut request = json!({
             "query":query.vector,
-            "filter":{"must":must,"must_not":must_not},
+            "filter":{},
             "limit":VectorSearch::PAGE_SIZE,
             "with_payload":["source_key","revision_hash","position","start","end"],
             "with_vector":false,
         });
+        request["filter"]["must"] = Value::Array(must);
+        request["filter"]["must_not"] = Value::Array(must_not);
         let body = serde_json::to_vec(&request).map_err(|_| VectorError::Transport)?;
         let reply = self
             .http

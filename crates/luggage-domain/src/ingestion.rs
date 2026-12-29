@@ -29,7 +29,11 @@ fn name(value: &str, max_bytes: usize) -> bool {
 
 validated_string!(RequestId, visible_id);
 validated_string!(JobId, visible_id);
-validated_string!(SourceKey, |value| name(value, 1024));
+validated_string!(SourceKey, |value| name(value, SourceKey::MAX_BYTES));
+
+impl SourceKey {
+    pub const MAX_BYTES: usize = 1024;
+}
 validated_string!(VaultName, |value: &str| !value.trim().is_empty()
     && name(value, 128));
 

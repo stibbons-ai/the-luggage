@@ -43,7 +43,7 @@ use crate::{
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const SMALL_BODY: usize = 64 * 1024;
-const SMALL_BODY_CAPACITY: u32 = 3 * tools::OPERATION_CAPACITY as u32;
+const SMALL_BODY_CAPACITY: u32 = 4 * tools::OPERATION_CAPACITY as u32;
 const BODY_WAIT: Duration = Duration::from_secs(1);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
@@ -177,7 +177,9 @@ async fn run<
     };
     let stop = CancellationToken::new();
     let scheduler = workflows.start_port();
-    let tools = Tools::new(store, move |job| scheduler.start(job));
+    let tools = Tools::new(store, Arc::downgrade(peers), move |job| {
+        scheduler.start(job)
+    });
     let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
@@ -222,7 +224,7 @@ pub(crate) async fn finish<S: IngestionStore, T>(
 ) -> T {
     // A served request may still need a slot; drain only detached calls.
     let result = serving.await;
-    let _slots = tools.drain().await;
+    tools.drain().await;
     result
 }
 
@@ -744,7 +746,7 @@ mod tests {
             luggage_ollama::model(),
         )
         .unwrap();
-        let tools = Tools::new(Arc::new(store), |_| {});
+        let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {});
         let token = "upload-timeout";
         let app = router(http(
             Sha256::digest(token).into(),
@@ -820,7 +822,7 @@ mod tests {
         let stop = CancellationToken::new();
         let state = http(
             Sha256::digest("token").into(),
-            &Tools::new(Arc::new(store), |_| {}),
+            &Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {}),
             stop.clone(),
             None,
             Duration::from_millis(10),
@@ -922,7 +924,7 @@ mod tests {
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
-            let tools = Tools::new(Arc::new(store), |_| {});
+            let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {});
             let token = "stalled-receipt-test";
             let state = http(
                 Sha256::digest(token).into(),

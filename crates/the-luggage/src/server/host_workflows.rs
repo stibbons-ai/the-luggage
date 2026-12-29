@@ -332,7 +332,16 @@ fn interrupted_search_agrees_over_mcp_and_cli_and_releases_connection() {
     const QUERY: &str = "private-needle";
 
     if let Some(config) = std::env::var_os(CLI_CONFIG) {
-        let exit = crate::search(&QUERY.into(), &["--config".into(), config, "--json".into()]);
+        let exit = crate::search(
+            &QUERY.into(),
+            &[
+                "--config".into(),
+                config,
+                "--json".into(),
+                "--mode".into(),
+                "lexical".into(),
+            ],
+        );
         assert_eq!(exit, std::process::ExitCode::FAILURE);
         std::process::exit(1);
     }

@@ -575,14 +575,27 @@ fn additive_reply_fields_are_dropped() {
 #[test]
 fn malformed_or_bearer_echoing_search_replies_are_refused() {
     let token = "cafe";
-    let hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32)}, "heading": null,
-        "position": 0, "excerpt": "text", "match_methods": ["lexical"]});
-    let good = json!({"schema_version": 1, "vault": "work", "mode": "lexical", "hits": [hit]});
+    let hit = json!({"source": {"key": "a", "sha256": "ab".repeat(32), "type":"markdown"}, "heading": null,
+        "position": 0, "recorded_at_unix_ms":1, "excerpt": "text", "match_methods": ["lexical"]});
+    let good = json!({"schema_version": 1, "vault": "work", "mode": "lexical",
+        "degraded":null, "hits": [hit], "omitted_hits":0});
     for (path, value, valid) in [
         ("/hits/0/heading", json!("x".repeat(512)), true),
         ("/hits/0/heading", json!("x".repeat(513)), false),
         ("/hits/0/excerpt", json!("x".repeat(512)), true),
         ("/hits/0/excerpt", json!("x".repeat(513)), false),
+        ("/hits/0/excerpt", json!(format!("private-{token}")), false),
+        ("/hits/0/heading", json!(format!("private-{token}")), false),
+        ("/hits/0/source/type", json!("unknown"), false),
+        ("/hits/0/source/type", json!("session"), true),
+        ("/hits/0/recorded_at_unix_ms", json!(-1), false),
+        ("/omitted_hits", json!(10), false),
+        ("/omitted_hits", json!(9), true),
+        (
+            "/degraded",
+            json!({"code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable"}),
+            false,
+        ),
         ("/schema_version", json!(2), false),
         ("/mode", json!("hybrid"), false),
         ("/vault", json!(" "), false),

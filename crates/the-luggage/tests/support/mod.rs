@@ -33,16 +33,21 @@ impl Fixture {
         let token = root.path().join("token");
         let vault = root.path().join("vault.sqlite");
         fs::write(&token, format!("{TOKEN}\n")).unwrap();
+        let fixture = Self { root, vault };
+        fixture.set_peers(ollama, qdrant);
+        fixture
+    }
+
+    pub fn set_peers(&self, ollama: &str, qdrant: &str) {
         fs::write(
-            root.path().join("server.toml"),
+            self.path().join("server.toml"),
             format!(
                 "listen = '127.0.0.1:0'\ntoken_file = '{}'\nollama_url = '{ollama}'\nqdrant_url = '{qdrant}'\n[vaults.work]\npath = '{}'\n",
-                token.display(),
-                vault.display()
+                self.path().join("token").display(),
+                self.vault.display()
             ),
         )
         .unwrap();
-        Self { root, vault }
     }
 
     pub fn path(&self) -> &Path {
@@ -143,6 +148,9 @@ fn client(url: &str, operation: &str, input: &str, json: bool, token: &str) -> O
         .args([operation, input, "--config"])
         .arg(config)
         .env("LUGGAGE_TEST_TOKEN", token);
+    if operation == "search" {
+        command.args(["--mode", "lexical"]);
+    }
     if json {
         command.arg("--json");
     }

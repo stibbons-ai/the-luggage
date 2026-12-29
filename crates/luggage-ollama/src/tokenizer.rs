@@ -10,7 +10,7 @@ static TOKENIZER: LazyLock<Result<CoreBPE, EmbedError>> = LazyLock::new(load);
 
 pub(crate) fn count(input: &str) -> Result<usize, EmbedError> {
     // The regex engine can exhaust its backtracking stack on long whitespace runs.
-    if input.len() > 64 * 1024 {
+    if input.len() > crate::MAX_TOKENIZER_INPUT_BYTES {
         return Err(EmbedError::Tokenizer);
     }
     let normalized = if is_nfc(input) {

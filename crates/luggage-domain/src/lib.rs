@@ -33,7 +33,8 @@ macro_rules! named_enum {
 
 mod search;
 pub use search::{
-    MatchMethod, MemoryId, SearchFilters, SearchHit, SearchLimit, SearchMode, SourceType,
+    MatchMethod, MemoryId, SearchBudget, SearchFilters, SearchHit, SearchLimit, SearchMode,
+    SourceType,
 };
 
 named_enum!(LexicalState {

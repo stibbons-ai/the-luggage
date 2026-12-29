@@ -1,5 +1,7 @@
 mod tokenizer;
 
+pub const MAX_TOKENIZER_INPUT_BYTES: usize = 64 * 1024;
+
 use std::time::{Duration, Instant};
 
 use luggage_application::{EmbedError, Embedder, MAX_INDEX_BATCH};

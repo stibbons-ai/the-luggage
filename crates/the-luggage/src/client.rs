@@ -10,11 +10,12 @@ use std::{
     time::Duration,
 };
 
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, SearchQuery};
+use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability};
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 
-use crate::{config::ClientConfig, wire};
+use crate::{config::ClientConfig, search_wire, wire};
+use reply::Expected;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
 const CALL_DEADLINE: Duration = Duration::from_secs(12);
@@ -31,7 +32,7 @@ pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
                 "job",
                 "luggage_job",
                 json!({"job_id":id.as_str()}),
-                Some(&id),
+                Expected::Job(&id),
             )
         });
     print(result, json, |data| {
@@ -63,23 +64,45 @@ pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
     })
 }
 
-pub fn search(query: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
-    let result = query
-        .to_str()
-        .and_then(|query| SearchQuery::new(query.to_owned()))
-        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, "search", "invalid_search_query"))
-        .and_then(|query| {
+pub fn search(args: serde_json::Map<String, Value>, json: bool, path: Option<PathBuf>) -> ExitCode {
+    let result = if args.contains_key("query") {
+        let args = Value::Object(args);
+        search_wire::Request::parse(&args).and_then(|search| {
             request(
                 path,
                 "search",
                 "luggage_search",
-                json!({"query":query.as_str(), "mode":"lexical"}),
-                None,
+                args,
+                Expected::Search(search.mode, search.limit),
             )
-        });
+        })
+    } else {
+        Err(wire::failure(
+            ErrorCode::InvalidRequest,
+            "search",
+            "invalid_search_query",
+        ))
+    };
     print(result, json, |data| {
         let hits = data["hits"].as_array().expect("validated results");
-        println!("{} lexical hits in {}", hits.len(), text(data, "vault"));
+        println!(
+            "{} {} hits in {}",
+            hits.len(),
+            text(data, "mode"),
+            text(data, "vault")
+        );
+        if let Some(degraded) = data["degraded"].as_object() {
+            println!(
+                "Degraded: semantic search unavailable ({}; {}); showing lexical results only.",
+                degraded["cause"].as_str().expect("validated cause"),
+                degraded["retryability"]
+                    .as_str()
+                    .expect("validated retryability"),
+            );
+        }
+        if data["omitted_hits"] != 0 {
+            println!("{} hits omitted by the token budget.", data["omitted_hits"]);
+        }
         for hit in hits {
             let source = &hit["source"];
             println!(
@@ -134,7 +157,7 @@ fn request(
     operation: &'static str,
     tool: &str,
     arguments: Value,
-    id: Option<&JobId>,
+    expected: Expected<'_>,
 ) -> Result<(bool, Value), DomainError> {
     let config = ClientConfig::load(path, operation)?;
     let body = json!({
@@ -146,7 +169,7 @@ fn request(
         .enable_all()
         .build()
         .map_err(|_| wire::failure(ErrorCode::Internal, operation, "runtime_unavailable"))?;
-    let result = runtime.block_on(call(config, operation, body, id));
+    let result = runtime.block_on(call(config, operation, body, expected));
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
@@ -155,7 +178,7 @@ async fn call(
     config: ClientConfig,
     operation: &'static str,
     body: String,
-    id: Option<&JobId>,
+    expected: Expected<'_>,
 ) -> Result<(bool, Value), DomainError> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -182,7 +205,7 @@ async fn call(
         .map_err(|error| transport_failure(operation, error))?;
     let status = response.status();
     let body = read_body(operation, response, MAX_JSON_RESPONSE).await?;
-    reply::decode(&body, status == StatusCode::OK, id, &config.token)
+    reply::decode(&body, status == StatusCode::OK, expected, &config.token)
         .ok_or_else(|| refusal(operation, status))
 }
 

@@ -67,10 +67,13 @@ impl SearchFilters {
 pub struct SearchLimit(usize);
 
 impl SearchLimit {
+    pub const MIN: usize = 1;
     pub const MAX: usize = 50;
 
     pub fn new(value: usize) -> Option<Self> {
-        (1..=Self::MAX).contains(&value).then_some(Self(value))
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value))
     }
 
     pub const fn get(self) -> usize {
@@ -81,6 +84,30 @@ impl SearchLimit {
 impl Default for SearchLimit {
     fn default() -> Self {
         Self(10)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SearchBudget(usize);
+
+impl SearchBudget {
+    pub const MIN: usize = 512;
+    pub const MAX: usize = 16_384;
+
+    pub fn new(value: usize) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value))
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for SearchBudget {
+    fn default() -> Self {
+        Self(4096)
     }
 }
 

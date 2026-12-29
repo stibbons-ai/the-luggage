@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 
 use luggage_domain::{
-    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalState, RequestId,
-    Retryability, SearchHit, SearchLimit, SemanticState, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalState, MatchMethod, RequestId,
+    Retryability, SearchHit, SearchLimit, SearchMode, SemanticState, SourceKey, SourceReceipt,
+    SourceType, VaultName,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use crate::wire;
+use crate::{search_wire, wire};
 
 // Keep payloads raw until their typed decoder can reject duplicate members.
 #[derive(Deserialize)]
@@ -65,30 +66,6 @@ struct Source {
 }
 
 #[derive(Deserialize)]
-struct SearchReply {
-    schema_version: u32,
-    vault: String,
-    mode: String,
-    hits: Vec<Hit>,
-}
-
-#[derive(Deserialize)]
-struct Hit {
-    source: Provenance,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    heading: Option<String>,
-    position: u64,
-    excerpt: String,
-    match_methods: [String; 1],
-}
-
-#[derive(Deserialize)]
-struct Provenance {
-    key: String,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
 struct Failure {
     schema_version: u32,
     error: FailureBody,
@@ -107,11 +84,17 @@ struct FailureBody {
     job_id: Option<String>,
 }
 
-/// Rebuilds a reply from validated peer fields; `None` selects lexical search.
+#[derive(Clone, Copy)]
+pub(super) enum Expected<'a> {
+    Job(&'a JobId),
+    Search(SearchMode, SearchLimit),
+}
+
+/// Rebuilds a reply from validated peer fields.
 pub(super) fn decode(
     body: &[u8],
     http_ok: bool,
-    id: Option<&JobId>,
+    expected: Expected<'_>,
     token: &str,
 ) -> Option<(bool, Value)> {
     let envelope: Envelope = object(body)?;
@@ -139,10 +122,17 @@ pub(super) fn decode(
     } else {
         return None;
     };
-    let value = match (success, id) {
-        (true, Some(id)) => receipt(object(payload)?, id, token)?,
-        (true, None) => search(object(payload)?, token)?,
-        (false, _) => failure(object(payload)?, id, token)?,
+    let value = match (success, expected) {
+        (true, Expected::Job(id)) => receipt(object(payload)?, id, token)?,
+        (true, Expected::Search(mode, limit)) => search(object(payload)?, mode, limit, token)?,
+        (false, Expected::Job(id)) => failure(object(payload)?, Some(id), token)?,
+        (false, Expected::Search(..)) => {
+            let error = failure(object(payload)?, None, token)?;
+            if echoes_token(&error, token) {
+                return None;
+            }
+            error
+        }
     };
     Some((success, value))
 }
@@ -206,46 +196,68 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
     .then(|| wire::receipt(&job))
 }
 
-fn search(reply: SearchReply, token: &str) -> Option<Value> {
+fn search(
+    reply: search_wire::Reply,
+    mode: SearchMode,
+    limit: SearchLimit,
+    token: &str,
+) -> Option<Value> {
     if reply.schema_version != 1
-        || reply.mode != "lexical"
-        || reply.vault.contains(token)
-        || reply.hits.len() > SearchLimit::default().get()
+        || reply.mode != mode.as_str()
+        || reply.hits.len().checked_add(reply.omitted_hits)? > limit.get()
+    {
+        return None;
+    }
+    VaultName::new(reply.vault.clone())?;
+    if let Some(degraded) = &reply.degraded
+        && (mode != SearchMode::Hybrid
+            || degraded.code != ErrorCode::SemanticSearchUnavailable.as_str()
+            || !identifier(&degraded.cause)
+            || Retryability::parse(&degraded.retryability).is_none())
     {
         return None;
     }
     let mut keys = BTreeSet::new();
-    let hits = reply
-        .hits
-        .into_iter()
-        .map(|hit| {
-            if hit.source.key.contains(token)
-                || hit.source.sha256.contains(token)
-                || hit.excerpt.is_empty()
-                || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
-                || hit
-                    .heading
-                    .as_ref()
-                    .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
-                || hit.match_methods != ["lexical"]
-            {
-                return None;
+    for hit in &reply.hits {
+        let lexical_only = mode == SearchMode::Lexical || reply.degraded.is_some();
+        let mut matched = (false, false);
+        for method in &hit.match_methods {
+            match MatchMethod::parse(method)? {
+                MatchMethod::Lexical if mode != SearchMode::Semantic && !matched.0 => {
+                    matched.0 = true;
+                }
+                MatchMethod::Semantic if !lexical_only && !matched.1 => matched.1 = true,
+                _ => return None,
             }
-            let key = SourceKey::new(hit.source.key)?;
-            let encoded = wire::lexical_hit(
-                &key,
-                ContentHash::parse(&hit.source.sha256)?,
-                hit.heading.as_deref(),
-                hit.position,
-                &hit.excerpt,
-            );
-            keys.insert((key, hit.position)).then_some(encoded)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(wire::search(
-        &VaultName::new(reply.vault)?,
-        hits.into_iter(),
-    ))
+        }
+        if matched == (false, false)
+            || hit.recorded_at_unix_ms < 0
+            || hit.excerpt.is_empty()
+            || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
+            || hit
+                .heading
+                .as_ref()
+                .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
+            || !keys.insert((&hit.source.key, hit.position))
+        {
+            return None;
+        }
+        SourceKey::new(hit.source.key.clone())?;
+        ContentHash::parse(&hit.source.sha256)?;
+        SourceType::parse(&hit.source.kind)?;
+    }
+    let encoded = serde_json::to_value(reply).ok()?;
+    (!echoes_token(&encoded, token)).then_some(encoded)
+}
+
+fn echoes_token(value: &Value, token: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(token),
+        Value::Number(number) => number.to_string() == token,
+        Value::Array(values) => values.iter().any(|value| echoes_token(value, token)),
+        Value::Object(fields) => fields.values().any(|value| echoes_token(value, token)),
+        _ => false,
+    }
 }
 
 fn failure(
