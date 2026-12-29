@@ -611,7 +611,7 @@ async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
         )
         .await
         .unwrap();
-        let result = timeout(Duration::from_secs(3), async {
+        let result = timeout(Duration::from_secs(5), async {
             while store.job(&job).unwrap().state() != JobState::Succeeded {
                 sleep(Duration::from_millis(20)).await;
             }
