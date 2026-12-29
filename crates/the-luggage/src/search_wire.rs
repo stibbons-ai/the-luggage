@@ -158,22 +158,22 @@ pub(crate) fn render(
     budget: SearchBudget,
     embedder: &dyn Embedder,
     deadline: Instant,
-) -> Result<(Value, Option<DomainError>), DomainError> {
+) -> Result<Value, DomainError> {
     let total = outcome.hits.len();
     let mut reply = json!({
         "schema_version": 1, "vault": outcome.vault.as_str(), "mode": outcome.mode.as_str(),
         "degraded": outcome.degraded.as_ref().map(|error| json!({
             "code": error.code.as_str(), "cause": error.cause, "retryability": error.retryability.as_str(),
         })),
-        "hits": [], "omitted_hits": total,
+        "hits": [], "omitted_hits": 0,
     });
     let fits = |reply: &Value| -> Result<bool, DomainError> {
+        check_deadline(deadline)?;
         // The MCP SDK uses this same compact JSON for its text copy of the object.
         let text = reply.to_string();
         if text.len() > luggage_ollama::MAX_TOKENIZER_INPUT_BYTES {
             return Ok(false);
         }
-        check_deadline(deadline)?;
         let tokens = embedder.count_tokens(&text).map_err(|error| {
             let mut error = DomainError::from(error);
             error.operation = "search";
@@ -182,7 +182,7 @@ pub(crate) fn render(
         check_deadline(deadline)?;
         Ok(tokens <= budget.get())
     };
-    for (index, hit) in outcome.hits.into_iter().enumerate() {
+    for hit in outcome.hits {
         let methods: Vec<_> = hit
             .match_methods
             .into_iter()
@@ -193,24 +193,43 @@ pub(crate) fn render(
             "recorded_at_unix_ms": hit.recorded_at_unix_ms, "heading": hit.heading,
             "position": hit.position, "excerpt": hit.excerpt, "match_methods": methods,
         }));
-        reply["omitted_hits"] = json!(total - index - 1);
-        if !fits(&reply)? {
-            hits(&mut reply).pop();
-            reply["omitted_hits"] = json!(total - index);
-            break;
+    }
+    if fits(&reply)? {
+        return Ok(reply);
+    }
+
+    // Move the untested tail aside without rebuilding hits. Only return a counted prefix.
+    let mut tail = Vec::with_capacity(total);
+    let mut probe = |n| {
+        let prefix = hits(&mut reply);
+        while prefix.len() > n {
+            tail.push(prefix.pop().unwrap());
+        }
+        while prefix.len() < n {
+            prefix.push(tail.pop().unwrap());
+        }
+        reply["omitted_hits"] = json!(total - n);
+        fits(&reply)
+    };
+    if total == 0 || !probe(0)? {
+        return Err(wire::failure(
+            ErrorCode::Internal,
+            "search",
+            "search_envelope_exceeds_budget",
+        ));
+    }
+    let (mut low, mut high) = (0, total);
+    while high - low > 1 {
+        let mid = low.midpoint(high);
+        if probe(mid)? {
+            low = mid;
+        } else {
+            high = mid;
         }
     }
-    while !fits(&reply)? {
-        if hits(&mut reply).pop().is_none() {
-            return Err(wire::failure(
-                ErrorCode::Internal,
-                "search",
-                "search_envelope_exceeds_budget",
-            ));
-        }
-        reply["omitted_hits"] = json!(total - hits(&mut reply).len());
-    }
-    Ok((reply, outcome.degraded))
+    hits(&mut reply).truncate(low);
+    reply["omitted_hits"] = json!(total - low);
+    Ok(reply)
 }
 
 fn hits(reply: &mut Value) -> &mut Vec<Value> {
@@ -279,7 +298,7 @@ mod tests {
 
     #[test]
     fn oversized_candidates_stop_before_the_tokenizer_guard() {
-        let (reply, _) = render(
+        let reply = render(
             long_reply(),
             SearchBudget::default(),
             &Counter(Ok(1)),
@@ -293,8 +312,10 @@ mod tests {
 
     #[test]
     fn counter_errors_never_return_an_uncounted_reply() {
+        let mut reply = long_reply();
+        reply.hits.clear();
         let error = render(
-            long_reply(),
+            reply,
             SearchBudget::default(),
             &Counter(Err(EmbedError::Tokenizer)),
             Instant::now() + Duration::from_secs(2),
@@ -304,5 +325,72 @@ mod tests {
             (error.operation, error.cause),
             ("search", "embedding_tokenizer")
         );
+    }
+
+    #[test]
+    fn empty_envelope_must_fit_the_budget() {
+        let mut reply = long_reply();
+        reply.hits.clear();
+        assert_eq!(
+            render(
+                reply,
+                SearchBudget::new(512).unwrap(),
+                &Counter(Ok(513)),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err()
+            .cause,
+            "search_envelope_exceeds_budget"
+        );
+    }
+
+    #[test]
+    fn nonmonotone_counts_return_a_counted_prefix_in_at_most_eight_calls() {
+        use std::cell::RefCell;
+
+        struct Script(RefCell<Vec<String>>);
+        impl Embedder for Script {
+            fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+                self.0.borrow_mut().push(input.into());
+                let json: Value = serde_json::from_str(input).unwrap();
+                Ok(cost(json["hits"].as_array().unwrap().len()))
+            }
+            fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+                unreachable!()
+            }
+            fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+                unreachable!()
+            }
+        }
+
+        fn cost(n: usize) -> usize {
+            if n < 37 && n != 1 || n == 43 {
+                512
+            } else {
+                513
+            }
+        }
+
+        let mut outcome = long_reply();
+        for hit in &mut outcome.hits {
+            hit.key = SourceKey::new("source".into()).unwrap();
+            hit.heading = None;
+            hit.excerpt = "text".into();
+        }
+        let counter = Script(RefCell::default());
+        let reply = render(
+            outcome,
+            SearchBudget::new(512).unwrap(),
+            &counter,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let n = reply["hits"].as_array().unwrap().len();
+        assert!(n > 1, "stopped at the first unfit prefix");
+        assert!(cost(n) <= 512);
+        assert_eq!(reply["omitted_hits"], 50 - n);
+        let counted = counter.0.into_inner();
+        assert!(counted.contains(&reply.to_string()));
+        assert!(counted.len() <= 8);
     }
 }

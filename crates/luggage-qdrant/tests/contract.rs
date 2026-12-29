@@ -34,6 +34,7 @@ fn search_without_collection_never_writes_or_dials_after_deadline() {
         vector: &[1., 0.],
         revision_hashes: &hashes,
         source: None,
+        exact: false,
         excluded_memories: &[],
         excluded_points: &[],
     };
@@ -86,6 +87,8 @@ fn search_deadline_bounds_a_stalled_query_response() {
                     request.line.trim_end(),
                     format!("POST /collections/luggage-{vault}/points/query HTTP/1.1")
                 );
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["params"]["exact"], true);
                 assert!(matches!(
                     stalled.recv_timeout(Duration::from_secs(2)),
                     Err(mpsc::RecvTimeoutError::Disconnected)
@@ -97,6 +100,7 @@ fn search_deadline_bounds_a_stalled_query_response() {
                 vector: &[1., 0.],
                 revision_hashes: &[ContentHash::new([2; 32])],
                 source: None,
+                exact: true,
                 excluded_memories: &[],
                 excluded_points: &[],
             },
@@ -176,6 +180,7 @@ fn real_qdrant_contract() {
         vector,
         revision_hashes: &hashes,
         source: None,
+        exact: false,
         excluded_memories: &[],
         excluded_points: &[],
     };

@@ -41,7 +41,7 @@ enum Fault {
     ExtractionHold,
     ExtractionCommitted,
     SearchHold,
-    SearchInterrupts(std::sync::atomic::AtomicUsize),
+    ExpiredSearches(std::sync::atomic::AtomicUsize),
     EngineDiagnostic,
     Startup,
     Reconcile,
@@ -233,7 +233,7 @@ impl SearchStore for FaultStore {
             hold("test_search_entered");
         }
         let deadline = match &self.1 {
-            Fault::SearchInterrupts(remaining)
+            Fault::ExpiredSearches(remaining)
                 if remaining
                     .try_update(
                         std::sync::atomic::Ordering::Relaxed,

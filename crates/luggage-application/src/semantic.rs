@@ -61,6 +61,8 @@ pub struct VectorSearch<'a> {
     pub vector: &'a [f32],
     pub revision_hashes: &'a [ContentHash],
     pub source: Option<&'a SourceKey>,
+    /// Confirm exhaustion without relying on approximate neighbor recall.
+    pub exact: bool,
     /// Exclude every chunk sharing the source key, hash and memory position.
     pub excluded_memories: &'a [PointPayload],
     pub excluded_points: &'a [PointId],

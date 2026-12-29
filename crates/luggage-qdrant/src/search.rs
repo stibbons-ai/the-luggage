@@ -65,6 +65,7 @@ impl Qdrant {
         }
         let mut request = json!({
             "query":query.vector,
+            "params":{"exact":query.exact},
             "filter":{},
             "limit":VectorSearch::PAGE_SIZE,
             "with_payload":["source_key","revision_hash","position","start","end"],

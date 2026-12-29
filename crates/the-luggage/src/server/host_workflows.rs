@@ -326,8 +326,8 @@ fn ready(host: &Host, job: &Value) -> Value {
 }
 
 #[test]
-fn interrupted_search_agrees_over_mcp_and_cli_and_releases_connection() {
-    const CASE: &str = "server::host_tests::workflows::interrupted_search_agrees_over_mcp_and_cli_and_releases_connection";
+fn expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable() {
+    const CASE: &str = "server::host_tests::workflows::expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable";
     const CLI_CONFIG: &str = "LUGGAGE_HOST_TEST_CLI_CONFIG";
     const QUERY: &str = "private-needle";
 
@@ -349,7 +349,7 @@ fn interrupted_search_agrees_over_mcp_and_cli_and_releases_connection() {
     let Some(mut host) = Host::start(
         CASE,
         &dir.path().join("vault"),
-        Fault::SearchInterrupts(2.into()),
+        Fault::ExpiredSearches(2.into()),
     ) else {
         return;
     };
@@ -409,7 +409,7 @@ fn interrupted_search_agrees_over_mcp_and_cli_and_releases_connection() {
         for (key, value) in mcp["error"].as_object().unwrap() {
             assert_eq!(fields[key], *value, "{fields}");
         }
-        assert_eq!(fields["diagnostic_code"], rusqlite::ffi::SQLITE_INTERRUPT);
+        assert!(fields.get("diagnostic_code").is_none(), "{fields}");
     }
     assert_eq!(correlations.len(), 2, "{:?}", host.seen);
     assert!(

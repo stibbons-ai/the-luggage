@@ -7,7 +7,7 @@ use luggage_domain::{
     ContentHash, MatchMethod, MemoryId, SearchFilters, SearchHit, SearchLimit, SearchQuery,
     SourceKey, SourceType, VaultName,
 };
-use rusqlite::{Transaction, named_params, params};
+use rusqlite::{DatabaseName, Transaction, named_params, params};
 
 use crate::{SqliteStore, failure};
 
@@ -53,6 +53,9 @@ impl SqliteStore {
             .search
             .lock()
             .map_err(|_| StoreError::search(StoreFailure::Other))?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::search(StoreFailure::Deadline));
+        }
         let tx = db.transaction().map_err(search_error)?;
         // SQLite checks between VM operations, not within one FTS5 step.
         tx.progress_handler(64, Some(move || Instant::now() >= deadline));
@@ -143,7 +146,7 @@ impl SearchStore for SqliteStore {
         }
         self.search_snapshot(deadline, |tx| {
             let mut statement = tx.prepare_cached(&format!(
-                "SELECT m.id, m.body FROM sources s
+                "SELECT m.id FROM sources s
                  JOIN revisions r ON r.id=s.active_revision_id AND r.source_id=s.id
                  JOIN memories m ON m.revision_id=r.id AND m.position=:position
                  WHERE s.key=:key AND r.hash=:hash AND r.lexical='ready' AND {FILTERS}",
@@ -155,12 +158,24 @@ impl SearchStore for SqliteStore {
                     ":position": position, ":key": payload.key.as_str(), ":hash": payload.hash.as_bytes(),
                 )).map_err(search_error)?;
                 let Some(row) = rows.next().map_err(search_error)? else { return Ok(None); };
-                let body = row.get_ref(1).and_then(|value| Ok(value.as_bytes()?)).map_err(|_| corrupt())?;
-                let boundary = |at| at == body.len() || body.get(at).is_some_and(|byte| byte & 0xc0 != 0x80);
-                if payload.start >= payload.end || !boundary(payload.start) || !boundary(payload.end) {
+                if payload.start >= payload.end {
                     return Ok(None);
                 }
-                Ok(Some(MemoryId::new(row.get(0).map_err(|_| corrupt())?).ok_or_else(corrupt)?))
+                let id = MemoryId::new(row.get(0).map_err(|_| corrupt())?).ok_or_else(corrupt)?;
+                let body = tx
+                    .blob_open(DatabaseName::Main, "memories", "body", id.get(), true)
+                    .map_err(search_error)?;
+                if payload.end > body.len() {
+                    return Ok(None);
+                }
+                let boundary = |at| -> Result<bool, StoreError> {
+                    let mut byte = [0];
+                    if at < body.len() {
+                        body.read_at_exact(&mut byte, at).map_err(search_error)?;
+                    }
+                    Ok(byte[0] & 0xc0 != 0x80)
+                };
+                Ok((boundary(payload.start)? && boundary(payload.end)?).then_some(id))
             }).collect()
         })
     }
@@ -270,4 +285,62 @@ fn lexical_expression(tx: &Transaction<'_>, query: &SearchQuery) -> Result<Strin
         expression.push('"');
     }
     Ok(expression)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn expired_search_waiter_does_not_enter_the_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = luggage_domain::EmbeddingModel::new(
+            "model",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            2,
+            "",
+            "",
+        )
+        .unwrap();
+        let (store, _) = SqliteStore::open(
+            &dir.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+            model,
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let held = store.search.lock().unwrap();
+            let (entered, waiting) = mpsc::channel();
+            let store = &store;
+            let waiter = scope.spawn(move || {
+                let deadline = Instant::now();
+                entered.send(()).unwrap();
+                let result = store
+                    .search_snapshot::<()>(deadline, |_| panic!("expired waiter entered SQLite"));
+                assert_eq!(
+                    luggage_domain::DomainError::from(result.unwrap_err()).cause,
+                    "operation_deadline"
+                );
+            });
+            waiting.recv().unwrap();
+            drop(held);
+            waiter.join().unwrap();
+        });
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        let interrupted = store.search_snapshot(deadline(), |tx| {
+            tx.progress_handler(1, Some(|| true));
+            tx.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                .map_err(search_error)
+        });
+        let error = luggage_domain::DomainError::from(interrupted.unwrap_err());
+        assert_eq!(error.cause, "operation_deadline");
+        assert_eq!(error.diagnostic_code, Some(rusqlite::ffi::SQLITE_INTERRUPT));
+        assert!(
+            store
+                .semantic_scope(&SearchFilters::default(), deadline())
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

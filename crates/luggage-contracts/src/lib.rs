@@ -107,20 +107,23 @@ pub fn vector_store_contract(
 pub fn vector_search_contract(store: &dyn VectorStore) {
     let source = SourceKey::new("\"\\\\".repeat(341) + "\"").unwrap();
     let hash = ContentHash::new([2; 32]);
-    let query = |excluded_memories, excluded_points| VectorSearch {
+    let query = |excluded_memories, excluded_points, exact| VectorSearch {
         vector: &[1., 0.],
         revision_hashes: std::slice::from_ref(&hash),
         source: Some(&source),
+        exact,
         excluded_memories,
         excluded_points,
     };
     let deadline = || Instant::now() + Duration::from_secs(5);
     assert_eq!(
-        store.search(query(&[], &[]), Instant::now()).unwrap_err(),
+        store
+            .search(query(&[], &[], false), Instant::now())
+            .unwrap_err(),
         VectorError::Timeout
     );
     assert_eq!(
-        store.search(query(&[], &[]), deadline()).unwrap_err(),
+        store.search(query(&[], &[], true), deadline()).unwrap_err(),
         VectorError::CollectionMissing
     );
     assert_eq!(store.missing(&[]).unwrap().losses, 1);
@@ -156,25 +159,32 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         store.upsert(batch).unwrap();
     }
 
-    let first = store.search(query(&[], &[]), deadline()).unwrap();
+    let first = store.search(query(&[], &[], false), deadline()).unwrap();
     assert_eq!(first.len(), 64);
     assert!(first.iter().all(|hit| {
         let payload = hit.payload.as_ref().unwrap();
         payload.key == source && payload.hash == hash && payload.position == 0
     }));
     let excluded = std::slice::from_ref(first[0].payload.as_ref().unwrap());
-    let second = store.search(query(excluded, &[]), deadline()).unwrap();
-    assert_eq!(
-        second.iter().map(|hit| hit.id).collect::<Vec<_>>(),
-        [points[211].id, points[210].id]
-    );
-    let third = store
-        .search(query(excluded, &[second[0].id]), deadline())
-        .unwrap();
-    assert_eq!(
-        third.iter().map(|hit| hit.id).collect::<Vec<_>>(),
-        [points[210].id]
-    );
+    for exact in [false, true] {
+        let second = store
+            .search(query(excluded, &[], exact), deadline())
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            [points[211].id, points[210].id]
+        );
+        let third = store
+            .search(
+                query(excluded, std::slice::from_ref(&points[211].id), exact),
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(
+            third.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            [points[210].id]
+        );
+    }
 }
 
 fn point_id() -> PointId {

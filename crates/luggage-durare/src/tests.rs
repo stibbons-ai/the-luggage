@@ -1271,6 +1271,7 @@ async fn seeded_recovery(
             SearchLimit::default(),
             SearchStrategy::Lexical,
             std::time::Instant::now() + Duration::from_secs(3),
+            &|_| unreachable!("lexical search cannot degrade"),
         )
         .unwrap();
     assert_eq!(found.hits.len(), 1);
@@ -1391,6 +1392,7 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
             SearchLimit::default(),
             SearchStrategy::Lexical,
             std::time::Instant::now() + Duration::from_secs(3),
+            &|_| unreachable!("lexical search cannot degrade"),
         )
         .unwrap();
     assert_eq!(found.hits.len(), 1);

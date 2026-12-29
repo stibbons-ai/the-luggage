@@ -108,6 +108,7 @@ impl<'a> Search<'a> {
         limit: SearchLimit,
         strategy: SearchStrategy<'_>,
         deadline: Instant,
+        on_degraded: &dyn Fn(&DomainError),
     ) -> Result<SearchOutcome, DomainError> {
         let (mode, semantic) = match strategy {
             SearchStrategy::Lexical => (SearchMode::Lexical, None),
@@ -126,6 +127,7 @@ impl<'a> Search<'a> {
             Ok(candidates) => (candidates.unwrap_or_default(), None),
             Err(SemanticFailure::Vault(error)) => return Err(error.into()),
             Err(SemanticFailure::Peer(error)) if mode == SearchMode::Hybrid => {
+                on_degraded(&error);
                 (Vec::new(), Some(error))
             }
             Err(SemanticFailure::Peer(error)) => return Err(error),
@@ -183,6 +185,7 @@ impl<'a> Search<'a> {
         let mut seen = HashSet::new();
         let mut excluded_memories = Vec::new();
         let mut excluded_points = Vec::new();
+        let mut exact = false;
         loop {
             if Instant::now() >= peer_deadline {
                 return Err(vector_failure(VectorError::Timeout));
@@ -194,6 +197,7 @@ impl<'a> Search<'a> {
                         vector: &vector,
                         revision_hashes: &scope,
                         source: filters.source(),
+                        exact,
                         excluded_memories: &excluded_memories,
                         excluded_points: &excluded_points,
                     },
@@ -226,9 +230,11 @@ impl<'a> Search<'a> {
                 }
             }
             if len < VectorSearch::PAGE_SIZE {
-                return Ok(candidates);
-            }
-            if exclusions_before == excluded_memories.len() + excluded_points.len() {
+                if exact {
+                    return Ok(candidates);
+                }
+                exact = true;
+            } else if exclusions_before == excluded_memories.len() + excluded_points.len() {
                 return Err(vector_failure(VectorError::ReplyInvalid));
             }
         }

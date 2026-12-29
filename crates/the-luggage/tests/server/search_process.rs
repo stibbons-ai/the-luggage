@@ -26,8 +26,12 @@ fn search_reply(server: &Server, mode: &str) -> Value {
 
 fn expect_degraded(reply: &Value, cause: &str) -> Value {
     assert_eq!(reply["mode"], "hybrid", "{reply}");
-    assert_eq!(reply["hits"].as_array().unwrap().len(), 1);
-    assert_eq!(reply["hits"][0]["match_methods"], json!(["lexical"]));
+    let hits = reply["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter()
+            .all(|hit| hit["match_methods"] == json!(["lexical"]))
+    );
     assert_eq!(
         reply["degraded"],
         json!({"code":"semantic_search_unavailable","cause":cause,"retryability":"retryable"})
@@ -173,44 +177,286 @@ fn search_names_each_peer_failure_and_does_not_create_the_collection() {
     ] {
         fixture.set_peers(embedding_url, vector_url);
         let mut server = fixture.start();
-        let replies: Vec<_> = requests(&server, &["hybrid", "semantic"])
+        let cli = Cli::new(&fixture, &server);
+        let calls = requests(&server, &["hybrid", "semantic"])
             .into_iter()
             .map(launch)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|call| {
-                let (reply, elapsed) = call.join().unwrap();
-                let reply = reply.unwrap();
-                assert!(elapsed < Duration::from_secs(10), "{reply}");
-                reply["result"]["structuredContent"].clone()
-            })
-            .collect();
+            .collect::<Vec<_>>();
+        let replies = thread::scope(|scope| {
+            let cli = &cli;
+            let cli_calls = ["hybrid", "semantic"].map(|mode| {
+                scope.spawn(move || {
+                    cli.search(
+                        SEARCH_QUERY,
+                        &["--mode", mode, "--source", "private-note", "--json"],
+                    )
+                })
+            });
+            let replies = calls
+                .into_iter()
+                .map(|call| {
+                    let (reply, elapsed) = call.join().unwrap();
+                    let reply = reply.unwrap();
+                    assert!(elapsed < Duration::from_secs(10), "{reply}");
+                    reply["result"]["structuredContent"].clone()
+                })
+                .collect::<Vec<_>>();
+            for (index, call) in cli_calls.into_iter().enumerate() {
+                let output = call.join().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(index as i32),
+                    "{cause}: {output:?}"
+                );
+                assert!(output.stderr.is_empty());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                    replies[index]
+                );
+            }
+            replies
+        });
         let expected = expect_degraded(&replies[0], cause);
         assert_eq!(replies[1]["error"], expected);
-        let mut events = vec![expected.clone(), expected.clone()];
+        let mut events = vec![expected.clone(); 4];
         if cause == "vector_collection_missing" {
-            let cli = Cli::new(&fixture, &server);
-            let semantic = cli.search(
-                SEARCH_QUERY,
-                &["--mode", "semantic", "--source", "private-note", "--json"],
-            );
-            assert_eq!(semantic.status.code(), Some(1));
-            assert_eq!(
-                serde_json::from_slice::<Value>(&semantic.stdout).unwrap(),
-                replies[1]
-            );
             let hybrid = cli.search(SEARCH_QUERY, &["--source", "private-note"]);
             assert!(hybrid.status.success());
             let text = String::from_utf8(hybrid.stdout).unwrap();
             assert!(text.contains("Degraded:") && text.contains(cause), "{text}");
-            println!("degraded example: {}", replies[0]);
-            events.extend([expected.clone(), expected]);
+            events.push(expected);
         }
         server.terminate();
         assert_attributed(&server.seen, &events);
     }
-    assert_eq!(consumed.try_iter().count(), 2);
-    assert_eq!(methods.try_iter().collect::<Vec<_>>(), vec![Method::GET; 4]);
+    assert_eq!(consumed.try_iter().count(), 4);
+    assert_eq!(methods.try_iter().collect::<Vec<_>>(), vec![Method::GET; 5]);
+}
+
+#[test]
+fn search_peer_reply_failures_keep_their_cause_on_mcp_and_cli() {
+    use axum::http::Uri;
+
+    let (fixture, embeddings, vectors) = local_pair();
+    let (_ollama, _) = ollama(embeddings, None);
+    let _qdrant = qdrant(vectors, Arc::new(Points::default()));
+    let mut server = fixture.start();
+    succeeded(
+        &server,
+        &submit(&server, "seed", &[("private-note", SEARCH_QUERY)]),
+    );
+    server.terminate();
+
+    let embeddings = bind("127.0.0.1:0");
+    let vectors = bind("127.0.0.1:0");
+    fixture.set_peers(&origin(&embeddings), &origin(&vectors));
+    let model = luggage_ollama::model();
+    let tag = json!({"name":model.name(),"digest":model.digest()});
+    let tags = json!({"models":[tag]});
+    let embedding = json!({"embeddings":[vector()]});
+    let collection = |size, distance| {
+        json!({"status":"ok","result":{"config":{"params":{
+            "vectors":{"size":size,"distance":distance}
+        }}}})
+    };
+    let config = collection(model.dimensions(), "Cosine");
+    type Fault = (&'static str, StatusCode, String);
+    let fault = Arc::new(Mutex::new(None::<Fault>));
+    let router = |defaults: Vec<(&'static str, Value)>| {
+        let fault = fault.clone();
+        Router::new().fallback(move |method: Method, uri: Uri| {
+            let fault = fault.clone();
+            let defaults = defaults.clone();
+            async move {
+                let route = if uri.path().starts_with("/api/") {
+                    uri.path()
+                } else if method == Method::GET {
+                    "collection"
+                } else {
+                    assert!(uri.path().ends_with("/points/query"), "{uri}");
+                    "query"
+                };
+                if let Some((_, status, body)) = fault
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(at, ..)| *at == route)
+                {
+                    return (*status, body.clone());
+                }
+                (
+                    StatusCode::OK,
+                    defaults
+                        .iter()
+                        .find(|(at, _)| *at == route)
+                        .unwrap()
+                        .1
+                        .to_string(),
+                )
+            }
+        })
+    };
+    let _embeddings = Peer::serve(
+        embeddings,
+        router(vec![("/api/tags", tags), ("/api/embed", embedding.clone())]),
+    );
+    let _vectors = Peer::serve(vectors, router(vec![("collection", config)]));
+    let mut server = fixture.start();
+    let cli = Cli::new(&fixture, &server);
+    let mut events = Vec::new();
+    let ok = StatusCode::OK;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let invalid_point = json!({"id":"private-invalid-id"});
+    let valid_point = json!({"id":"00000000-0000-4000-8000-000000000001"});
+    let page = |points: Vec<Value>| json!({"status":"ok","result":{"points":points}});
+    let marker = || "private-peer-body".to_owned();
+    for (route, status, body, cause) in [
+        (
+            "/api/tags",
+            ok,
+            json!({"models":[]}).to_string(),
+            "embedding_model_missing",
+        ),
+        (
+            "/api/tags",
+            ok,
+            json!({"models":[tag, tag]}).to_string(),
+            "embedding_reply_invalid",
+        ),
+        (
+            "/api/tags",
+            ok,
+            json!({"models":[{"name":model.name(),"digest":"private-digest"}]}).to_string(),
+            "embedding_digest_mismatch",
+        ),
+        (
+            "/api/embed",
+            ok,
+            json!({"embeddings":[]}).to_string(),
+            "embedding_vector_count",
+        ),
+        (
+            "/api/embed",
+            ok,
+            json!({"embeddings":[[0.0]]}).to_string(),
+            "embedding_vector_dimensions",
+        ),
+        (
+            "/api/embed",
+            ok,
+            format!(
+                r#"{{"embeddings":[[1e100,{}]]}}"#,
+                vec!["0"; model.dimensions() as usize - 1].join(",")
+            ),
+            "embedding_vector_non_finite",
+        ),
+        ("/api/embed", unavailable, marker(), "embedding_http"),
+        (
+            "/api/embed",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            marker(),
+            "embedding_context_limit",
+        ),
+        (
+            "/api/embed",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            marker(),
+            "embedding_input_refused",
+        ),
+        (
+            "/api/embed",
+            ok,
+            r#"{"embeddings":[["#.into(),
+            "embedding_reply_truncated",
+        ),
+        (
+            "/api/embed",
+            ok,
+            marker().repeat(100_000),
+            "embedding_reply_too_large",
+        ),
+        (
+            "collection",
+            ok,
+            collection(2, "Cosine").to_string(),
+            "vector_collection_mismatch",
+        ),
+        (
+            "collection",
+            ok,
+            collection(model.dimensions(), "Euclid").to_string(),
+            "vector_collection_mismatch",
+        ),
+        (
+            "query",
+            StatusCode::NOT_FOUND,
+            marker(),
+            "vector_collection_missing",
+        ),
+        (
+            "query",
+            StatusCode::GATEWAY_TIMEOUT,
+            marker(),
+            "vector_timeout",
+        ),
+        ("query", unavailable, marker(), "vector_http"),
+        ("query", ok, marker(), "vector_reply_invalid"),
+        (
+            "query",
+            ok,
+            r#"{"status":"ok","result":{"points":["#.into(),
+            "vector_reply_truncated",
+        ),
+        (
+            "query",
+            ok,
+            marker().repeat(20_000),
+            "vector_reply_too_large",
+        ),
+        (
+            "query",
+            ok,
+            page(vec![valid_point; 65]).to_string(),
+            "vector_reply_invalid",
+        ),
+        (
+            "query",
+            ok,
+            page(vec![invalid_point]).to_string(),
+            "vector_reply_invalid",
+        ),
+    ] {
+        *fault.lock().unwrap() = Some((route, status, body));
+        let hybrid = search_reply(&server, "hybrid");
+        let expected = expect_degraded(&hybrid, cause);
+        let semantic = search_reply(&server, "semantic");
+        assert_eq!(semantic["error"], expected, "{route} {cause}");
+        assert!(!hybrid.to_string().contains("private-peer-body"));
+        assert!(!semantic.to_string().contains("private-"));
+        if !events.contains(&expected) {
+            for (mode, reply, status) in [("hybrid", hybrid, 0), ("semantic", semantic, 1)] {
+                let output = cli.search(
+                    SEARCH_QUERY,
+                    &["--mode", mode, "--source", "private-note", "--json"],
+                );
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{cause} {mode}: {output:?}"
+                );
+                assert!(output.stderr.is_empty());
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                    reply,
+                    "{cause} {mode}"
+                );
+                events.push(expected.clone());
+            }
+        }
+        events.extend([expected.clone(), expected]);
+    }
+    server.terminate();
+    assert_attributed(&server.seen, &events);
 }
 
 #[test]
@@ -261,11 +507,13 @@ fn eight_stalled_hybrid_calls_leave_other_operations_live_and_restart_cleanly() 
     let (_ollama, _) = ollama(embeddings, None);
     let _qdrant = qdrant(vectors, Arc::new(Points::default()));
     let mut server = fixture.start();
-    let job = submit(
-        &server,
-        "seed",
-        &[("private-note", "private-needle private-content")],
+    let section = format!(
+        "# {}\n\n{}{SEARCH_QUERY} {}\n\n",
+        "a ".repeat(110),
+        "padding ".repeat(55),
+        "needle text ".repeat(42)
     );
+    let job = submit(&server, "seed", &[("private-note", &section.repeat(50))]);
     succeeded(&server, &job);
     server.terminate();
 
@@ -274,12 +522,36 @@ fn eight_stalled_hybrid_calls_leave_other_operations_live_and_restart_cleanly() 
     let (entered, observed) = mpsc::channel();
     let (_stalled, _) = ollama(embeddings, Some(entered));
     let mut server = fixture.start();
-    let launch_eight = |server: &Server| {
-        requests(server, &["hybrid"; 8])
-            .into_iter()
-            .map(launch)
-            .collect::<Vec<_>>()
+    let launch_full = |server: &Server| {
+        launch(server.request(reqwest::Method::POST, "/mcp").json(&tool_request(
+        "luggage_search",
+        json!({"query":SEARCH_QUERY,"mode":"hybrid","source":"private-note","limit":50,"max_tokens":16384}),
+    )))
     };
+    let launch_eight = |server: &Server| (0..8).map(|_| launch_full(server)).collect::<Vec<_>>();
+    let full_result = |reply, elapsed: Duration, group| {
+        let reply: Value = reply;
+        let content = &reply["result"]["structuredContent"];
+        assert_eq!(
+            content["hits"].as_array().map(Vec::len),
+            Some(50),
+            "{content}"
+        );
+        assert_eq!(content["omitted_hits"], 0);
+        eprintln!(
+            "cold {group}: {:.1} ms after peer deadline",
+            (elapsed.as_secs_f64() - 9.) * 1000.
+        );
+        assert!(elapsed < Duration::from_secs(10), "{content}");
+        expect_degraded(content, "embedding_timeout")
+    };
+    let solo = launch_full(&server);
+    observed.recv_timeout(WAIT).unwrap();
+    let (reply, elapsed) = solo.join().unwrap();
+    let expected = full_result(reply.unwrap(), elapsed, "solo");
+    server.terminate();
+    assert_attributed(&server.seen, &[expected]);
+    let mut server = fixture.start();
     let reached = || {
         let limit = Instant::now() + WAIT;
         let mut queries = 0;
@@ -293,13 +565,25 @@ fn eight_stalled_hybrid_calls_leave_other_operations_live_and_restart_cleanly() 
 
     let calls = launch_eight(&server);
     reached();
+    let mut expected = Vec::new();
+    for call in calls {
+        let (reply, elapsed) = call.join().unwrap();
+        expected.push(full_result(reply.unwrap(), elapsed, "eight"));
+    }
+    for _ in 0..8 {
+        server.wait_for_cause("embedding_timeout");
+    }
+
+    // During this wave, unrelated work can progress and grace expires before the search peers return.
+    let calls = launch_eight(&server);
+    reached();
     let start = Instant::now();
     assert_eq!(
         search_reply(&server, "lexical")["hits"]
             .as_array()
             .unwrap()
             .len(),
-        1
+        10
     );
     assert_eq!(status(&server, &job)["state"], "succeeded");
     let extra = submit(
@@ -312,22 +596,6 @@ fn eight_stalled_hybrid_calls_leave_other_operations_live_and_restart_cleanly() 
         "unrelated requests waited for the peers"
     );
     assert_eq!(server.ready(&extra)["lexical"], "ready");
-    let mut expected = Vec::new();
-    for call in calls {
-        let (reply, elapsed) = call.join().unwrap();
-        let reply = reply.unwrap();
-        expected.push(expect_degraded(
-            &reply["result"]["structuredContent"],
-            "embedding_timeout",
-        ));
-        assert!(elapsed < Duration::from_secs(10), "{reply}");
-    }
-    for _ in 0..8 {
-        server.wait_for_cause("embedding_timeout");
-    }
-    // During this wave grace expires before any search peer returns.
-    let calls = launch_eight(&server);
-    reached();
     let start = Instant::now();
     server.terminate();
     assert!(start.elapsed() < Duration::from_secs(6));

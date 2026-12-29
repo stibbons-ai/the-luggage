@@ -83,13 +83,16 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
         chunk(source.clone(), 7, 0, 3, 9),
         chunk(source.clone(), 7, 0, 1, 9),
         chunk(source.clone(), 7, 0, 3, 10),
+        chunk(source.clone(), 7, 0, 3, 2),
+        chunk(source.clone(), 7, 0, 3, 3),
+        chunk(source.clone(), 7, 0, 0, 1),
         chunk(source.clone(), 7, 32, 0, 9),
         chunk(source.clone(), 8, 0, 0, 6),
         chunk(SourceKey::new("a".into()).unwrap(), 9, 0, 0, 6),
     ];
     assert_eq!(
         store.resolve_chunks(&chunks, &filters, deadline()).unwrap(),
-        [Some(ids[0]), None, None, None, None, None]
+        [Some(ids[0]), None, None, None, None, None, None, None, None]
     );
     let ranked = [RankedMemory {
         id: ids[0],

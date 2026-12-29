@@ -22,6 +22,7 @@ impl LexicalSearch for SqliteStore {
             SearchLimit::default(),
             SearchStrategy::Lexical,
             deadline,
+            &|_| unreachable!("lexical search cannot degrade"),
         )
     }
 }
@@ -147,7 +148,7 @@ fn expired_search_leaves_the_connection_usable() {
             "operation_deadline",
             Retryability::Retryable,
             EffectStatus::NotApplied,
-            Some(rusqlite::ffi::SQLITE_INTERRUPT)
+            None
         )
     );
     let no_tokens = SearchQuery::new("-".into()).unwrap();

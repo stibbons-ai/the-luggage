@@ -391,6 +391,7 @@ mod tests {
                     SearchLimit::default(),
                     SearchStrategy::Lexical,
                     std::time::Instant::now() + Duration::from_secs(3),
+                    &|_| unreachable!("lexical search cannot degrade"),
                 ))
                 .unwrap();
             });

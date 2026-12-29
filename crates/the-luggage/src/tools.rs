@@ -211,30 +211,28 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 };
                 let store = self.store.clone();
                 let peers = self.peers.clone();
-                let (reply, degraded) =
-                    blocking(pool, op, CALL_DEADLINE, disconnected, move |deadline| {
-                        let peers = peers.upgrade().ok_or_else(|| {
-                            wire::failure(ErrorCode::Internal, op, "semantic_peers_stopped")
-                        })?;
-                        let strategy = match args.mode {
-                            SearchMode::Lexical => SearchStrategy::Lexical,
-                            SearchMode::Hybrid => SearchStrategy::Hybrid(peers.search()),
-                            SearchMode::Semantic => SearchStrategy::Semantic(peers.search()),
-                        };
-                        let outcome = Search::new(store.as_ref(), &ReciprocalRankFusion).run(
-                            &args.query,
-                            &args.filters,
-                            args.limit,
-                            strategy,
-                            deadline,
-                        )?;
-                        search_wire::render(outcome, args.budget, peers.embedder.as_ref(), deadline)
-                    })
-                    .await?;
-                if let Some(error) = degraded {
-                    wire::log_failure(correlation, &error);
-                }
-                Ok(reply)
+                blocking(pool, op, CALL_DEADLINE, disconnected, move |deadline| {
+                    let peers = peers.upgrade().ok_or_else(|| {
+                        wire::failure(ErrorCode::Internal, op, "semantic_peers_stopped")
+                    })?;
+                    // Load the tokenizer before the peer wait, not in the rendering reserve.
+                    let _ = peers.embedder.count_tokens("");
+                    let strategy = match args.mode {
+                        SearchMode::Lexical => SearchStrategy::Lexical,
+                        SearchMode::Hybrid => SearchStrategy::Hybrid(peers.search()),
+                        SearchMode::Semantic => SearchStrategy::Semantic(peers.search()),
+                    };
+                    let outcome = Search::new(store.as_ref(), &ReciprocalRankFusion).run(
+                        &args.query,
+                        &args.filters,
+                        args.limit,
+                        strategy,
+                        deadline,
+                        &|error| wire::log_failure(correlation, error),
+                    )?;
+                    search_wire::render(outcome, args.budget, peers.embedder.as_ref(), deadline)
+                })
+                .await
             }
             _ => Err(invalid(op, "unknown_tool")),
         }
@@ -442,6 +440,228 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn degraded_search_logs_before_fallible_work_or_receiver_loss() {
+        use luggage_application::{
+            EmbedError, Embedder, MissingPoints, Point, PointId, RankedMemory, VectorError,
+            VectorMatch, VectorReadError, VectorSearch, VectorStore,
+        };
+        use luggage_domain::{ContentHash, MemoryId, SearchHit, VaultName};
+        use std::{fs, time::Instant};
+
+        struct FailedPeer(bool);
+
+        impl Embedder for FailedPeer {
+            fn count_tokens(&self, _: &str) -> Result<usize, EmbedError> {
+                if self.0 {
+                    Err(EmbedError::Tokenizer)
+                } else {
+                    Ok(1)
+                }
+            }
+            fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+                unreachable!()
+            }
+            fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+                Err(EmbedError::Connect)
+            }
+        }
+
+        impl VectorStore for FailedPeer {
+            fn missing(&self, _: &[PointId]) -> Result<MissingPoints, VectorReadError> {
+                unreachable!()
+            }
+            fn upsert(&self, _: &[Point]) -> Result<(), VectorError> {
+                unreachable!()
+            }
+            fn search(
+                &self,
+                _: VectorSearch<'_>,
+                _: Instant,
+            ) -> Result<Vec<VectorMatch>, VectorError> {
+                unreachable!("embedding failed first")
+            }
+        }
+
+        type Gate = Mutex<(Option<oneshot::Sender<()>>, mpsc::Receiver<()>)>;
+
+        struct Vault {
+            name: VaultName,
+            corrupt: bool,
+            gate: Option<Gate>,
+        }
+
+        impl IngestionStore for Vault {
+            fn submit(
+                &self,
+                _: &RequestId,
+                _: &JobId,
+                _: &[PreparedSource],
+            ) -> Result<AcceptedJob, StoreError> {
+                unreachable!()
+            }
+            fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
+                unreachable!()
+            }
+        }
+
+        impl SearchStore for Vault {
+            fn vault_name(&self) -> &VaultName {
+                &self.name
+            }
+            fn lexical_candidates(
+                &self,
+                _: &SearchQuery,
+                _: &SearchFilters,
+                _: Instant,
+            ) -> Result<Vec<MemoryId>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn semantic_scope(
+                &self,
+                _: &SearchFilters,
+                _: Instant,
+            ) -> Result<Vec<ContentHash>, StoreError> {
+                Ok(vec![ContentHash::new([1; 32])])
+            }
+            fn resolve_chunks(
+                &self,
+                _: &[VectorMatch],
+                _: &SearchFilters,
+                _: Instant,
+            ) -> Result<Vec<Option<MemoryId>>, StoreError> {
+                unreachable!()
+            }
+            fn search_hits(
+                &self,
+                _: &SearchQuery,
+                _: &SearchFilters,
+                _: &[RankedMemory],
+                _: SearchLimit,
+                _: Instant,
+            ) -> Result<Vec<SearchHit>, StoreError> {
+                if let Some(gate) = &self.gate {
+                    let mut gate = gate.lock().unwrap();
+                    gate.0.take().unwrap().send(()).unwrap();
+                    gate.1.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                if self.corrupt {
+                    Err(StoreError::search(StoreFailure::Corrupt))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        // The global subscriber must see the native worker; isolate it from other tests.
+        const CHILD: &str = "LUGGAGE_DEGRADED_LOG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::tests::degraded_search_logs_before_fallible_work_or_receiver_loss",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events");
+        let file = fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || file.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        for (corrupt, counter, drop_receiver) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let peers = Arc::new(SemanticPeers::new(
+                FailedPeer(counter),
+                FailedPeer(false),
+                luggage_ollama::model(),
+            ));
+            let (entered, waiting) = oneshot::channel();
+            let (release, stalled) = mpsc::channel();
+            let store = Arc::new(Vault {
+                name: VaultName::new("work".into()).unwrap(),
+                corrupt,
+                gate: drop_receiver.then(|| Mutex::new((Some(entered), stalled))),
+            });
+            let tools = Tools::new(store, Arc::downgrade(&peers), |_| {});
+            let correlation = Uuid::new_v4();
+            let request =
+                serde_json::from_value(json!({"name":SEARCH,"arguments":{"query":"needle"}}))
+                    .unwrap();
+            let worker = tools.clone();
+            let task = tokio::spawn(async move {
+                match worker
+                    .execute(request, &CancellationToken::new(), correlation)
+                    .await
+                {
+                    Ok(reply) => CallToolResult::structured(reply),
+                    Err(error) => failed(correlation, &error),
+                }
+            });
+            let fields = || {
+                fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .map(|mut line| line["fields"].take())
+                    .filter(|fields| fields["correlation_id"] == correlation.to_string())
+                    .collect::<Vec<_>>()
+            };
+            if drop_receiver {
+                timeout(Duration::from_secs(2), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    fields().len(),
+                    1,
+                    "peer event must exist before hydration finishes"
+                );
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                release.send(()).unwrap();
+                timeout(Duration::from_secs(2), tools.drain())
+                    .await
+                    .unwrap();
+            } else {
+                let reply = timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply.is_error.unwrap_or(false), corrupt || counter);
+            }
+            let events = fields();
+            assert_eq!(events[0]["cause"], "embedding_connect");
+            assert_eq!(events[0]["code"], "semantic_search_unavailable");
+            assert_eq!(events[0]["effect"], "not_applied");
+            assert_eq!(
+                events.len(),
+                1 + usize::from(corrupt || counter),
+                "{events:?}"
+            );
+            if counter {
+                assert_eq!(events[1]["cause"], "embedding_tokenizer");
+            } else if corrupt {
+                assert_eq!(events[1]["cause"], "storage_corrupt");
+            }
+        }
+    }
+
     fn lexical_search(
         store: &dyn SearchStore,
         query: &SearchQuery,
@@ -453,6 +673,7 @@ mod tests {
             SearchLimit::default(),
             SearchStrategy::Lexical,
             deadline,
+            &|_| unreachable!("lexical search cannot degrade"),
         )
     }
 
