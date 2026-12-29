@@ -262,9 +262,14 @@ fn vector_markers(data: &[u8]) -> (bool, bool) {
     let bytes = MARKER.map(f32::to_le_bytes);
     let bytes = bytes.as_flattened();
     let text = b"0.127534,0.872466,-0.343419,0.905371";
+    let stripped: Vec<_> = data
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
     (
         data.windows(bytes.len()).any(|window| window == bytes),
-        data.windows(text.len()).any(|window| window == text),
+        stripped.windows(text.len()).any(|window| window == text),
     )
 }
 
@@ -296,6 +301,8 @@ fn vector_scanner_detects_binary_and_json_in_scratch_vault() {
         (true, false)
     );
     assert!(vector_markers(&fs::read(fixture.vault.with_extension("sqlite-wal")).unwrap()).1);
+    assert!(vector_markers(format!("{MARKER:?}").as_bytes()).1);
+    assert!(vector_markers(format!("{MARKER:#?}").as_bytes()).1);
     server.stop_and_logs();
 }
 
@@ -363,10 +370,11 @@ fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
     assert!(cli.status.success(), "{cli:?}");
     assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), ready);
     assert_vector_absent(&fixture);
-    for line in server.stop_and_logs() {
+    let logs = server.stop_and_logs();
+    for line in &logs {
         assert!(!line.contains("private-"), "{line}");
-        assert_no_vector(line.as_bytes());
     }
+    assert_no_vector(logs.join("\n").as_bytes());
 
     let db = Connection::open(&fixture.vault).unwrap();
     let checkpoint_exists: bool = db
@@ -606,9 +614,7 @@ fn sigkill_after_confirmed_upsert_reuses_points_without_reembedding() {
         &json!({"source_key":"private-source", "revision_hash":server.ready(&id)["sources"][0]["sha256"], "position":0,"start":0,"end":6})
     );
     assert_vector_absent(&fixture);
-    for line in server.kill_and_logs() {
-        assert_no_vector(line.as_bytes());
-    }
+    assert_no_vector(server.kill_and_logs().join("\n").as_bytes());
     assert_vector_absent(&fixture);
     db.execute_batch("DROP TRIGGER reject_ready").unwrap();
     let resumed = fixture.start();
@@ -617,9 +623,7 @@ fn sigkill_after_confirmed_upsert_reuses_points_without_reembedding() {
     assert_eq!(points.upserts.load(Relaxed), 1);
     assert_eq!(embeds.lock().unwrap().len(), 1);
     assert_vector_absent(&fixture);
-    for line in resumed.stop_and_logs() {
-        assert_no_vector(line.as_bytes());
-    }
+    assert_no_vector(resumed.stop_and_logs().join("\n").as_bytes());
 }
 
 #[test]

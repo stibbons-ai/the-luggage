@@ -235,6 +235,7 @@ async fn revision_fails_on_eight_consecutive_refusals() {
             )
             .await
             .unwrap();
+            let started = Instant::now();
             let job = Ingestion::new(store.clone(), workflows.start_port())
                 .submit(
                     RequestId::new("refusal-streak".into()).unwrap(),
@@ -253,11 +254,18 @@ async fn revision_fails_on_eight_consecutive_refusals() {
             })
             .await
             .unwrap();
+            let elapsed = started.elapsed();
             workflows.shutdown().await;
             assert_eq!(
                 (actual, attempts.load(Ordering::Relaxed)),
                 (expected, expected_attempts)
             );
+            if let Some(cause) = permanent {
+                assert!(
+                    elapsed >= Duration::from_millis(6_350),
+                    "{cause} reached failed state after {elapsed:?}"
+                );
+            }
             let mut failures = Vec::new();
             while let Ok((cause, retryability)) = seen.try_recv() {
                 if retryability == luggage_domain::Retryability::Permanent {
