@@ -1,13 +1,16 @@
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
 use durare::{DurableContext, Error};
 use luggage_application::{
     EmbedError, Extraction, ExtractionStore, IndexBatch, IndexCursor, IndexError, Indexing,
-    MemoryExtractor, SemanticStore,
+    MemoryExtractor, SemanticStore, SemanticStoreError,
 };
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use tokio::{sync::Semaphore, task::spawn_blocking, time::sleep};
@@ -36,6 +39,7 @@ pub(super) struct Work<S, E> {
     pub jobs: Semaphore,
     pub extraction: Semaphore,
     pub semantic: Semaphore,
+    pub evaluated_losses: AtomicU64,
     pub peers: Weak<SemanticPeers>,
 }
 
@@ -143,7 +147,7 @@ where
                                 peers.vectors.as_ref(),
                                 peers.model,
                             )
-                            .index_batch(id, cursor)
+                            .index_batch_observing_losses(id, cursor, |losses| work.observe_losses(id, losses))
                             {
                                 Ok(batch) => Ok(Ok(batch)),
                                 Err(IndexError::Embed(EmbedError::Unsplittable)) => Ok(Err(EmbedError::Unsplittable)),
@@ -227,8 +231,26 @@ where
         }
     }
 
-    fn log_semantic(&self, id: RevisionId, seen: &mut SemanticDiagnostics, mut error: DomainError) {
-        error.revision_id = Some(id);
+    fn observe_losses(&self, id: RevisionId, losses: u64) -> Result<(), SemanticStoreError> {
+        if losses > self.evaluated_losses.load(Relaxed) {
+            let has_ready = self.store.has_ready_memories()?;
+            if self.evaluated_losses.fetch_max(losses, Relaxed) < losses && has_ready {
+                self.report_semantic(
+                    id,
+                    DomainError::new(
+                        ErrorCode::VectorStoreFailed,
+                        "vector_missing",
+                        "vector_collection_missing",
+                        Retryability::Retryable,
+                        EffectStatus::NotApplied,
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn log_semantic(&self, id: RevisionId, seen: &mut SemanticDiagnostics, error: DomainError) {
         if seen.insert((
             error.operation,
             error.cause,
@@ -236,8 +258,13 @@ where
             error.retryability.as_str(),
             error.diagnostic_code,
         )) {
-            (self.log)(&error);
+            self.report_semantic(id, error);
         }
+    }
+
+    fn report_semantic(&self, id: RevisionId, mut error: DomainError) {
+        error.revision_id = Some(id);
+        (self.log)(&error);
     }
 
     fn conclude(&self, ctx: &DurableContext, result: durare::Result<()>) -> durare::Result<()> {

@@ -239,6 +239,7 @@ impl Workflows {
             jobs: tokio::sync::Semaphore::new(1),
             extraction: tokio::sync::Semaphore::new(2),
             semantic: tokio::sync::Semaphore::new(2),
+            evaluated_losses: Default::default(),
             peers: Arc::downgrade(peers),
         });
         let launch = handle.spawn(async move {

@@ -150,6 +150,20 @@ impl SemanticStore for SqliteStore {
             .map_err(|_| StoreError::extract(StoreFailure::Other))?;
         Ok(revision(&db, id)?.pending())
     }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        let db = self
+            .semantic
+            .lock()
+            .map_err(|_| StoreError::extract(StoreFailure::Other))?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions r WHERE r.semantic='ready'
+             AND EXISTS(SELECT 1 FROM memories m WHERE m.revision_id=r.id))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+    }
 }
 
 impl SqliteStore {

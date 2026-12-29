@@ -158,6 +158,10 @@ impl SemanticStore for FaultStore {
     fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
         self.0.semantic_is_pending(id)
     }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        self.0.has_ready_memories()
+    }
 }
 
 struct HostEmbedder;

@@ -1,6 +1,14 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 
-use luggage_application::{Point, PointId, VaultId, VectorError, VectorReadError, VectorStore};
+use luggage_application::{
+    MissingPoints, Point, PointId, VaultId, VectorError, VectorReadError, VectorStore,
+};
 use luggage_local_http::{HttpError, LocalHttp, Method, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +21,8 @@ pub struct Qdrant {
     collection: String,
     points: String,
     dimensions: u32,
+    creating: Mutex<()>,
+    losses: AtomicU64,
 }
 
 impl Qdrant {
@@ -24,27 +34,35 @@ impl Qdrant {
             collection,
             points,
             dimensions,
+            creating: Mutex::new(()),
+            losses: AtomicU64::new(0),
         })
     }
 
     fn ensure_collection(&self) -> Result<(), VectorError> {
         let mut reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
         if reply.status == 404 {
-            let config = json!({"vectors": {"size": self.dimensions, "distance": "Cosine"}});
-            let created = self.send(
-                Method::PUT,
-                &self.collection,
-                Some("timeout=2"),
-                Some(&config),
-            )?;
-            if created.status != 409 && !created.success() {
-                return Err(VectorError::Http);
-            }
-            // Even another creator's success must match this vault's configuration.
+            let _guard = self.creating.lock().unwrap_or_else(PoisonError::into_inner);
             reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
-            // A losing creator can see a registered collection before its shard is ready.
-            if created.status == 409 && matches!(reply.status, 404 | 500) {
-                return Err(VectorError::CollectionCreating);
+            if reply.status == 404 {
+                // A missing acknowledgement must not hide an observed absence.
+                self.losses.fetch_add(1, SeqCst);
+                let config = json!({"vectors": {"size": self.dimensions, "distance": "Cosine"}});
+                let created = self.send(
+                    Method::PUT,
+                    &self.collection,
+                    Some("timeout=2"),
+                    Some(&config),
+                )?;
+                if created.status != 409 && !created.success() {
+                    return Err(VectorError::Http);
+                }
+                // Even another creator's success must match this vault's configuration.
+                reply = self.send::<()>(Method::GET, &self.collection, None, None)?;
+                // A losing creator can see a registered collection before its shard is ready.
+                if created.status == 409 && matches!(reply.status, 404 | 500) {
+                    return Err(VectorError::CollectionCreating);
+                }
             }
         }
         let result: Value = decode(reply)?;
@@ -83,10 +101,14 @@ impl Qdrant {
 }
 
 impl VectorStore for Qdrant {
-    fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
+    fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
         self.ensure_collection()?;
+        let losses = self.losses.load(SeqCst);
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(MissingPoints {
+                ids: Vec::new(),
+                losses,
+            });
         }
         let request = json!({
             "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -106,7 +128,10 @@ impl VectorStore for Qdrant {
             }
             missing.retain(|candidate| *candidate != id);
         }
-        Ok(missing)
+        Ok(MissingPoints {
+            ids: missing,
+            losses,
+        })
     }
 
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError> {

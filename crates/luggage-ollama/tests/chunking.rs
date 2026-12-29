@@ -94,6 +94,10 @@ fn skips_a_heading_that_leaves_too_little_room_for_text() {
         fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {
             unreachable!()
         }
+
+        fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+            self.0.has_ready_memories()
+        }
     }
 
     let text = "Grüße aus Köln.\n\n".repeat(900);

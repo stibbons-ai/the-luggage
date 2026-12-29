@@ -14,6 +14,7 @@ pub const MAX_INDEX_BATCH: usize = 16;
 pub struct IndexCursor {
     pub position: u64,
     pub offset: usize,
+    pub losses: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,18 +70,39 @@ impl<'a> Indexing<'a> {
         }
     }
 
-    /// Advance only past confirmed points. Replaying a cursor first reconciles any ambiguous write.
     pub fn index_batch(
         &self,
         revision: RevisionId,
         start: IndexCursor,
     ) -> Result<IndexBatch, IndexError> {
-        let (chunks, next) = self.plan(revision, start)?;
+        self.index_batch_observing_losses(revision, start, |_| Ok(()))
+    }
+
+    /// Advance only past confirmed points. Restart if the collection has been lost.
+    /// Observe the absence count before any writes so callers can report loss before readiness.
+    pub fn index_batch_observing_losses(
+        &self,
+        revision: RevisionId,
+        start: IndexCursor,
+        observe: impl FnOnce(u64) -> Result<(), SemanticStoreError>,
+    ) -> Result<IndexBatch, IndexError> {
+        let (chunks, mut next) = self.plan(revision, start)?;
         if chunks.is_empty() {
             return Ok(next);
         }
         let ids: Vec<_> = chunks.iter().map(|chunk| chunk.id).collect();
         let missing = self.vectors.missing(&ids).map_err(IndexError::Missing)?;
+        observe(missing.losses).map_err(IndexError::Store)?;
+        if start
+            .losses
+            .is_some_and(|previous| previous != missing.losses)
+        {
+            return Ok(IndexBatch::More(IndexCursor::default()));
+        }
+        if let IndexBatch::More(cursor) = &mut next {
+            cursor.losses = Some(missing.losses);
+        }
+        let missing = missing.ids;
         if missing.is_empty() {
             return Ok(next);
         }
@@ -184,10 +206,8 @@ impl<'a> Indexing<'a> {
                 end
             };
             if memory.end_of_memory && end - cursor.offset == memory.text.len() {
-                cursor = IndexCursor {
-                    position: cursor.position + 1,
-                    offset: 0,
-                };
+                cursor.position += 1;
+                cursor.offset = 0;
             } else {
                 cursor.offset = end;
             }

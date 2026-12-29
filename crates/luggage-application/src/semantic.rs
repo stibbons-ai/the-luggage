@@ -14,9 +14,17 @@ pub trait Embedder {
 
 pub trait VectorStore {
     /// Check the collection's configuration, creating the collection if absent.
-    fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError>;
+    /// Read the instance's absence count after that check and before looking up points.
+    fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError>;
     /// Return success only after every point is confirmed.
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct MissingPoints {
+    pub ids: Vec<PointId>,
+    /// Confirmed collection absences seen by this instance, including first use.
+    pub losses: u64,
 }
 
 pub trait SemanticStore {
@@ -32,6 +40,7 @@ pub trait SemanticStore {
     fn mark_semantic_ready(&self, revision: RevisionId) -> Result<(), SemanticStoreError>;
     fn mark_semantic_failed(&self, revision: RevisionId) -> Result<(), SemanticStoreError>;
     fn semantic_is_pending(&self, revision: RevisionId) -> Result<bool, SemanticStoreError>;
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError>;
 }
 
 #[derive(Debug)]

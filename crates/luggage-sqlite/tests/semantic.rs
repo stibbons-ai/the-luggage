@@ -16,6 +16,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("vault");
     let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    assert!(!store.has_ready_memories().unwrap());
     let app = Ingestion::new(store.clone(), |_: &luggage_domain::JobId| {});
     let submit = |request: &str| {
         app.submit(
@@ -39,6 +40,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         !store.semantic_is_pending(a_revision).unwrap(),
         "extraction is still pending"
     );
+    assert!(!store.has_ready_memories().unwrap());
     let at_limit = "ä".repeat(luggage_domain::LexicalHit::MAX_HEADING_BYTES / 2);
     for (id, heading, expected) in [
         (a_revision, at_limit.clone(), Some(at_limit.as_str())),
@@ -61,6 +63,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     assert_eq!(store.unfinished_jobs().unwrap(), [a.clone(), b.clone()]);
     assert_eq!(store.job(&a).unwrap().state(), JobState::Accepted);
     assert_eq!(store.job(&empty).unwrap().state(), JobState::Succeeded);
+    assert!(!store.has_ready_memories().unwrap());
     semantic_store_contract(store.as_ref(), a_revision, b_revision);
     assert!(store.unfinished_jobs().unwrap().is_empty());
     drop(app);

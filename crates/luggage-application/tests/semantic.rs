@@ -5,7 +5,7 @@ use std::{
 
 use luggage_application::{
     EmbedError, Embedder, IndexBatch, IndexCursor, IndexError, Indexing, MAX_EMBEDDING_TOKENS,
-    Point, PointId, SemanticMemory, SemanticStore, SemanticStoreError, VectorError,
+    MissingPoints, Point, PointId, SemanticMemory, SemanticStore, SemanticStoreError, VectorError,
     VectorReadError, VectorStore,
 };
 use luggage_domain::{ContentHash, EffectStatus, EmbeddingModel, RevisionId, SourceKey};
@@ -41,6 +41,10 @@ impl SemanticStore for Store {
     }
     fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {
         Ok(true)
+    }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        Ok(false)
     }
 }
 
@@ -82,6 +86,10 @@ impl SemanticStore for Sections<'_> {
     fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {
         Ok(true)
     }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        Ok(false)
+    }
 }
 
 struct Embed {
@@ -116,14 +124,30 @@ impl Embedder for Embed {
 struct Points {
     written: RefCell<Vec<(usize, usize, PointId)>>,
     lost_ack: Cell<bool>,
+    losses: Cell<u64>,
+    absent: Cell<bool>,
 }
+impl Points {
+    fn lose_collection(&self) {
+        self.written.borrow_mut().clear();
+        self.absent.set(true);
+    }
+}
+
 impl VectorStore for Points {
-    fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
-        Ok(ids
-            .iter()
-            .copied()
-            .filter(|id| !self.written.borrow().iter().any(|point| point.2 == *id))
-            .collect())
+    fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
+        if self.absent.replace(false) {
+            self.losses.set(self.losses.get() + 1);
+        }
+        let points = self.written.borrow();
+        Ok(MissingPoints {
+            ids: ids
+                .iter()
+                .copied()
+                .filter(|id| !points.iter().any(|point| point.2 == *id))
+                .collect(),
+            losses: self.losses.get(),
+        })
     }
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError> {
         self.written.borrow_mut().extend(
@@ -597,6 +621,7 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
         let next = IndexCursor {
             position,
             offset: 0,
+            losses: Some(0),
         };
         assert_eq!(
             indexing.index_batch(revision, cursor).unwrap(),
@@ -627,7 +652,7 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
                     revision,
                     IndexCursor {
                         position: position as u64,
-                        offset: 0
+                        ..IndexCursor::default()
                     }
                 )
                 .unwrap(),
@@ -635,6 +660,53 @@ fn token_limited_peer_indexes_every_chunk_without_changing_point_ids() {
         );
     }
     assert_eq!(*points.written.borrow(), *singles.written.borrow());
+}
+
+#[test]
+fn collection_recreated_by_another_caller_restarts_the_revision() {
+    let full = "x".repeat(MAX_EMBEDDING_TOKENS - "note\n\n".len());
+    let text = [full.as_str(), &full, &full, "last"];
+    let store = Sections {
+        text: &text,
+        hash: 1,
+        stop: text.len(),
+    };
+    let embed = Embed {
+        limit: Cell::new(MAX_EMBEDDING_TOKENS),
+        calls: Cell::new(0),
+        inputs: RefCell::default(),
+        batch_limit: None,
+    };
+    let revision = RevisionId::new(1).unwrap();
+    let run = |points: &Points, lose_after| {
+        let indexing = Indexing::new(&store, &embed, points, model());
+        let mut cursor = IndexCursor::default();
+        for batch in 1..=text.len() * 2 {
+            match indexing.index_batch(revision, cursor).unwrap() {
+                IndexBatch::More(next) => cursor = next,
+                IndexBatch::Done => return,
+            }
+            if batch == lose_after {
+                points.lose_collection();
+                // Another caller opens the replacement collection before this revision looks again.
+                points.missing(&[]).unwrap();
+            }
+        }
+        panic!("indexing did not finish");
+    };
+    let expected = Points::default();
+    run(&expected, 0);
+    assert_eq!(expected.written.borrow().len(), text.len());
+
+    for lose_after in [1, 2] {
+        let points = Points::default();
+        run(&points, lose_after);
+        assert_eq!(
+            *points.written.borrow(),
+            *expected.written.borrow(),
+            "lost after batch {lose_after}"
+        );
+    }
 }
 
 #[test]

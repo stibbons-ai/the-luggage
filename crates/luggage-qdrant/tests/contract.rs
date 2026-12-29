@@ -43,26 +43,44 @@ fn real_qdrant_contract() {
     });
     let _ = peer.missing(&[]).unwrap();
     let http = LocalHttp::new(&url).unwrap();
-    vector_store_contract(&store, 2, || {
-        let reply = http
-            .request(
-                Method::POST,
-                &format!("/collections/luggage-{vault}/points/count"),
-                None,
-                Some(br#"{"exact":true}"#.to_vec()),
-                Duration::from_secs(3),
-                4096,
-            )
-            .unwrap();
-        assert_eq!(reply.status, 200);
-        serde_json::from_slice::<Value>(&reply.body).unwrap()["result"]["count"]
-            .as_u64()
-            .unwrap() as usize
-    });
+    let collection = format!("/collections/luggage-{vault}");
+    vector_store_contract(
+        &store,
+        2,
+        || {
+            let reply = http
+                .request(
+                    Method::POST,
+                    &format!("{collection}/points/count"),
+                    None,
+                    Some(br#"{"exact":true}"#.to_vec()),
+                    Duration::from_secs(3),
+                    4096,
+                )
+                .unwrap();
+            assert_eq!(reply.status, 200);
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["result"]["count"]
+                .as_u64()
+                .unwrap() as usize
+        },
+        || {
+            let reply = http
+                .request(
+                    Method::DELETE,
+                    &collection,
+                    None,
+                    None,
+                    Duration::from_secs(3),
+                    4096,
+                )
+                .unwrap();
+            assert_eq!(reply.status, 200);
+        },
+    );
     let fresh_vault = VaultId::random();
     let fresh = Qdrant::new(&url, fresh_vault, 2).unwrap();
     let id = PointId::parse("00000000-0000-8000-8000-000000000001").unwrap();
-    assert_eq!(fresh.missing(&[id]).unwrap(), [id]);
+    assert_eq!(fresh.missing(&[id]).unwrap().ids, [id]);
     let raw = |method, path: &str, query, body: Value| {
         let reply = http
             .request(
@@ -87,7 +105,7 @@ fn real_qdrant_contract() {
     );
     assert_eq!(written["result"]["status"], "acknowledged");
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !fresh.missing(&[id]).unwrap().is_empty() {
+    while !fresh.missing(&[id]).unwrap().ids.is_empty() {
         assert!(
             Instant::now() < deadline,
             "acknowledged point did not become visible"
@@ -205,6 +223,72 @@ fn rejects_unconfirmed_upserts_without_exposing_reply() {
 }
 
 #[test]
+fn collection_absence_is_counted_once_even_when_creation_ack_is_lost() {
+    const CONFIG: &str = r#"{"status":"ok","result":{"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}"#;
+    const EMPTY: &str = r#"{"status":"ok","result":[]}"#;
+    for (script, first_losses, final_losses) in [
+        (
+            vec![
+                ("GET", 404, ""),
+                ("GET", 404, ""),
+                ("PUT", 200, ""),
+                ("GET", 200, CONFIG),
+                ("POST", 200, EMPTY),
+            ],
+            Some(1),
+            1,
+        ),
+        (
+            vec![("GET", 404, ""), ("GET", 404, ""), ("PUT", 0, "")],
+            None,
+            1,
+        ),
+        (
+            vec![("GET", 404, ""), ("GET", 200, CONFIG), ("POST", 200, EMPTY)],
+            Some(0),
+            0,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let vault = VaultId::random();
+        let store = Qdrant::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            vault,
+            2,
+        )
+        .unwrap();
+        let id = PointId::parse("00000000-0000-8000-8000-000000000001").unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                for (method, status, body) in script.into_iter().chain([("GET", 200, CONFIG), ("POST", 200, EMPTY)]) {
+                    serve_raw_once(&listener, |request, mut socket| {
+                        let suffix = match method {
+                            "PUT" => "?timeout=2",
+                            "POST" => "/points",
+                            _ => "",
+                        };
+                        assert_eq!(request.line.trim_end(), format!("{method} /collections/luggage-{vault}{suffix} HTTP/1.1"));
+                        if status != 0 {
+                            write!(socket, "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                        }
+                    });
+                }
+            });
+            let first = store.missing(&[id]);
+            if let Some(losses) = first_losses {
+                let first = first.unwrap();
+                assert_eq!((first.ids, first.losses), (vec![id], losses));
+            } else {
+                assert_eq!(first, Err(VectorError::Transport.into()));
+            }
+            let second = store.missing(&[id]).unwrap();
+            assert_eq!((second.ids, second.losses), (vec![id], final_losses));
+            server.join().unwrap();
+        });
+    }
+}
+
+#[test]
 fn rejects_incompatible_collections_and_invalid_lookups() {
     const ID: &str = "00000000-0000-8000-8000-000000000001";
     let config = |distance| {
@@ -220,6 +304,7 @@ fn rejects_incompatible_collections_and_invalid_lookups() {
         (
             vec![
                 ("GET", 404, "".into()),
+                ("GET", 404, "".into()),
                 ("PUT", 409, "".into()),
                 ("GET", 404, "".into()),
             ],
@@ -227,6 +312,7 @@ fn rejects_incompatible_collections_and_invalid_lookups() {
         ),
         (
             vec![
+                ("GET", 404, "".into()),
                 ("GET", 404, "".into()),
                 ("PUT", 409, "".into()),
                 ("GET", 500, "".into()),

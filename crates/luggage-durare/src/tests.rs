@@ -462,7 +462,9 @@ fn semantic_retry_delay_caps_at_thirty_seconds() {
 
 #[tokio::test]
 async fn semantic_diagnostics_distinguish_read_and_write_effects() {
-    use luggage_application::{Point, PointId, VectorError, VectorReadError, VectorStore};
+    use luggage_application::{
+        MissingPoints, Point, PointId, VectorError, VectorReadError, VectorStore,
+    };
     use luggage_contracts::FakeEmbedder;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -473,11 +475,14 @@ async fn semantic_diagnostics_distinguish_read_and_write_effects() {
     }
 
     impl VectorStore for VectorTimeouts {
-        fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
+        fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
             if self.reads.fetch_add(1, Ordering::Relaxed) < 2 {
                 return Err(VectorError::Timeout.into());
             }
-            Ok(ids.to_vec())
+            Ok(MissingPoints {
+                ids: ids.to_vec(),
+                losses: 0,
+            })
         }
 
         fn upsert(&self, _: &[Point]) -> Result<(), VectorError> {
@@ -609,6 +614,111 @@ async fn empty_and_failed_extraction_finish_without_peer_calls() {
     assert_eq!(seen.try_recv().unwrap(), "invalid_original_utf8");
     assert!(seen.try_recv().is_err());
     workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn collection_loss_is_reported_once_only_if_ready_memories_exist() {
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::JobState;
+
+    struct Vectors(Arc<FakeVectorStore>);
+    impl VectorStore for Vectors {
+        fn missing(
+            &self,
+            ids: &[luggage_application::PointId],
+        ) -> Result<luggage_application::MissingPoints, luggage_application::VectorReadError>
+        {
+            self.0.missing(ids)
+        }
+
+        fn upsert(
+            &self,
+            points: &[luggage_application::Point],
+        ) -> Result<(), luggage_application::VectorError> {
+            self.0.upsert(points)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let vectors = Arc::new(FakeVectorStore::default());
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        Vectors(vectors.clone()),
+        luggage_contracts::model(),
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            recorded.lock().unwrap().push((
+                error.code,
+                error.cause,
+                error.effect,
+                error.retryability,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let app = Ingestion::new(store.clone(), workflows.start_port());
+    for (request, keys) in [("first", ["a", "b"]), ("second", ["c", "d"])] {
+        let job = app
+            .submit(
+                RequestId::new(request.into()).unwrap(),
+                keys.into_iter()
+                    .map(|key| {
+                        (
+                            SourceKey::new(key.into()).unwrap(),
+                            b"# Note\nneedle".to_vec(),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+            .job_id;
+        timeout(Duration::from_secs(5), async {
+            while store.job(&job).unwrap().state() != JobState::Succeeded {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if request == "first" {
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "first use of a new vault"
+            );
+            vectors.lose_collection();
+        }
+    }
+    workflows.shutdown().await;
+    assert_eq!(
+        *events.lock().unwrap(),
+        [(
+            ErrorCode::VectorStoreFailed,
+            "vector_collection_missing",
+            EffectStatus::NotApplied,
+            Retryability::Retryable
+        )]
+    );
+}
+
+fn open_store(path: &Path) -> Arc<SqliteStore> {
+    Arc::new(
+        SqliteStore::open(
+            path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap()
+        .0,
+    )
 }
 
 fn test_peers() -> Arc<SemanticPeers> {
@@ -1522,6 +1632,10 @@ impl SemanticStore for Faulty {
 
     fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
         self.inner.semantic_is_pending(id)
+    }
+
+    fn has_ready_memories(&self) -> Result<bool, SemanticStoreError> {
+        self.inner.has_ready_memories()
     }
 }
 

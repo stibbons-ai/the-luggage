@@ -9,7 +9,7 @@ use std::{
 };
 
 use luggage_application::{
-    EmbedError, Embedder, Point, PointId, PointPayload, SemanticStore, VectorError,
+    EmbedError, Embedder, MissingPoints, Point, PointId, PointPayload, SemanticStore, VectorError,
     VectorReadError, VectorStore,
 };
 use luggage_domain::{ContentHash, EmbeddingModel, RevisionId, SourceKey};
@@ -59,10 +59,12 @@ pub fn vector_store_contract(
     store: &dyn VectorStore,
     dimensions: usize,
     count_points: impl Fn() -> usize,
+    lose_collection: impl FnOnce(),
 ) {
     let id = point_id();
     let other = PointId::parse("00000000-0000-8000-8000-000000000002").unwrap();
-    assert_eq!(store.missing(&[id]).unwrap(), [id]);
+    let first = store.missing(&[id]).unwrap();
+    assert_eq!(first.ids, [id]);
     let mut point = Point {
         id,
         payload: PointPayload {
@@ -75,12 +77,19 @@ pub fn vector_store_contract(
         vector: vec![0.05; dimensions],
     };
     store.upsert(std::slice::from_ref(&point)).unwrap();
-    assert_eq!(store.missing(&[id, other]).unwrap(), [other]);
+    assert_eq!(store.missing(&[id, other]).unwrap().ids, [other]);
     assert_eq!(count_points(), 1);
     point.vector[0] = 0.06;
     store.upsert(&[point]).unwrap();
-    assert!(store.missing(&[id]).unwrap().is_empty());
+    let confirmed = store.missing(&[id]).unwrap();
+    assert!(confirmed.ids.is_empty());
+    assert_eq!(confirmed.losses, first.losses);
     assert_eq!(count_points(), 1);
+
+    lose_collection();
+    let missing = store.missing(&[id, other]).unwrap();
+    assert_eq!(missing.ids, [id, other]);
+    assert!(missing.losses > confirmed.losses);
 }
 
 fn point_id() -> PointId {
@@ -90,6 +99,7 @@ fn point_id() -> PointId {
 pub const CONTRACT_TEXT: &str = "Grüße 🧳 from the vault";
 
 pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, failed: RevisionId) {
+    assert!(!store.has_ready_memories().unwrap());
     assert!(store.semantic_is_pending(ready).unwrap());
     let window = store.pending_memory(ready, 0, 0, 4).unwrap().unwrap();
     assert_eq!(window.text, "Grü");
@@ -100,6 +110,7 @@ pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, fai
     assert!(store.pending_memory(ready, 1, 0, 1024).unwrap().is_none());
     store.mark_semantic_ready(ready).unwrap();
     store.mark_semantic_ready(ready).unwrap();
+    assert!(store.has_ready_memories().unwrap());
     assert!(!store.semantic_is_pending(ready).unwrap());
     assert!(store.pending_memory(ready, 0, 0, 1024).unwrap().is_none());
     assert!(store.semantic_is_pending(failed).unwrap());
@@ -154,8 +165,15 @@ impl Embedder for FakeEmbedder {
 pub struct FakeVectorStore {
     pub outage: AtomicBool,
     pub lose_next_ack: AtomicBool,
-    points: Mutex<BTreeMap<PointId, Vec<f32>>>,
+    collection: Mutex<FakeCollection>,
     hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+#[derive(Default)]
+struct FakeCollection {
+    points: BTreeMap<PointId, Vec<f32>>,
+    losses: u64,
+    exists: bool,
 }
 
 pub struct HeldUpsert {
@@ -172,21 +190,34 @@ impl FakeVectorStore {
     }
 
     pub fn count_points(&self) -> usize {
-        self.points.lock().unwrap().len()
+        self.collection.lock().unwrap().points.len()
+    }
+
+    pub fn lose_collection(&self) {
+        let mut collection = self.collection.lock().unwrap();
+        collection.points.clear();
+        collection.exists = false;
     }
 }
 
 impl VectorStore for FakeVectorStore {
-    fn missing(&self, ids: &[PointId]) -> Result<Vec<PointId>, VectorReadError> {
+    fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
         if self.outage.load(Relaxed) {
             return Err(VectorError::Connect.into());
         }
-        let points = self.points.lock().unwrap();
-        Ok(ids
-            .iter()
-            .copied()
-            .filter(|id| !points.contains_key(id))
-            .collect())
+        let mut collection = self.collection.lock().unwrap();
+        if !collection.exists {
+            collection.exists = true;
+            collection.losses += 1;
+        }
+        Ok(MissingPoints {
+            ids: ids
+                .iter()
+                .copied()
+                .filter(|id| !collection.points.contains_key(id))
+                .collect(),
+            losses: collection.losses,
+        })
     }
 
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError> {
@@ -200,9 +231,10 @@ impl VectorStore for FakeVectorStore {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| VectorError::Timeout)?;
         }
-        self.points
+        self.collection
             .lock()
             .unwrap()
+            .points
             .extend(points.iter().map(|point| (point.id, point.vector.clone())));
         if self.lose_next_ack.swap(false, Relaxed) {
             Err(VectorError::Timeout)
@@ -213,11 +245,33 @@ impl VectorStore for FakeVectorStore {
 }
 
 #[derive(Default)]
-pub struct FakeSemanticStore(Mutex<BTreeMap<i64, Option<String>>>);
+pub struct FakeSemanticStore(Mutex<BTreeMap<i64, FakeRevision>>);
+
+enum FakeRevision {
+    Pending(String),
+    Ready,
+    Failed,
+}
 
 impl FakeSemanticStore {
     pub fn pending(&self, revision: RevisionId, text: String) {
-        self.0.lock().unwrap().insert(revision.get(), Some(text));
+        self.0
+            .lock()
+            .unwrap()
+            .insert(revision.get(), FakeRevision::Pending(text));
+    }
+
+    fn finish(
+        &self,
+        revision: RevisionId,
+        state: FakeRevision,
+    ) -> Result<(), luggage_application::SemanticStoreError> {
+        let mut revisions = self.0.lock().unwrap();
+        let entry = revisions.get_mut(&revision.get()).ok_or_else(corrupt)?;
+        if matches!(entry, FakeRevision::Pending(_)) {
+            *entry = state;
+        }
+        Ok(())
     }
 }
 
@@ -231,10 +285,13 @@ impl SemanticStore for FakeSemanticStore {
     ) -> Result<Option<luggage_application::SemanticMemory>, luggage_application::SemanticStoreError>
     {
         let revisions = self.0.lock().unwrap();
-        let text = revisions.get(&revision.get()).ok_or_else(corrupt)?;
-        let Some(text) = text.as_ref().filter(|_| position == 0) else {
+        let state = revisions.get(&revision.get()).ok_or_else(corrupt)?;
+        let FakeRevision::Pending(text) = state else {
             return Ok(None);
         };
+        if position != 0 {
+            return Ok(None);
+        }
         let end = text.floor_char_boundary(offset.saturating_add(max_bytes).min(text.len()));
         Ok(Some(luggage_application::SemanticMemory {
             key: SourceKey::new("contract".into()).unwrap(),
@@ -249,33 +306,34 @@ impl SemanticStore for FakeSemanticStore {
         &self,
         revision: RevisionId,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        *self
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(&revision.get())
-            .ok_or_else(corrupt)? = None;
-        Ok(())
+        self.finish(revision, FakeRevision::Ready)
     }
 
     fn mark_semantic_failed(
         &self,
         revision: RevisionId,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        self.mark_semantic_ready(revision)
+        self.finish(revision, FakeRevision::Failed)
     }
 
     fn semantic_is_pending(
         &self,
         revision: RevisionId,
     ) -> Result<bool, luggage_application::SemanticStoreError> {
+        let revisions = self.0.lock().unwrap();
+        Ok(matches!(
+            revisions.get(&revision.get()).ok_or_else(corrupt)?,
+            FakeRevision::Pending(_)
+        ))
+    }
+
+    fn has_ready_memories(&self) -> Result<bool, luggage_application::SemanticStoreError> {
         Ok(self
             .0
             .lock()
             .unwrap()
-            .get(&revision.get())
-            .ok_or_else(corrupt)?
-            .is_some())
+            .values()
+            .any(|state| matches!(state, FakeRevision::Ready)))
     }
 }
 
@@ -291,8 +349,14 @@ mod tests {
     fn fakes_obey_the_shared_contracts() {
         embedder_contract(&FakeEmbedder::default(), 2);
         let points = FakeVectorStore::default();
-        vector_store_contract(&points, 2, || points.count_points());
+        vector_store_contract(
+            &points,
+            2,
+            || points.count_points(),
+            || points.lose_collection(),
+        );
         let memories = FakeSemanticStore::default();
+        assert!(!memories.has_ready_memories().unwrap());
         let ready = RevisionId::new(1).unwrap();
         let failed = RevisionId::new(2).unwrap();
         memories.pending(ready, CONTRACT_TEXT.into());

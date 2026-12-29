@@ -10,7 +10,7 @@ pub use indexing::{
 };
 pub use ingestion::{Ingestion, MAX_JOB_SOURCES, WorkflowStart};
 pub use semantic::{
-    EmbedError, Embedder, Point, PointId, PointPayload, SemanticMemory, SemanticStore,
-    SemanticStoreError, VaultId, VectorError, VectorReadError, VectorStore,
+    EmbedError, Embedder, MissingPoints, Point, PointId, PointPayload, SemanticMemory,
+    SemanticStore, SemanticStoreError, VaultId, VectorError, VectorReadError, VectorStore,
 };
 pub use store::{IngestionStore, PreparedSource, StoreError, StoreFailure};
