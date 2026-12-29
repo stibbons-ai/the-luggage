@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::support::{Fixture, job_with_token, lookup, run, search};
+use super::support::{Fixture, job_with_token, lookup, run, search, search_in_mode};
 
 const MARKER: &str = "Private-Marker";
 
@@ -568,6 +568,69 @@ fn additive_reply_fields_are_dropped() {
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
+        );
+    }
+}
+
+#[test]
+fn invalid_degradation_and_match_method_combinations_are_refused() {
+    let degraded = json!({"code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable"});
+    let hit = json!({"source":{"key":"notes","sha256":"ab".repeat(32),"type":"markdown"},
+        "heading":null,"position":0,"recorded_at_unix_ms":1,"excerpt":"passage","match_methods":["lexical"]});
+    for (mode, degradation, path, value) in [
+        (
+            "hybrid",
+            degraded.clone(),
+            "/degraded/code",
+            json!("internal"),
+        ),
+        (
+            "hybrid",
+            degraded.clone(),
+            "/degraded/cause",
+            json!("not an identifier"),
+        ),
+        (
+            "hybrid",
+            degraded.clone(),
+            "/degraded/retryability",
+            json!("maybe"),
+        ),
+        (
+            "lexical",
+            Value::Null,
+            "/hits/0/match_methods",
+            json!(["semantic"]),
+        ),
+        (
+            "semantic",
+            Value::Null,
+            "/hits/0/match_methods",
+            json!(["lexical"]),
+        ),
+        (
+            "semantic",
+            Value::Null,
+            "/hits/0/match_methods",
+            json!(["semantic", "semantic"]),
+        ),
+        (
+            "hybrid",
+            degraded,
+            "/hits/0/match_methods",
+            json!(["semantic"]),
+        ),
+    ] {
+        let mut reply = json!({"schema_version":1,"vault":"work","mode":mode,
+            "degraded":degradation,"hits":[hit],"omitted_hits":0});
+        *reply.pointer_mut(path).unwrap() = value;
+        let port = peer(200, envelope(structured(false, &reply)).to_string());
+        let output = search_in_mode(port, "text", "token", mode);
+        assert_eq!(output.status.code(), Some(1), "{mode} {path}: {output:?}");
+        let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            failure["error"]["cause"], "invalid_server_response",
+            "{mode} {path}"
         );
     }
 }

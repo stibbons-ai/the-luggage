@@ -126,13 +126,7 @@ pub(super) fn decode(
         (true, Expected::Job(id)) => receipt(object(payload)?, id, token)?,
         (true, Expected::Search(mode, limit)) => search(object(payload)?, mode, limit, token)?,
         (false, Expected::Job(id)) => failure(object(payload)?, Some(id), token)?,
-        (false, Expected::Search(..)) => {
-            let error = failure(object(payload)?, None, token)?;
-            if echoes_token(&error, token) {
-                return None;
-            }
-            error
-        }
+        (false, Expected::Search(..)) => failure(object(payload)?, None, token)?,
     };
     Some((success, value))
 }
@@ -202,9 +196,12 @@ fn search(
     limit: SearchLimit,
     token: &str,
 ) -> Option<Value> {
+    let token_number = token.parse::<u64>().ok().filter(|n| n.to_string() == token);
     if reply.schema_version != 1
         || reply.mode != mode.as_str()
         || reply.hits.len().checked_add(reply.omitted_hits)? > limit.get()
+        || reply.vault.contains(token)
+        || token_number.is_some_and(|n| usize::try_from(n).ok() == Some(reply.omitted_hits))
     {
         return None;
     }
@@ -213,6 +210,7 @@ fn search(
         && (mode != SearchMode::Hybrid
             || degraded.code != ErrorCode::SemanticSearchUnavailable.as_str()
             || !identifier(&degraded.cause)
+            || degraded.cause.contains(token)
             || Retryability::parse(&degraded.retryability).is_none())
     {
         return None;
@@ -232,12 +230,16 @@ fn search(
         }
         if matched == (false, false)
             || hit.recorded_at_unix_ms < 0
+            || token_number == Some(hit.position)
+            || token_number == Some(hit.recorded_at_unix_ms as u64)
+            || hit.source.key.contains(token)
+            || hit.source.sha256.contains(token)
+            || hit.excerpt.contains(token)
             || hit.excerpt.is_empty()
             || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
-            || hit
-                .heading
-                .as_ref()
-                .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
+            || hit.heading.as_ref().is_some_and(|heading| {
+                heading.len() > SearchHit::MAX_HEADING_BYTES || heading.contains(token)
+            })
             || !keys.insert((&hit.source.key, hit.position))
         {
             return None;
@@ -246,18 +248,7 @@ fn search(
         ContentHash::parse(&hit.source.sha256)?;
         SourceType::parse(&hit.source.kind)?;
     }
-    let encoded = serde_json::to_value(reply).ok()?;
-    (!echoes_token(&encoded, token)).then_some(encoded)
-}
-
-fn echoes_token(value: &Value, token: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains(token),
-        Value::Number(number) => number.to_string() == token,
-        Value::Array(values) => values.iter().any(|value| echoes_token(value, token)),
-        Value::Object(fields) => fields.values().any(|value| echoes_token(value, token)),
-        _ => false,
-    }
+    serde_json::to_value(reply).ok()
 }
 
 fn failure(
@@ -291,4 +282,73 @@ fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_tokens_matching_protocol_constants_are_not_echoes() {
+        let expected = |mode| Expected::Search(mode, SearchLimit::default());
+        let degraded = json!({"code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable"});
+        let hit = json!({
+            "source":{"key":"notes","sha256":"ab".repeat(32),"type":"markdown"},
+            "heading":"title","position":2,"recorded_at_unix_ms":34,"excerpt":"passage",
+            "match_methods":["lexical"]
+        });
+        let success = json!({"schema_version":1,"vault":"work","mode":"hybrid",
+            "degraded":degraded,"hits":[hit],"omitted_hits":0});
+        let error = json!({"schema_version":1,"error":{
+            "code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable",
+            "effect":"not_applied","operation":"search","request_id":"request"
+        }});
+        let unwrap = |reply: &Value, mode, token, failed| {
+            let frame = json!({"jsonrpc":"2.0","id":1,"result":{
+                "isError":failed,"structuredContent":reply
+            }});
+            decode(frame.to_string().as_bytes(), true, expected(mode), token)
+        };
+        for token in [
+            "lexical",
+            "hybrid",
+            "1",
+            "markdown",
+            "retryable",
+            "semantic_search_unavailable",
+        ] {
+            assert!(
+                unwrap(&success, SearchMode::Hybrid, token, false)
+                    .unwrap()
+                    .0,
+                "{token}"
+            );
+            assert!(
+                !unwrap(&error, SearchMode::Semantic, token, true).unwrap().0,
+                "{token}"
+            );
+        }
+        for (path, token) in [
+            ("/vault", "or"),
+            ("/degraded/cause", "connect"),
+            ("/hits/0/source/key", "note"),
+            ("/hits/0/source/sha256", "abab"),
+            ("/hits/0/heading", "itl"),
+            ("/hits/0/excerpt", "ass"),
+            ("/hits/0/position", "2"),
+            ("/hits/0/recorded_at_unix_ms", "34"),
+            ("/omitted_hits", "0"),
+        ] {
+            assert!(
+                unwrap(&success, SearchMode::Hybrid, token, false).is_none(),
+                "{path}"
+            );
+        }
+        for token in ["search", "connect", "request"] {
+            assert!(
+                unwrap(&error, SearchMode::Semantic, token, true).is_none(),
+                "{token}"
+            );
+        }
+    }
 }
