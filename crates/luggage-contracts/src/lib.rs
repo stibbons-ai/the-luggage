@@ -106,6 +106,9 @@ pub const CONTRACT_TEXT: &str = "Grüße 🧳 from the vault";
 pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, failed: RevisionId) {
     assert!(!store.has_ready_memories().unwrap());
     assert!(store.semantic_is_pending(ready).unwrap());
+    let window = store.pending_memory(ready, 0, 0, 3).unwrap().unwrap();
+    assert_eq!(window.text, "Gr");
+    assert!(!window.end_of_memory);
     let window = store.pending_memory(ready, 0, 0, 4).unwrap().unwrap();
     assert_eq!(window.text, "Grü");
     assert!(!window.end_of_memory);
