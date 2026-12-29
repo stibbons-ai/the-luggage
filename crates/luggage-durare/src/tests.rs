@@ -351,6 +351,92 @@ async fn refused_input_fails_only_its_revision() {
 }
 
 #[tokio::test]
+async fn unsplittable_input_fails_its_revision() {
+    use luggage_application::{EmbedError, Embedder, MAX_EMBEDDING_TOKENS};
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::{Retryability, SemanticState};
+
+    struct OversizedInput(FakeEmbedder);
+
+    impl Embedder for OversizedInput {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            if input.starts_with("huge") {
+                Ok(MAX_EMBEDDING_TOKENS + 1)
+            } else {
+                self.0.count_tokens(input)
+            }
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.embed(inputs)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let peers = Arc::new(SemanticPeers::new(
+        OversizedInput(FakeEmbedder::default()),
+        FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send((error.cause, error.retryability)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("unsplittable".into()).unwrap(),
+            vec![(SourceKey::new("huge".into()).unwrap(), b"x".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    let state = timeout(Duration::from_secs(10), async {
+        loop {
+            let state = store.job(&job).unwrap().semantic();
+            if state != SemanticState::Pending {
+                break state;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    workflows.shutdown().await;
+    assert_eq!(
+        state.expect("unsplittable input left the revision pending"),
+        SemanticState::Failed
+    );
+    let mut diagnostics = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        diagnostics.push(event);
+    }
+    assert_eq!(
+        diagnostics,
+        [("embedding_input_unsplittable", Retryability::Permanent)]
+    );
+}
+
+#[test]
+fn semantic_retry_delay_caps_at_thirty_seconds() {
+    let delay = (0..20).fold(Duration::from_millis(50), |delay, _| {
+        work::semantic_delay(delay)
+    });
+    assert_eq!(delay, Duration::from_secs(30));
+}
+
+#[tokio::test]
 async fn semantic_diagnostics_distinguish_read_and_write_effects() {
     use luggage_application::{Point, PointId, VectorError, VectorReadError, VectorStore};
     use luggage_contracts::FakeEmbedder;

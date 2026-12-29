@@ -222,7 +222,7 @@ where
             // Reset the backoff for each batch; retry the same cursor until it confirms.
             tokio::select! {
                 _ = self.stop.cancelled() => return Err(stopped(ctx)),
-                _ = sleep(delay) => delay = (delay * 2).min(Duration::from_secs(30)),
+                _ = sleep(delay) => delay = semantic_delay(delay),
             }
         }
     }
@@ -295,6 +295,10 @@ where
             }
         }
     }
+}
+
+pub(super) fn semantic_delay(delay: Duration) -> Duration {
+    (delay * 2).min(Duration::from_secs(30))
 }
 
 fn stopped(ctx: &DurableContext) -> Error {

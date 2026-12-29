@@ -264,3 +264,35 @@ fn refuses_other_models_and_version_three_without_rewriting() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), old);
 }
+
+#[test]
+fn a_hole_in_memory_positions_is_corruption_not_the_end() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    let job = Ingestion::new(store.clone(), |_: &luggage_domain::JobId| {})
+        .submit(
+            RequestId::new("request".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"note".to_vec())],
+        )
+        .unwrap();
+    let revision = store.job_revisions(&job.job_id).unwrap()[0];
+    let memory = |text| Memory {
+        text,
+        heading: None,
+    };
+    store
+        .complete_revision(revision, &[memory("one"), memory("two")])
+        .unwrap();
+    Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM memories WHERE position=0", [])
+        .unwrap();
+    for offset in [0, 1] {
+        let error = store
+            .pending_memory(revision, 0, offset, 1024)
+            .err()
+            .unwrap();
+        assert_eq!(DomainError::from(error).cause, "storage_corrupt");
+    }
+}
