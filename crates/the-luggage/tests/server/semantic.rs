@@ -41,6 +41,18 @@ struct Peer(Option<oneshot::Sender<()>>, Option<thread::JoinHandle<()>>);
 
 impl Peer {
     fn serve(listener: TcpListener, router: Router) -> Self {
+        Self::run(listener, |listener| async move {
+            axum::serve(listener, router).await.unwrap();
+        })
+    }
+
+    fn run<F>(
+        listener: TcpListener,
+        serve: impl FnOnce(tokio::net::TcpListener) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = ()>,
+    {
         listener.set_nonblocking(true).unwrap();
         let (stop, closed) = oneshot::channel();
         Self(
@@ -54,7 +66,7 @@ impl Peer {
                         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                         tokio::select! {
                             _ = closed => (),
-                            result = axum::serve(listener, router) => result.unwrap(),
+                            () = serve(listener) => (),
                         }
                     });
             })),

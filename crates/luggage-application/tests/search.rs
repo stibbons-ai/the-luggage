@@ -311,27 +311,35 @@ fn stale_pages_make_progress_and_fifty_distinct_memories_end_paging() {
         .map(|i| point(&vault.records[0], i, 99))
         .collect::<Vec<_>>();
     points.extend(vault.records.iter().map(|row| point(row, row.position, 0)));
-    let vectors = Vectors::new(points);
-    let reply = run_search(
-        &vault,
-        &vectors,
-        &SearchFilters::default(),
-        SearchMode::Semantic,
-        &RefCell::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        reply
-            .hits
-            .iter()
-            .map(|hit| hit.position)
-            .collect::<Vec<_>>(),
-        (1..=50).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        *vectors.calls.borrow(),
-        [(vec![], 0, false), (vec![], 64, false)]
-    );
+    let mut vectors = Vectors::new(points);
+    for (first_page, expected_calls) in [
+        (64, vec![(vec![], 0, false), (vec![], 64, false)]),
+        (
+            0,
+            vec![(vec![], 0, false), (vec![], 0, true), (vec![], 64, true)],
+        ),
+    ] {
+        vectors.max_first_page = first_page;
+        vectors.calls.borrow_mut().clear();
+        let reply = run_search(
+            &vault,
+            &vectors,
+            &SearchFilters::default(),
+            SearchMode::Semantic,
+            &RefCell::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reply
+                .hits
+                .iter()
+                .map(|hit| hit.position)
+                .collect::<Vec<_>>(),
+            (1..=50).collect::<Vec<_>>(),
+            "first approximate page size: {first_page}"
+        );
+        assert_eq!(*vectors.calls.borrow(), expected_calls);
+    }
 }
 
 #[test]

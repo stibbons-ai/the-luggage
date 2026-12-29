@@ -2,6 +2,7 @@ use axum::{
     http::{Method, StatusCode},
     routing::any,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::*;
 use crate::{
@@ -14,6 +15,33 @@ const NO_PEER: &str = "http://127.0.0.1:0";
 
 fn origin(listener: &TcpListener) -> String {
     format!("http://{}", listener.local_addr().unwrap())
+}
+
+fn disconnecting_peer(path: String) -> (String, Peer, mpsc::Receiver<()>) {
+    let listener = bind("127.0.0.1:0");
+    let url = origin(&listener);
+    let (observed, requests) = mpsc::channel();
+    let peer = Peer::run(listener, move |listener| async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some("GET"), "{line:?}");
+            assert_eq!(fields.next(), Some(path.as_str()), "{line:?}");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            observed.send(()).unwrap();
+        }
+    });
+    (url, peer, requests)
 }
 
 fn search_reply(server: &Server, mode: &str) -> Value {
@@ -141,6 +169,17 @@ fn search_names_each_peer_failure_and_does_not_create_the_collection() {
     succeeded(&server, &id);
     server.terminate();
 
+    let (vault, _) = luggage_sqlite::SqliteStore::open(
+        &fixture.vault,
+        luggage_domain::VaultName::new("work".into()).unwrap(),
+        luggage_ollama::model(),
+    )
+    .unwrap();
+    let (dropped_ollama, ollama_peer, tags) = disconnecting_peer("/api/tags".into());
+    let (dropped_vectors, vector_peer, collections) =
+        disconnecting_peer(format!("/collections/luggage-{}", vault.vault_id()));
+    drop(vault);
+
     let embeddings = bind("127.0.0.1:0");
     let vectors = bind("127.0.0.1:0");
     let missing = bind("127.0.0.1:0");
@@ -167,6 +206,8 @@ fn search_names_each_peer_failure_and_does_not_create_the_collection() {
     for (embedding_url, vector_url, cause) in [
         (NO_PEER, online_vectors.as_str(), "embedding_connect"),
         (online_ollama.as_str(), NO_PEER, "vector_connect"),
+        (&dropped_ollama, &online_vectors, "embedding_transport"),
+        (&online_ollama, &dropped_vectors, "vector_transport"),
         (&stalled_ollama, &online_vectors, "embedding_timeout"),
         (&online_ollama, &stalled_vectors, "vector_timeout"),
         (
@@ -218,6 +259,8 @@ fn search_names_each_peer_failure_and_does_not_create_the_collection() {
         });
         let expected = expect_degraded(&replies[0], cause);
         assert_eq!(replies[1]["error"], expected);
+        assert!(!replies[0].to_string().contains("private-peer-body"));
+        assert!(!replies[1].to_string().contains("private-"));
         let mut events = vec![expected.clone(); 4];
         if cause == "vector_collection_missing" {
             let hybrid = cli.search(SEARCH_QUERY, &["--source", "private-note"]);
@@ -229,6 +272,9 @@ fn search_names_each_peer_failure_and_does_not_create_the_collection() {
         server.terminate();
         assert_attributed(&server.seen, &events);
     }
+    drop((ollama_peer, vector_peer));
+    assert_eq!(tags.into_iter().count(), 4);
+    assert_eq!(collections.into_iter().count(), 4);
     assert_eq!(consumed.try_iter().count(), 4);
     assert_eq!(methods.try_iter().collect::<Vec<_>>(), vec![Method::GET; 5]);
 }
