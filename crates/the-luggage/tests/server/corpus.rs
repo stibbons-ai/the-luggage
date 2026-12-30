@@ -38,6 +38,7 @@ fn rows<T: DeserializeOwned>(input: &str) -> Vec<T> {
 }
 
 fn ingest(server: &Server) -> (BTreeMap<&'static str, String>, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
     let memories = MEMORIES
         .lines()
         .map(|line| serde_json::from_str::<Memory>(line).unwrap())
@@ -51,14 +52,24 @@ fn ingest(server: &Server) -> (BTreeMap<&'static str, String>, Vec<String>) {
         .chunks(luggage_application::MAX_JOB_SOURCES)
         .enumerate()
         .map(|(batch, sources)| {
-            let reply = server.tool(
-                "luggage_ingest",
-                json!({"request_id":format!("corpus-{batch}"), "sources":sources}),
-            );
-            reply["result"]["structuredContent"]["job_id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{reply}"))
-                .to_owned()
+            let args = json!({"request_id":format!("corpus-{batch}"), "sources":sources});
+            loop {
+                let reply = server.tool("luggage_ingest", args.clone());
+                let content = &reply["result"]["structuredContent"];
+                if let Some(id) = content["job_id"].as_str() {
+                    break id.to_owned();
+                }
+                let error = &content["error"];
+                if error["cause"] != "storage_busy" || error["effect"] != "not_applied" {
+                    panic!("{reply}");
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                );
+                assert!(Instant::now() < deadline, "{reply}");
+            }
         })
         .collect();
     (memories, jobs)
