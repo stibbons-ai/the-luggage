@@ -2,6 +2,8 @@
 
 Status: Accepted; amends [ADR 0015](0015-separate-source-identity-from-content.md), [ADR 0031](0031-use-durare-for-source-revision-workflows.md), [ADR 0032](0032-default-to-qwen3-embedding-4b.md) and [ADR 0034](0034-adopt-durare-after-vault-acceptance.md).
 
+Amended by [ADR 0036](0036-implement-scoped-hybrid-search.md) for vault schema and search.
+
 Use synchronous embedding, vector-store and semantic-store ports. Implement Ollama and Qdrant over plain loopback HTTP/JSON with bounded request time, bounded replies, no proxy and no redirects. Do not start or contact peers to admit clients. Use one cosine Qdrant collection per vault, named `luggage-<vault UUID>`. Generate the UUID at vault creation; a new vault with the same name does not share the old Qdrant collection.
 
 Vault schema 4 records the UUID and the model name, digest, dimensions and both prefixes. Refuse an incompatible model or schema at open; recover older vaults by replaying originals, not by rewriting them. Before each embedding call verify the installed digest, and check every returned vector's dimension. Check the Qdrant collection's dimension and distance. A tag replaced between digest verification and embedding can escape that check.

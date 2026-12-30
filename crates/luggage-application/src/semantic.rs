@@ -1,7 +1,8 @@
-use std::fmt;
+use std::{fmt, time::Instant};
 
 use luggage_domain::{
-    ContentHash, DomainError, EffectStatus, ErrorCode, Retryability, RevisionId, SourceKey,
+    ContentHash, DomainError, EffectStatus, EmbeddingModel, ErrorCode, Retryability, RevisionId,
+    SourceKey,
 };
 use uuid::Uuid;
 
@@ -10,6 +11,9 @@ use crate::StoreError;
 pub trait Embedder {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError>;
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
+    /// Verify the model and attempt one query under the given deadline.
+    /// Return `DeadlineElapsed` if the deadline passes before the next request is sent.
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError>;
 }
 
 pub trait VectorStore {
@@ -20,6 +24,61 @@ pub trait VectorStore {
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError>;
     /// Return success only after every point is confirmed.
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError>;
+    /// Check the collection without creating it; return at most one page in similarity order.
+    /// Apply scope and exclusions before limiting.
+    /// Return `DeadlineElapsed` if the deadline passes before the next request is sent.
+    fn search(
+        &self,
+        query: VectorSearch<'_>,
+        deadline: Instant,
+    ) -> Result<Vec<VectorMatch>, VectorError>;
+}
+
+/// Own the shared peer clients outside async executors for the server's lifetime.
+pub struct SemanticPeers {
+    pub embedder: Box<dyn Embedder + Send + Sync>,
+    pub vectors: Box<dyn VectorStore + Send + Sync>,
+    pub model: EmbeddingModel<'static>,
+}
+
+impl SemanticPeers {
+    pub fn new(
+        embedder: impl Embedder + Send + Sync + 'static,
+        vectors: impl VectorStore + Send + Sync + 'static,
+        model: EmbeddingModel<'static>,
+    ) -> Self {
+        Self {
+            embedder: Box::new(embedder),
+            vectors: Box::new(vectors),
+            model,
+        }
+    }
+
+    pub fn search(&self) -> crate::SemanticSearch<'_> {
+        crate::SemanticSearch::new(self.embedder.as_ref(), self.vectors.as_ref(), self.model)
+    }
+}
+
+pub struct VectorSearch<'a> {
+    pub vector: &'a [f32],
+    pub revision_hashes: &'a [ContentHash],
+    pub source: Option<&'a SourceKey>,
+    /// Confirm exhaustion without relying on approximate neighbor recall.
+    pub exact: bool,
+    /// Exclude every chunk sharing the source key, hash and memory position.
+    pub excluded_memories: &'a [PointPayload],
+    pub excluded_points: &'a [PointId],
+}
+
+impl VectorSearch<'_> {
+    pub const PAGE_SIZE: usize = 64;
+}
+
+#[derive(Debug)]
+pub struct VectorMatch {
+    pub id: PointId,
+    /// Malformed payloads retain the point ID so paging can exclude them.
+    pub payload: Option<PointPayload>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -112,6 +171,7 @@ pub struct Point {
     pub vector: Vec<f32>,
 }
 
+#[derive(Clone, Debug)]
 pub struct PointPayload {
     pub key: SourceKey,
     pub hash: ContentHash,
@@ -124,6 +184,8 @@ pub struct PointPayload {
 pub enum EmbedError {
     Connect,
     Timeout,
+    /// The deadline passed before the next request was sent.
+    DeadlineElapsed,
     Transport,
     Http,
     ReplyTooLarge,
@@ -145,6 +207,7 @@ impl From<EmbedError> for DomainError {
         let cause = match error {
             EmbedError::Connect => "embedding_connect",
             EmbedError::Timeout => "embedding_timeout",
+            EmbedError::DeadlineElapsed => "search_time_exhausted",
             EmbedError::Transport => "embedding_transport",
             EmbedError::Http => "embedding_http",
             EmbedError::ReplyTooLarge => "embedding_reply_too_large",
@@ -179,12 +242,15 @@ impl From<EmbedError> for DomainError {
 pub enum VectorError {
     Connect,
     Timeout,
+    /// The deadline passed before the next request was sent.
+    DeadlineElapsed,
     Transport,
     Http,
     ReplyTooLarge,
     ReplyTruncated,
     ReplyInvalid,
     CollectionMismatch,
+    CollectionMissing,
     CollectionCreating,
     Acknowledged,
     WaitTimeout,
@@ -212,16 +278,24 @@ impl From<VectorReadError> for DomainError {
 }
 
 impl VectorError {
+    pub fn search_failure(self) -> DomainError {
+        let mut error = self.domain("search", EffectStatus::NotApplied);
+        error.code = ErrorCode::SemanticSearchUnavailable;
+        error
+    }
+
     fn domain(self, operation: &'static str, effect: EffectStatus) -> DomainError {
         let cause = match self {
             Self::Connect => "vector_connect",
             Self::Timeout => "vector_timeout",
+            Self::DeadlineElapsed => "search_time_exhausted",
             Self::Transport => "vector_transport",
             Self::Http => "vector_http",
             Self::ReplyTooLarge => "vector_reply_too_large",
             Self::ReplyTruncated => "vector_reply_truncated",
             Self::ReplyInvalid => "vector_reply_invalid",
             Self::CollectionMismatch => "vector_collection_mismatch",
+            Self::CollectionMissing => "vector_collection_missing",
             Self::CollectionCreating => "vector_collection_creating",
             Self::Acknowledged => "vector_acknowledged_only",
             Self::WaitTimeout => "vector_wait_timeout",

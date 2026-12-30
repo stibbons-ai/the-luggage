@@ -1,6 +1,8 @@
 mod tokenizer;
 
-use std::time::Duration;
+pub const MAX_TOKENIZER_INPUT_BYTES: usize = 64 * 1024;
+
+use std::time::{Duration, Instant};
 
 use luggage_application::{EmbedError, Embedder, MAX_INDEX_BATCH};
 use luggage_domain::EmbeddingModel;
@@ -49,16 +51,17 @@ impl Embedder for Ollama {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        match self.embed_once(inputs) {
+        match self.embed_once(inputs, None) {
             Ok(vectors) => return Ok(vectors),
             Err(CallError::Failure(error)) => return Err(error),
             Err(CallError::Refusal(_)) => (),
         }
         // A short probe separates a refused input from an unhealthy model or peer.
-        self.embed_once(&["test"]).map_err(CallError::retryable)?;
+        self.embed_once(&["test"], None)
+            .map_err(CallError::retryable)?;
         let mut vectors = Vec::with_capacity(inputs.len());
         for &input in inputs {
-            match self.embed_once(&[input]) {
+            match self.embed_once(&[input], None) {
                 Ok(mut vector) => {
                     vectors.push(vector.pop().expect("validated singleton embedding"))
                 }
@@ -67,10 +70,18 @@ impl Embedder for Ollama {
         }
         Ok(vectors)
     }
+
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        self.embed_once(&[input], Some(deadline))
+            .map(|mut vectors| vectors.pop().expect("validated singleton embedding"))
+            .map_err(|error| match error {
+                CallError::Failure(error) | CallError::Refusal(error) => error,
+            })
+    }
 }
 
 impl Ollama {
-    fn verify_model(&self) -> Result<(), EmbedError> {
+    fn verify_model(&self, deadline: Option<Instant>) -> Result<(), EmbedError> {
         let reply = self
             .0
             .request(
@@ -78,7 +89,7 @@ impl Ollama {
                 "/api/tags",
                 None,
                 None,
-                TAG_DEADLINE,
+                remaining(deadline, TAG_DEADLINE)?,
                 MAX_TAGS_REPLY,
             )
             .map_err(map_http)?;
@@ -110,7 +121,11 @@ impl Ollama {
         Ok(())
     }
 
-    fn embed_once(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, CallError> {
+    fn embed_once(
+        &self,
+        inputs: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, CallError> {
         #[derive(Serialize)]
         struct Options {
             num_ctx: u32,
@@ -129,7 +144,7 @@ impl Ollama {
             options: Options { num_ctx: CONTEXT },
         })
         .expect("embedding request is serializable");
-        self.verify_model()?;
+        self.verify_model(deadline)?;
         let reply = self
             .0
             .request(
@@ -137,7 +152,7 @@ impl Ollama {
                 "/api/embed",
                 None,
                 Some(body),
-                EMBED_DEADLINE,
+                remaining(deadline, EMBED_DEADLINE)?,
                 MAX_EMBED_REPLY,
             )
             .map_err(map_http)?;
@@ -177,7 +192,23 @@ impl Ollama {
                 return Err(EmbedError::VectorNonFinite.into());
             }
         }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            return Err(EmbedError::Timeout.into());
+        }
         Ok(embeddings)
+    }
+}
+
+fn remaining(deadline: Option<Instant>, cap: Duration) -> Result<Duration, EmbedError> {
+    match deadline {
+        None => Ok(cap),
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .map(|time| time.min(cap))
+            .ok_or(EmbedError::DeadlineElapsed),
     }
 }
 

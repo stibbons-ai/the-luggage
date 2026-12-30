@@ -1,12 +1,13 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
+    time::Instant,
 };
 
 use luggage_application::{
     EmbedError, Embedder, IndexBatch, IndexCursor, IndexError, Indexing, MAX_EMBEDDING_TOKENS,
     MissingPoints, Point, PointId, SemanticMemory, SemanticStore, SemanticStoreError, VectorError,
-    VectorReadError, VectorStore,
+    VectorMatch, VectorReadError, VectorSearch, VectorStore,
 };
 use luggage_domain::{ContentHash, EffectStatus, EmbeddingModel, RevisionId, SourceKey};
 
@@ -110,6 +111,10 @@ impl Embed {
     }
 }
 impl Embedder for Embed {
+    fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+        unreachable!("indexing only")
+    }
+
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
         Ok(input.len())
     }
@@ -152,6 +157,10 @@ impl Points {
 }
 
 impl VectorStore for Points {
+    fn search(&self, _: VectorSearch<'_>, _: Instant) -> Result<Vec<VectorMatch>, VectorError> {
+        unreachable!("indexing only")
+    }
+
     fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
         self.lookups.set(self.lookups.get() + 1);
         if ids.is_empty() && self.fail_empty_lookup.replace(false) {
@@ -548,6 +557,10 @@ fn chunk_boundaries_prefer_structure_and_preserve_every_non_whitespace_byte() {
 fn chunk_boundaries_fall_back_by_token_density_without_losing_content() {
     struct DenseEmbed;
     impl Embedder for DenseEmbed {
+        fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
         fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
             let light = input.bytes().filter(|&b| b == b'a').count();
             Ok(light.div_ceil(32)
@@ -910,6 +923,10 @@ fn partial_batch_replays_only_the_missing_input_and_point() {
 fn malformed_embeddings_from_a_port_never_reach_upsert() {
     struct Faulty(Vec<Vec<f32>>);
     impl Embedder for Faulty {
+        fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
         fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
             Ok(input.len())
         }

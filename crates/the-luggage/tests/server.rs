@@ -1,12 +1,34 @@
+#[path = "server/corpus.rs"]
+mod corpus;
 #[path = "server/peer.rs"]
 mod peer;
 #[path = "server/refusals.rs"]
 mod refusals;
 #[path = "server/resilience.rs"]
 mod resilience;
+#[path = "server/search.rs"]
+mod search_cases;
 #[path = "server/semantic.rs"]
 mod semantic;
 mod support;
+
+#[test]
+fn search_defaults_to_hybrid_and_accepts_explicit_modes() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    for mode in [None, Some("hybrid"), Some("lexical"), Some("semantic")] {
+        let mut args = json!({"query":"needle"});
+        if let Some(mode) = mode {
+            args["mode"] = json!(mode);
+        }
+        let reply = server.tool("luggage_search", args);
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            json!({"schema_version":1, "vault":"work", "mode":mode.unwrap_or("hybrid"),
+                "degraded":null, "hits":[], "omitted_hits":0})
+        );
+    }
+}
 
 use std::{
     fs,
@@ -171,7 +193,7 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
             command.arg("--");
         }
         command
-            .args([query, "--config"])
+            .args([query, "--mode", "lexical", "--config"])
             .arg(&client)
             .env("LUGGAGE_TEST_TOKEN", TOKEN);
         if json {
@@ -183,8 +205,9 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
         "luggage_search",
         json!({"query":"Gru\u{308}ße", "mode":"lexical"}),
     );
-    let expected = json!({"schema_version":1,"vault":"work","mode":"lexical","hits":[{
-        "source":{"key":"example","sha256":status["sources"][0]["sha256"]},
+    let expected = json!({"schema_version":1,"vault":"work","mode":"lexical","degraded":null,"omitted_hits":0,"hits":[{
+        "source":{"key":"example","sha256":status["sources"][0]["sha256"],"type":"markdown"},
+        "recorded_at_unix_ms":status["accepted_at_unix_ms"],
         "heading":heading,"position":0,"excerpt":original,"match_methods":["lexical"]
     }]});
     assert_eq!(reply["result"]["structuredContent"], expected);
@@ -228,8 +251,8 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
         errors.push(reply["result"]["structuredContent"]["error"].clone());
     }
     for args in [
-        json!({"query":"x"}),
-        json!({"query":"x","mode":"hybrid"}),
+        json!({"query":"x","mode":"unknown"}),
+        json!({"query":"x","mode":null}),
         json!({"query":"x","mode":{"lexical":null}}),
         json!({"query":"nul\0","mode":"lexical"}),
     ] {
@@ -575,8 +598,17 @@ fn tools_list_exposes_all_input_schemas() {
     assert_eq!(
         *schemas["luggage_search"],
         json!({
-            "type":"object","required":["query","mode"],"additionalProperties":false,
-            "properties":{"query":{"type":"string","maxLength":4096},"mode":{"type":"string","enum":["lexical"]}}
+            "type":"object","required":["query"],"additionalProperties":false,
+            "properties":{
+                "query":{"type":"string","minLength":1,"maxLength":4096},
+                "mode":{"type":"string","default":"hybrid","enum":["hybrid","lexical","semantic"]},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":10},
+                "max_tokens":{"type":"integer","minimum":512,"maximum":16384,"default":4096},
+                "source":{"type":"string","minLength":1,"maxLength":1024},
+                "source_type":{"type":"string","enum":["markdown","session"]},
+                "recorded_from_unix_ms":{"type":"integer","minimum":0,"maximum":i64::MAX},
+                "recorded_until_unix_ms":{"type":"integer","minimum":1,"maximum":i64::MAX},
+            }
         })
     );
 }

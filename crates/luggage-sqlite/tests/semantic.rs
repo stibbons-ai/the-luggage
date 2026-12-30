@@ -41,7 +41,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         "extraction is still pending"
     );
     assert!(!store.has_ready_memories().unwrap());
-    let at_limit = "ä".repeat(luggage_domain::LexicalHit::MAX_HEADING_BYTES / 2);
+    let at_limit = "ä".repeat(luggage_domain::SearchHit::MAX_HEADING_BYTES / 2);
     for (id, heading, expected) in [
         (a_revision, at_limit.clone(), Some(at_limit.as_str())),
         (b_revision, format!("{at_limit}a"), None),

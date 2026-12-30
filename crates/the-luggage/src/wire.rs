@@ -1,5 +1,5 @@
 use luggage_domain::{
-    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability, SearchResult,
+    AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,21 +23,6 @@ pub fn receipt(job: &AcceptedJob) -> Value {
     });
     result["sources"] = Value::Array(sources);
     result
-}
-
-pub fn search(result: &SearchResult) -> Value {
-    let hits = result
-        .hits
-        .iter()
-        .map(|hit| {
-            json!({
-                "source": {"key": hit.key.as_str(), "sha256": hit.hash.to_string()},
-                "heading": hit.heading, "position": hit.position, "excerpt": hit.excerpt,
-                "match_methods": ["lexical"],
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({"schema_version": 1, "vault": result.vault.as_str(), "mode": "lexical", "hits": hits})
 }
 
 pub fn error(error: &DomainError) -> Value {

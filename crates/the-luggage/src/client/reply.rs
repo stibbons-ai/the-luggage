@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 
 use luggage_domain::{
-    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalHit, LexicalState, RequestId,
-    Retryability, SearchResult, SemanticState, SourceKey, SourceReceipt, VaultName,
+    AcceptedJob, ContentHash, EffectStatus, ErrorCode, JobId, LexicalState, MatchMethod, RequestId,
+    Retryability, SearchHit, SearchLimit, SearchMode, SemanticState, SourceKey, SourceReceipt,
+    SourceType, VaultName,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use crate::wire;
+use crate::{search_wire, wire};
 
 // Keep payloads raw until their typed decoder can reject duplicate members.
 #[derive(Deserialize)]
@@ -65,30 +66,6 @@ struct Source {
 }
 
 #[derive(Deserialize)]
-struct SearchReply {
-    schema_version: u32,
-    vault: String,
-    mode: String,
-    hits: Vec<Hit>,
-}
-
-#[derive(Deserialize)]
-struct Hit {
-    source: Provenance,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    heading: Option<String>,
-    position: u64,
-    excerpt: String,
-    match_methods: [String; 1],
-}
-
-#[derive(Deserialize)]
-struct Provenance {
-    key: String,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
 struct Failure {
     schema_version: u32,
     error: FailureBody,
@@ -107,11 +84,17 @@ struct FailureBody {
     job_id: Option<String>,
 }
 
-/// Rebuilds a reply from validated peer fields; `None` selects lexical search.
+#[derive(Clone, Copy)]
+pub(super) enum Expected<'a> {
+    Job(&'a JobId),
+    Search(SearchMode, SearchLimit),
+}
+
+/// Rebuilds a reply from validated peer fields.
 pub(super) fn decode(
     body: &[u8],
     http_ok: bool,
-    id: Option<&JobId>,
+    expected: Expected<'_>,
     token: &str,
 ) -> Option<(bool, Value)> {
     let envelope: Envelope = object(body)?;
@@ -139,10 +122,11 @@ pub(super) fn decode(
     } else {
         return None;
     };
-    let value = match (success, id) {
-        (true, Some(id)) => receipt(object(payload)?, id, token)?,
-        (true, None) => search(object(payload)?, token)?,
-        (false, _) => failure(object(payload)?, id, token)?,
+    let value = match (success, expected) {
+        (true, Expected::Job(id)) => receipt(object(payload)?, id, token)?,
+        (true, Expected::Search(mode, limit)) => search(object(payload)?, mode, limit, token)?,
+        (false, Expected::Job(id)) => failure(object(payload)?, Some(id), token)?,
+        (false, Expected::Search(..)) => failure(object(payload)?, None, token)?,
     };
     Some((success, value))
 }
@@ -182,7 +166,7 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
             }
             Some(SourceReceipt {
                 key: SourceKey::new(source.key)?,
-                hash: hash(&source.sha256)?,
+                hash: ContentHash::parse(&source.sha256)?,
                 bytes: source.bytes,
                 lexical,
                 semantic,
@@ -206,50 +190,65 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
     .then(|| wire::receipt(&job))
 }
 
-fn search(reply: SearchReply, token: &str) -> Option<Value> {
+fn search(
+    reply: search_wire::Reply,
+    mode: SearchMode,
+    limit: SearchLimit,
+    token: &str,
+) -> Option<Value> {
+    let token_number = token.parse::<u64>().ok().filter(|n| n.to_string() == token);
     if reply.schema_version != 1
-        || reply.mode != "lexical"
+        || reply.mode != mode.as_str()
+        || reply.hits.len().checked_add(reply.omitted_hits)? > limit.get()
         || reply.vault.contains(token)
-        || reply.hits.len() > SearchResult::MAX_HITS
+        || token_number.is_some_and(|n| usize::try_from(n).ok() == Some(reply.omitted_hits))
+    {
+        return None;
+    }
+    VaultName::new(reply.vault.clone())?;
+    if let Some(degraded) = &reply.degraded
+        && (mode != SearchMode::Hybrid
+            || degraded.code != ErrorCode::SemanticSearchUnavailable.as_str()
+            || !identifier(&degraded.cause)
+            || degraded.cause.contains(token)
+            || Retryability::parse(&degraded.retryability).is_none())
     {
         return None;
     }
     let mut keys = BTreeSet::new();
-    let hits = reply
-        .hits
-        .into_iter()
-        .map(|hit| {
-            if hit.source.key.contains(token)
-                || hit.source.sha256.contains(token)
-                || hit.excerpt.is_empty()
-                || hit.excerpt.len() > LexicalHit::MAX_EXCERPT_BYTES
-                || hit
-                    .heading
-                    .as_ref()
-                    .is_some_and(|heading| heading.len() > LexicalHit::MAX_HEADING_BYTES)
-                || hit.match_methods != ["lexical"]
-            {
-                return None;
+    for hit in &reply.hits {
+        let lexical_only = mode == SearchMode::Lexical || reply.degraded.is_some();
+        let mut matched = (false, false);
+        for method in &hit.match_methods {
+            match MatchMethod::parse(method)? {
+                MatchMethod::Lexical if mode != SearchMode::Semantic && !matched.0 => {
+                    matched.0 = true;
+                }
+                MatchMethod::Semantic if !lexical_only && !matched.1 => matched.1 = true,
+                _ => return None,
             }
-            Some(LexicalHit {
-                key: SourceKey::new(hit.source.key)?,
-                hash: hash(&hit.source.sha256)?,
-                heading: hit.heading,
-                position: hit.position,
-                excerpt: hit.excerpt,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if hits
-        .iter()
-        .any(|hit| !keys.insert((&hit.key, hit.position)))
-    {
-        return None;
+        }
+        if matched == (false, false)
+            || hit.recorded_at_unix_ms < 0
+            || token_number == Some(hit.position)
+            || token_number == Some(hit.recorded_at_unix_ms as u64)
+            || hit.source.key.contains(token)
+            || hit.source.sha256.contains(token)
+            || hit.excerpt.is_empty()
+            || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
+            || hit
+                .heading
+                .as_ref()
+                .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
+            || !keys.insert((&hit.source.key, hit.position))
+        {
+            return None;
+        }
+        SourceKey::new(hit.source.key.clone())?;
+        ContentHash::parse(&hit.source.sha256)?;
+        SourceType::parse(&hit.source.kind)?;
     }
-    Some(wire::search(&SearchResult {
-        vault: VaultName::new(reply.vault)?,
-        hits,
-    }))
+    serde_json::to_value(reply).ok()
 }
 
 fn failure(
@@ -285,18 +284,71 @@ fn identifier(value: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
-fn hash(text: &str) -> Option<ContentHash> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    if text.len() != 64 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_tokens_matching_protocol_constants_are_not_echoes() {
+        let expected = |mode| Expected::Search(mode, SearchLimit::default());
+        let degraded = json!({"code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable"});
+        let hit = json!({
+            "source":{"key":"notes","sha256":"ab".repeat(32),"type":"markdown"},
+            "heading":"title","position":2,"recorded_at_unix_ms":34,"excerpt":"passage",
+            "match_methods":["lexical"]
+        });
+        let success = json!({"schema_version":1,"vault":"work","mode":"hybrid",
+            "degraded":degraded,"hits":[hit],"omitted_hits":0});
+        let error = json!({"schema_version":1,"error":{
+            "code":"semantic_search_unavailable","cause":"embedding_connect","retryability":"retryable",
+            "effect":"not_applied","operation":"search","request_id":"request"
+        }});
+        let unwrap = |reply: &Value, mode, token, failed| {
+            let frame = json!({"jsonrpc":"2.0","id":1,"result":{
+                "isError":failed,"structuredContent":reply
+            }});
+            decode(frame.to_string().as_bytes(), true, expected(mode), token)
+        };
+        for token in [
+            "lexical",
+            "hybrid",
+            "1",
+            "markdown",
+            "retryable",
+            "semantic_search_unavailable",
+            "itl",
+            "ass",
+        ] {
+            assert!(
+                unwrap(&success, SearchMode::Hybrid, token, false)
+                    .unwrap()
+                    .0,
+                "{token}"
+            );
+            assert!(
+                !unwrap(&error, SearchMode::Semantic, token, true).unwrap().0,
+                "{token}"
+            );
+        }
+        for (path, token) in [
+            ("/vault", "or"),
+            ("/degraded/cause", "connect"),
+            ("/hits/0/source/key", "note"),
+            ("/hits/0/source/sha256", "abab"),
+            ("/hits/0/position", "2"),
+            ("/hits/0/recorded_at_unix_ms", "34"),
+            ("/omitted_hits", "0"),
+        ] {
+            assert!(
+                unwrap(&success, SearchMode::Hybrid, token, false).is_none(),
+                "{path}"
+            );
+        }
+        for token in ["search", "connect", "request"] {
+            assert!(
+                unwrap(&error, SearchMode::Semantic, token, true).is_none(),
+                "{token}"
+            );
+        }
     }
-    let mut bytes = [0; 32];
-    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(ContentHash::new(bytes))
 }

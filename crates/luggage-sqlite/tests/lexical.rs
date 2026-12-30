@@ -2,12 +2,42 @@ use std::time::{Duration, Instant};
 
 use luggage_application::{
     Extraction, ExtractionStore, Ingestion, IngestionStore, MemoryExtractor, PreparedSource,
-    SearchStore,
+    ReciprocalRankFusion, Search, SearchOutcome, SearchStore, SearchStrategy,
 };
 use luggage_domain::{
-    ContentHash, JobId, LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName,
+    ContentHash, DomainError, JobId, LexicalState, Memory, RequestId, SearchFilters, SearchLimit,
+    SearchQuery, SourceKey, VaultName,
 };
 use luggage_sqlite::SqliteStore;
+
+trait LexicalSearch {
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchOutcome, DomainError>;
+}
+
+impl LexicalSearch for SqliteStore {
+    fn search(&self, query: &SearchQuery, deadline: Instant) -> Result<SearchOutcome, DomainError> {
+        Search::new(self, &ReciprocalRankFusion).run(
+            query,
+            &SearchFilters::default(),
+            SearchLimit::default(),
+            SearchStrategy::Lexical,
+            deadline,
+            &|_| unreachable!("lexical search cannot degrade"),
+        )
+    }
+}
+
+#[test]
+fn sqlite_obeys_the_search_store_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    luggage_contracts::search_store_contract(&store);
+}
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
@@ -32,7 +62,7 @@ fn submit_revision(store: &SqliteStore, id: &str, hash: u8) -> (JobId, luggage_d
 
 #[test]
 fn lexical_phrase_limit_counts_tokens_not_bytes() {
-    use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
+    use luggage_domain::{EffectStatus, ErrorCode, Retryability};
 
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = SqliteStore::open(
@@ -60,7 +90,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
         assert_eq!(search(text).unwrap().hits[0].excerpt, body);
     }
     for text in [over_limit.clone(), format!("needle {over_limit}")] {
-        let error = DomainError::from(search(&text).expect_err("oversize phrase found a hit"));
+        let error = search(&text).expect_err("oversize phrase found a hit");
         assert_eq!(
             (
                 error.code,
@@ -82,7 +112,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
 
 #[test]
 fn expired_search_leaves_the_connection_usable() {
-    use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
+    use luggage_domain::{EffectStatus, ErrorCode, Retryability};
 
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = SqliteStore::open(
@@ -102,7 +132,7 @@ fn expired_search_leaves_the_connection_usable() {
         )
         .unwrap();
     let query = SearchQuery::new("needle".into()).unwrap();
-    let error = DomainError::from(store.search(&query, Instant::now()).unwrap_err());
+    let error = store.search(&query, Instant::now()).unwrap_err();
     assert_eq!(
         (
             error.code,
@@ -118,11 +148,11 @@ fn expired_search_leaves_the_connection_usable() {
             "operation_deadline",
             Retryability::Retryable,
             EffectStatus::NotApplied,
-            Some(rusqlite::ffi::SQLITE_INTERRUPT)
+            None
         )
     );
     let no_tokens = SearchQuery::new("-".into()).unwrap();
-    let error = DomainError::from(store.search(&no_tokens, Instant::now()).unwrap_err());
+    let error = store.search(&no_tokens, Instant::now()).unwrap_err();
     assert_eq!(error.code, ErrorCode::DeadlineExceeded);
     assert_eq!(error.cause, "operation_deadline");
 
@@ -285,8 +315,19 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
         .unwrap()
         .execute("DELETE FROM memories WHERE position=11", [])
         .unwrap();
-    let error = luggage_domain::DomainError::from(store.search(&query, deadline()).unwrap_err());
+    let error = store.search(&query, deadline()).unwrap_err();
     assert_eq!(error.cause, "storage_corrupt");
+    let other = SourceKey::new("excluded".into()).unwrap();
+    let filters = SearchFilters::new(Some(other), None, None, None).unwrap();
+    let error = DomainError::from(
+        store
+            .lexical_candidates(&query, &filters, deadline())
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (error.cause, error.diagnostic_code),
+        ("storage_corrupt", Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB))
+    );
 }
 
 #[test]
@@ -319,7 +360,11 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
             .collect::<Vec<_>>(),
         [0, 1, 2]
     );
-    assert_eq!(search("Foo foo foo! bar"), expected);
+    let repeated = search("Foo foo foo! bar");
+    assert_eq!(
+        (repeated.vault, repeated.hits),
+        (expected.vault, expected.hits)
+    );
     let phrases = search("foo-bar bar-foo");
     assert_eq!(
         phrases
@@ -329,7 +374,11 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
             .collect::<Vec<_>>(),
         [2]
     );
-    assert_eq!(search("foo-bar FOO.Bar! bar-foo"), phrases);
+    let repeated = search("foo-bar FOO.Bar! bar-foo");
+    assert_eq!(
+        (repeated.vault, repeated.hits),
+        (phrases.vault, phrases.hits)
+    );
 }
 
 #[test]
@@ -443,7 +492,7 @@ fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
             let _ = send.send((result, start.elapsed()));
         }
     });
-    let size = luggage_domain::LexicalHit::MAX_EXCERPT_BYTES;
+    let size = luggage_domain::SearchHit::MAX_EXCERPT_BYTES;
     for expected in [
         &dense[..size],
         &sparse[sparse.ceil_char_boundary(sparse.len() - size)..],
@@ -583,23 +632,21 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
         assert_eq!(hits.len(), 1, "{query}");
         let excerpt = &hits[0].excerpt;
         assert!(excerpt.contains("Grüße"));
-        assert!(excerpt.len() <= luggage_domain::LexicalHit::MAX_EXCERPT_BYTES);
+        assert!(excerpt.len() <= luggage_domain::SearchHit::MAX_EXCERPT_BYTES);
         assert!(long.contains(excerpt));
     }
     let hits = search("a");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].position, 3);
     assert!(huge_match.starts_with(&hits[0].excerpt));
-    assert!(hits[0].excerpt.len() <= luggage_domain::LexicalHit::MAX_EXCERPT_BYTES);
+    assert!(hits[0].excerpt.len() <= luggage_domain::SearchHit::MAX_EXCERPT_BYTES);
     rusqlite::Connection::open(path)
         .unwrap()
         .execute("DELETE FROM memories WHERE position=0", [])
         .unwrap();
-    let error = luggage_domain::DomainError::from(
-        store
-            .search(&SearchQuery::new("NEAR".into()).unwrap(), deadline())
-            .unwrap_err(),
-    );
+    let error = store
+        .search(&SearchQuery::new("NEAR".into()).unwrap(), deadline())
+        .unwrap_err();
     assert_eq!(
         (error.operation, error.cause),
         ("search", "storage_corrupt")

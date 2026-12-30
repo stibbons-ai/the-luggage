@@ -1,4 +1,10 @@
-use std::{io::Write, net::TcpListener, sync::mpsc, thread, time::Duration};
+use std::{
+    io::Write,
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use luggage_application::{EmbedError, Embedder};
 use luggage_contracts::{
@@ -7,6 +13,95 @@ use luggage_contracts::{
 };
 use luggage_ollama::{Ollama, model};
 use serde_json::{Value, json};
+
+#[test]
+fn query_skips_expired_calls_and_does_not_probe_one_refusal() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        adapter.embed_query("private", Instant::now()),
+        Err(EmbedError::DeadlineElapsed)
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            serve_once(&listener, |request| {
+                assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+                (200, tags(model().digest()))
+            });
+            serve_once(&listener, |request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["input"], json!(["private"]));
+                assert_eq!(body["truncate"], false);
+                (413, "".into())
+            });
+        });
+        assert_eq!(
+            adapter.embed_query("private", Instant::now() + Duration::from_secs(2)),
+            Err(EmbedError::ContextLimit),
+        );
+        server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+}
+
+#[test]
+fn query_deadline_bounds_a_stalled_tags_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    thread::scope(|scope| {
+        let (release, stalled) = mpsc::channel::<()>();
+        let server = scope.spawn(move || {
+            serve_raw_once(&listener, |request, _socket| {
+                assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+                assert!(matches!(
+                    stalled.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+        });
+        let start = Instant::now();
+        let result = adapter.embed_query("private", start + Duration::from_millis(500));
+        let elapsed = start.elapsed();
+        drop(release);
+        server.join().unwrap();
+        assert_eq!(result, Err(EmbedError::Timeout));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn query_deadline_bounds_a_stalled_embed_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    thread::scope(|scope| {
+        let (release, stalled) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            serve_once(&listener, |_| (200, tags(model().digest())));
+            serve_raw_once(&listener, |request, _| {
+                assert_eq!(request.line.trim_end(), "POST /api/embed HTTP/1.1");
+                assert!(matches!(
+                    stalled.recv_timeout(Duration::from_secs(2)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+        });
+        let result = adapter.embed_query("private", Instant::now() + Duration::from_millis(500));
+        drop(release);
+        assert_eq!(result, Err(EmbedError::Timeout));
+    });
+}
 
 fn tags(digest: &str) -> String {
     json!({"models": [{"name": model().name(), "digest": digest}]}).to_string()
@@ -105,7 +200,7 @@ fn stand_in_obeys_embedder_contract() {
     let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     thread::scope(|scope| {
         scope.spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 serve_once(&listener, |_| (200, tags(model().digest())));
                 serve_once(&listener, |request| {
                     let body: Value = serde_json::from_slice(&request.body).unwrap();

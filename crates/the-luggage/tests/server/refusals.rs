@@ -280,7 +280,7 @@ fn full_small_pool_and_shutdown_refuse_uploads_with_their_own_cause() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
     let framing = "Content-Length: 100\r\nExpect: 100-continue\r\n";
-    let stalled = (0..24)
+    let stalled = (0..32)
         .map(|_| {
             let mut stream = raw(&server, framing);
             assert_eq!(status(&mut stream), 100);
@@ -415,8 +415,10 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     server.ready(&second);
     server.wait_for_cause("vector_connect");
     let db = Connection::open(&fixture.vault).unwrap();
-    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
-        .unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF; INSERT INTO sources(key, type) VALUES ('other', 'markdown');",
+    )
+    .unwrap();
     assert_eq!(
         db.execute(
             "INSERT INTO job_revisions(job_id, source_id, revision_id)

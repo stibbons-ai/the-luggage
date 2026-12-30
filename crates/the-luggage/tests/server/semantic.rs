@@ -1,3 +1,6 @@
+#[path = "search_process.rs"]
+mod search_process;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -38,6 +41,18 @@ struct Peer(Option<oneshot::Sender<()>>, Option<thread::JoinHandle<()>>);
 
 impl Peer {
     fn serve(listener: TcpListener, router: Router) -> Self {
+        Self::run(listener, |listener| async move {
+            axum::serve(listener, router).await.unwrap();
+        })
+    }
+
+    fn run<F>(
+        listener: TcpListener,
+        serve: impl FnOnce(tokio::net::TcpListener) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = ()>,
+    {
         listener.set_nonblocking(true).unwrap();
         let (stop, closed) = oneshot::channel();
         Self(
@@ -51,7 +66,7 @@ impl Peer {
                         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                         tokio::select! {
                             _ = closed => (),
-                            result = axum::serve(listener, router) => result.unwrap(),
+                            () = serve(listener) => (),
                         }
                     });
             })),
@@ -202,8 +217,47 @@ fn qdrant(listener: TcpListener, state: Arc<Points>) -> Peer {
                 },
             ),
         )
+        .route("/collections/{collection}/points/query", post(vector_query))
         .with_state(state);
     Peer::serve(listener, router)
+}
+
+async fn vector_query(State(state): State<Arc<Points>>, Json(body): Json<Value>) -> Json<Value> {
+    let saved = state.saved.lock().unwrap();
+    let filter = &body["filter"];
+    let matches = |condition: &Value, payload: &Value| {
+        let field = &payload[condition["key"].as_str().unwrap()];
+        if let Some(values) = condition["match"]["any"].as_array() {
+            values.contains(field)
+        } else {
+            *field == condition["match"]["value"]
+        }
+    };
+    let points: Vec<_> = saved
+        .iter()
+        .filter(|(id, payload)| {
+            filter["must"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| matches(c, payload))
+                && !filter["must_not"].as_array().unwrap().iter().any(|c| {
+                    c["must"]
+                        .as_array()
+                        .is_some_and(|cs| cs.iter().all(|c| matches(c, payload)))
+                        || c["has_id"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&json!(id)))
+                })
+        })
+        .take(body["limit"].as_u64().unwrap() as usize)
+        .map(|(id, payload)| {
+            let mut payload = payload.clone();
+            payload["text"] = json!("private-peer-body");
+            json!({"id":id,"payload":payload})
+        })
+        .collect();
+    Json(result(json!({"points":points})))
 }
 
 fn result(value: Value) -> Value {

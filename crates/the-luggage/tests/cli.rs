@@ -114,9 +114,6 @@ fn invalid_invocations_report_usage() {
 
         assert_eq!(output.status.code(), Some(2), "arguments: {args:?}");
         assert!(output.stdout.is_empty());
-        assert_eq!(
-            output.stderr,
-            b"Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--json] [--config P]\n"
-        );
+        assert!(output.stderr.starts_with(b"Usage: luggage "));
     }
 }

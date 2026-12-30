@@ -1,7 +1,7 @@
 use luggage_application::{
     SemanticMemory, SemanticStore, SemanticStoreError, StoreError, StoreFailure,
 };
-use luggage_domain::{ContentHash, LexicalHit, LexicalState, RevisionId, SemanticState, SourceKey};
+use luggage_domain::{ContentHash, LexicalState, RevisionId, SearchHit, SemanticState, SourceKey};
 use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionBehavior, params};
 
 use crate::{SqliteStore, failure};
@@ -86,7 +86,7 @@ impl SemanticStore for SqliteStore {
             .query_row(
                 "SELECT id, CASE WHEN octet_length(heading) <= ?3 THEN heading END
              FROM memories WHERE revision_id=?1 AND position=?2",
-                params![id.get(), position, LexicalHit::MAX_HEADING_BYTES],
+                params![id.get(), position, SearchHit::MAX_HEADING_BYTES],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()

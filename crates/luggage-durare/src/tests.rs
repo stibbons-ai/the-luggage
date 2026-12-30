@@ -4,10 +4,12 @@ use std::{
 };
 
 use luggage_application::{
-    Ingestion, IngestionStore, SearchStore, SemanticMemory, SemanticStoreError, StoreError,
-    StoreFailure,
+    Ingestion, IngestionStore, ReciprocalRankFusion, Search, SearchStrategy, SemanticMemory,
+    SemanticStoreError, StoreError, StoreFailure, VectorStore,
 };
-use luggage_domain::{LexicalState, Memory, RequestId, SearchQuery, SourceKey, VaultName};
+use luggage_domain::{
+    LexicalState, Memory, RequestId, SearchFilters, SearchLimit, SearchQuery, SourceKey, VaultName,
+};
 use luggage_markdown::Markdown;
 use luggage_sqlite::SqliteStore;
 
@@ -68,6 +70,10 @@ async fn lost_semantic_commit_acknowledgement_retries_the_mark_without_reembeddi
 
     struct CountedEmbedder(FakeEmbedder, Arc<AtomicUsize>);
     impl Embedder for CountedEmbedder {
+        fn embed_query(&self, _: &str, _: std::time::Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
         fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
             self.0.count_tokens(input)
         }
@@ -160,6 +166,10 @@ async fn revision_fails_on_eight_consecutive_refusals() {
 
     struct Script(Arc<AtomicUsize>, Mutex<VecDeque<EmbedError>>);
     impl Embedder for Script {
+        fn embed_query(&self, _: &str, _: std::time::Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
         fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
             Ok(input.len())
         }
@@ -357,6 +367,10 @@ async fn unsplittable_input_fails_its_revision() {
     struct OversizedInput(FakeEmbedder);
 
     impl Embedder for OversizedInput {
+        fn embed_query(&self, _: &str, _: std::time::Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
         fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
             if input.starts_with("huge") {
                 Ok(MAX_EMBEDDING_TOKENS + 1)
@@ -443,6 +457,14 @@ async fn semantic_diagnostics_distinguish_read_and_write_effects() {
     }
 
     impl VectorStore for VectorTimeouts {
+        fn search(
+            &self,
+            _: luggage_application::VectorSearch<'_>,
+            _: std::time::Instant,
+        ) -> Result<Vec<luggage_application::VectorMatch>, VectorError> {
+            unreachable!("indexing only")
+        }
+
         fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
             if self.reads.fetch_add(1, Ordering::Relaxed) < 2 {
                 return Err(VectorError::Timeout.into());
@@ -661,6 +683,15 @@ async fn check_collection_loss(case: CollectionLoss) {
     }
 
     impl VectorStore for Vectors {
+        fn search(
+            &self,
+            _: luggage_application::VectorSearch<'_>,
+            _: std::time::Instant,
+        ) -> Result<Vec<luggage_application::VectorMatch>, luggage_application::VectorError>
+        {
+            unreachable!("indexing only")
+        }
+
         fn missing(
             &self,
             ids: &[luggage_application::PointId],
@@ -1233,10 +1264,14 @@ async fn seeded_recovery(
     }
     let workflows = launch.unwrap();
     assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
-    let found = store
-        .search(
+    let found = Search::new(store.as_ref(), &ReciprocalRankFusion)
+        .run(
             &SearchQuery::new("needle".into()).unwrap(),
+            &SearchFilters::default(),
+            SearchLimit::default(),
+            SearchStrategy::Lexical,
             std::time::Instant::now() + Duration::from_secs(3),
+            &|_| unreachable!("lexical search cannot degrade"),
         )
         .unwrap();
     assert_eq!(found.hits.len(), 1);
@@ -1350,11 +1385,14 @@ async fn restarts_missing_child_despite_parent_start_checkpoint() {
     .await
     .unwrap();
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
-    let found = run
-        .store
-        .search(
+    let found = Search::new(run.store.as_ref(), &ReciprocalRankFusion)
+        .run(
             &SearchQuery::new("needle".into()).unwrap(),
+            &SearchFilters::default(),
+            SearchLimit::default(),
+            SearchStrategy::Lexical,
             std::time::Instant::now() + Duration::from_secs(3),
+            &|_| unreachable!("lexical search cannot degrade"),
         )
         .unwrap();
     assert_eq!(found.hits.len(), 1);

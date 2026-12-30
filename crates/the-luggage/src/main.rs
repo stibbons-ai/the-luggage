@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod search_wire;
 mod server;
 mod tools;
 mod wire;
@@ -20,8 +21,10 @@ fn main() -> ExitCode {
         }
         [arg, input, options @ ..] if input != "--json" && input != "--config" => {
             match arg.to_str() {
-                Some("search") if input != "--" => search(input, options),
-                Some("job") => match client_options(options) {
+                Some("search") if !input.as_encoded_bytes().starts_with(b"--") => {
+                    search(input, options)
+                }
+                Some("job") => match client_options(options, None) {
                     Some((json, path)) => client::job(input, json, path),
                     None => usage(),
                 },
@@ -33,20 +36,27 @@ fn main() -> ExitCode {
 }
 
 fn search(query: &OsString, options: &[OsString]) -> ExitCode {
-    match client_options(options) {
-        Some((json, path)) => client::search(query, json, path),
+    let mut args = serde_json::Map::new();
+    if let Some(query) = query.to_str() {
+        args.insert("query".into(), query.into());
+    }
+    match client_options(options, Some(&mut args)) {
+        Some((json, path)) => client::search(args, json, path),
         None => usage(),
     }
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--json] [--config P]"
+        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--mode hybrid|lexical|semantic] [--limit N] [--max-tokens N] [--source KEY] [--source-type markdown|session] [--recorded-from MS] [--recorded-until MS] [--json] [--config P]"
     );
     ExitCode::from(2)
 }
 
-fn client_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
+fn client_options(
+    mut args: &[OsString],
+    mut search: Option<&mut serde_json::Map<String, serde_json::Value>>,
+) -> Option<(bool, Option<PathBuf>)> {
     let (mut json, mut config) = (false, None);
     while !args.is_empty() {
         match args {
@@ -56,6 +66,28 @@ fn client_options(mut args: &[OsString]) -> Option<(bool, Option<PathBuf>)> {
             }
             [flag, path, rest @ ..] if flag == "--config" && config.is_none() => {
                 config = Some(path.into());
+                args = rest;
+            }
+            [flag, value, rest @ ..] => {
+                let search = search.as_deref_mut()?;
+                let value = value.to_str()?;
+                let (key, value) = match flag.to_str()? {
+                    "--mode" => ("mode", value.into()),
+                    "--source" => ("source", value.into()),
+                    "--source-type" => ("source_type", value.into()),
+                    "--limit" => ("limit", value.parse::<i64>().ok()?.into()),
+                    "--max-tokens" => ("max_tokens", value.parse::<i64>().ok()?.into()),
+                    "--recorded-from" => {
+                        ("recorded_from_unix_ms", value.parse::<i64>().ok()?.into())
+                    }
+                    "--recorded-until" => {
+                        ("recorded_until_unix_ms", value.parse::<i64>().ok()?.into())
+                    }
+                    _ => return None,
+                };
+                if search.insert(key.into(), value).is_some() {
+                    return None;
+                }
                 args = rest;
             }
             _ => return None,

@@ -29,7 +29,11 @@ fn name(value: &str, max_bytes: usize) -> bool {
 
 validated_string!(RequestId, visible_id);
 validated_string!(JobId, visible_id);
-validated_string!(SourceKey, |value| name(value, 1024));
+validated_string!(SourceKey, |value| name(value, SourceKey::MAX_BYTES));
+
+impl SourceKey {
+    pub const MAX_BYTES: usize = 1024;
+}
 validated_string!(VaultName, |value: &str| !value.trim().is_empty()
     && name(value, 128));
 
@@ -37,6 +41,22 @@ validated_string!(VaultName, |value: &str| !value.trim().is_empty()
 pub struct ContentHash([u8; 32]);
 
 impl ContentHash {
+    pub fn parse(text: &str) -> Option<Self> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let mut bytes = [0; 32];
+        if text.len() != bytes.len() * 2 {
+            return None;
+        }
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Some(Self(bytes))
+    }
+
     pub const fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -189,28 +209,4 @@ impl RevisionId {
 pub struct Memory<'a> {
     pub text: &'a str,
     pub heading: Option<String>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct LexicalHit {
-    pub key: SourceKey,
-    pub hash: ContentHash,
-    pub heading: Option<String>,
-    pub position: u64,
-    pub excerpt: String,
-}
-
-impl LexicalHit {
-    pub const MAX_EXCERPT_BYTES: usize = 512;
-    pub const MAX_HEADING_BYTES: usize = 512;
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct SearchResult {
-    pub vault: VaultName,
-    pub hits: Vec<LexicalHit>,
-}
-
-impl SearchResult {
-    pub const MAX_HITS: usize = 10;
 }

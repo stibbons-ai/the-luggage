@@ -12,6 +12,7 @@ CREATE TABLE vault (
 CREATE TABLE sources (
     id INTEGER PRIMARY KEY,
     key TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL CHECK (type IN ('markdown', 'session')),
     active_revision_id INTEGER,
     FOREIGN KEY (id, active_revision_id) REFERENCES revisions(source_id, id)
 ) STRICT;
@@ -19,6 +20,7 @@ CREATE TABLE revisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id INTEGER NOT NULL REFERENCES sources(id),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
+    recorded_at_unix_ms INTEGER NOT NULL CHECK (recorded_at_unix_ms >= 0),
     lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
     semantic TEXT NOT NULL DEFAULT 'pending' CHECK (semantic IN ('pending', 'ready', 'failed')),
     CHECK (lexical = 'ready' OR semantic = lexical),
@@ -32,7 +34,7 @@ CREATE TABLE originals (
     original BLOB NOT NULL
 ) STRICT;
 CREATE TABLE jobs (
-    -- Sequence defines job order; acceptance time is informational only.
+    -- Sequence alone defines job order. A revision's recording time is copied from its first job's acceptance time.
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
     request_id TEXT NOT NULL UNIQUE,

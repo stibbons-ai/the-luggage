@@ -1,4 +1,4 @@
-use luggage_domain::{DomainError, EmbeddingModel, LexicalHit, RevisionId};
+use luggage_domain::{DomainError, EmbeddingModel, RevisionId, SearchHit};
 use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
@@ -179,7 +179,7 @@ impl<'a> Indexing<'a> {
                 input.push('\n');
                 let key_end = input.len();
                 if let Some(heading) = memory.heading.as_deref().filter(|heading| {
-                    cursor.offset != 0 && heading.len() <= LexicalHit::MAX_HEADING_BYTES
+                    cursor.offset != 0 && heading.len() <= SearchHit::MAX_HEADING_BYTES
                 }) {
                     input.push_str(heading);
                     input.push_str("\n\n");

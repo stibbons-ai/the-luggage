@@ -13,7 +13,7 @@ use luggage_domain::{
 use rusqlite::{Connection, OpenFlags, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, params};
 
 const APPLICATION_ID: i32 = 0x4c55_4747;
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 // Workflow checkpoints share the write lock; stay below the server's call and shutdown deadlines.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 

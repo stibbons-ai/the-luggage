@@ -19,11 +19,9 @@ use durare::{
     StateProvider, WorkflowOptions, WorkflowQueue,
 };
 use luggage_application::{
-    Embedder, ExtractionStore, MemoryExtractor, SemanticStore, VectorStore, WorkflowStart,
+    ExtractionStore, MemoryExtractor, SemanticPeers, SemanticStore, WorkflowStart,
 };
-use luggage_domain::{
-    DomainError, EffectStatus, EmbeddingModel, ErrorCode, JobId, Retryability, RevisionId,
-};
+use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use sqlx::{
     Connection, Executor, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -98,27 +96,6 @@ impl Drop for EngineRuntime {
         if let Some(runtime) = self.0.take() {
             // Tokio cannot interrupt a running blocking call. Process exit is the write barrier.
             runtime.shutdown_background();
-        }
-    }
-}
-
-/// Own these peers outside async executors for the lifetime of the workflows.
-pub struct SemanticPeers {
-    embedder: Box<dyn Embedder + Send + Sync>,
-    vectors: Box<dyn VectorStore + Send + Sync>,
-    model: EmbeddingModel<'static>,
-}
-
-impl SemanticPeers {
-    pub fn new(
-        embedder: impl Embedder + Send + Sync + 'static,
-        vectors: impl VectorStore + Send + Sync + 'static,
-        model: EmbeddingModel<'static>,
-    ) -> Self {
-        Self {
-            embedder: Box::new(embedder),
-            vectors: Box::new(vectors),
-            model,
         }
     }
 }

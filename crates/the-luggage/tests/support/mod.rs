@@ -33,16 +33,21 @@ impl Fixture {
         let token = root.path().join("token");
         let vault = root.path().join("vault.sqlite");
         fs::write(&token, format!("{TOKEN}\n")).unwrap();
+        let fixture = Self { root, vault };
+        fixture.set_peers(ollama, qdrant);
+        fixture
+    }
+
+    pub fn set_peers(&self, ollama: &str, qdrant: &str) {
         fs::write(
-            root.path().join("server.toml"),
+            self.path().join("server.toml"),
             format!(
                 "listen = '127.0.0.1:0'\ntoken_file = '{}'\nollama_url = '{ollama}'\nqdrant_url = '{qdrant}'\n[vaults.work]\npath = '{}'\n",
-                token.display(),
-                vault.display()
+                self.path().join("token").display(),
+                self.vault.display()
             ),
         )
         .unwrap();
-        Self { root, vault }
     }
 
     pub fn path(&self) -> &Path {
@@ -117,20 +122,32 @@ pub fn job_at(url: &str, id: &str, json: bool) -> Output {
 }
 
 pub fn job_with_token(url: &str, id: &str, json: bool, token: &str) -> Output {
-    client(url, "job", id, json, token)
+    client(url, "job", id, json, token, &[])
 }
 
 pub fn search(port: u16, query: &str, token: &str) -> Output {
+    search_in_mode(port, query, token, "lexical")
+}
+
+pub fn search_in_mode(port: u16, query: &str, token: &str, mode: &str) -> Output {
     client(
         &format!("http://127.0.0.1:{port}/mcp"),
         "search",
         query,
         true,
         token,
+        &["--mode", mode],
     )
 }
 
-fn client(url: &str, operation: &str, input: &str, json: bool, token: &str) -> Output {
+fn client(
+    url: &str,
+    operation: &str,
+    input: &str,
+    json: bool,
+    token: &str,
+    flags: &[&str],
+) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("client.toml");
     fs::write(
@@ -142,6 +159,7 @@ fn client(url: &str, operation: &str, input: &str, json: bool, token: &str) -> O
     command
         .args([operation, input, "--config"])
         .arg(config)
+        .args(flags)
         .env("LUGGAGE_TEST_TOKEN", token);
     if json {
         command.arg("--json");
