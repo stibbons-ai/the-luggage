@@ -54,6 +54,34 @@ fn query_skips_expired_calls_and_does_not_probe_one_refusal() {
 }
 
 #[test]
+fn query_deadline_bounds_a_stalled_tags_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    thread::scope(|scope| {
+        let (release, stalled) = mpsc::channel::<()>();
+        let server = scope.spawn(move || {
+            serve_raw_once(&listener, |request, _socket| {
+                assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+                assert!(matches!(
+                    stalled.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+        });
+        let start = Instant::now();
+        let result = adapter.embed_query("private", start + Duration::from_millis(500));
+        let elapsed = start.elapsed();
+        drop(release);
+        server.join().unwrap();
+        assert_eq!(result, Err(EmbedError::Timeout));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
 fn query_deadline_bounds_a_stalled_embed_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();

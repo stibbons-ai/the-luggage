@@ -69,6 +69,51 @@ fn search_without_collection_never_writes_or_dials_after_deadline() {
 }
 
 #[test]
+fn search_deadline_bounds_a_stalled_collection_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vault = VaultId::random();
+    let adapter = Qdrant::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        vault,
+        2,
+    )
+    .unwrap();
+    let query = VectorSearch {
+        vector: &[1., 0.],
+        revision_hashes: &[ContentHash::new([2; 32])],
+        source: None,
+        exact: false,
+        excluded_memories: &[],
+        excluded_points: &[],
+    };
+    thread::scope(|scope| {
+        let (release, stalled) = mpsc::channel::<()>();
+        let server = scope.spawn(move || {
+            serve_raw_once(&listener, |request, _socket| {
+                assert_eq!(
+                    request.line.trim_end(),
+                    format!("GET /collections/luggage-{vault} HTTP/1.1")
+                );
+                assert!(matches!(
+                    stalled.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+        });
+        let start = Instant::now();
+        let result = adapter.search(query, start + Duration::from_millis(500));
+        let elapsed = start.elapsed();
+        drop(release);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), VectorError::Timeout);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
 fn search_deadline_bounds_a_stalled_query_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let vault = VaultId::random();
