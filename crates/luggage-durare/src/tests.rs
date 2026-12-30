@@ -1424,6 +1424,107 @@ async fn resumes_revision_between_native_resume_and_enqueue() {
 }
 
 #[tokio::test]
+async fn repairs_retry_alongside_finished_workflows_of_another_version() {
+    use luggage_application::{IndexBatch, IndexCursor, Indexing};
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore, model};
+    use luggage_domain::JobState;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let job = Ingestion::new(store.clone(), |_: &JobId, _| ())
+        .submit(
+            RequestId::new("mixed-history".into()).unwrap(),
+            vec![
+                (
+                    SourceKey::new("a".into()).unwrap(),
+                    b"ready needle".to_vec(),
+                ),
+                (
+                    SourceKey::new("b".into()).unwrap(),
+                    b"retry needle".to_vec(),
+                ),
+            ],
+        )
+        .unwrap()
+        .job_id;
+    let [ready, failed]: [RevisionId; 2] = store.job_revisions(&job).unwrap().try_into().unwrap();
+    let extraction = luggage_application::Extraction::new(store.as_ref(), &Markdown);
+    extraction.run(ready.into()).unwrap();
+    // The collection predates this peer, so startup should observe no absences.
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        FakeVectorStore::with_existing_collection(),
+        model(),
+    ));
+    let indexing = Indexing::new(
+        store.as_ref(),
+        peers.embedder.as_ref(),
+        peers.vectors.as_ref(),
+        peers.model,
+    );
+    let mut cursor = IndexCursor::default();
+    while let IndexBatch::More(next) = indexing.index_batch(ready, cursor, |_| Ok(())).unwrap() {
+        cursor = next;
+    }
+    store.mark_semantic_ready(ready.into()).unwrap();
+    extraction.run(failed.into()).unwrap();
+    store.mark_semantic_failed(failed.into()).unwrap();
+    assert_eq!(
+        store.job(&job).unwrap().state(),
+        JobState::PartiallySucceeded
+    );
+
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 2).await.unwrap();
+    let (seed, _) = seed_engine(&pool).await;
+    seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+        .await
+        .unwrap();
+    for revision in [ready, failed] {
+        seed.start::<_, ()>(REVISIONS, revision.get(), revision_options(revision.into()))
+            .await
+            .unwrap();
+        seed.start::<_, ()>(SEMANTIC, revision.get(), semantic_options(revision.into()))
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE workflow_status SET status=CASE WHEN workflow_uuid=?1 THEN 'ERROR' ELSE 'SUCCESS' END,
+         application_version='old-version', executor_id='local'",
+    )
+    .bind(attempt_id("semantic", failed.into()))
+    .execute(&pool)
+    .await
+    .unwrap();
+    drop(seed);
+    pool.close().await;
+
+    // Commit the reset without scheduling any retry work.
+    let (reset, _) = store.retry_failed(&job).unwrap();
+    assert_eq!(reset.state(), JobState::Accepted);
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("committed retry remained pending");
+    assert_eq!(store.revision_retries(ready).unwrap(), 0);
+    assert_eq!(store.revision_retries(failed).unwrap(), 1);
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
 async fn repairs_committed_retry_without_its_parent_or_first_start() {
     use luggage_domain::JobState;
 
@@ -1715,7 +1816,9 @@ async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
 fn revision_job_lookup_obeys_store_contract() {
     let root = tempfile::tempdir().unwrap();
     let store = open_store(&root.path().join("vault"));
-    luggage_contracts::revision_job_contract(&Faulty::new(store.clone()), store.as_ref());
+    let faulty = Faulty::new(store.clone());
+    luggage_contracts::revision_job_contract(&faulty, store.as_ref());
+    luggage_contracts::retry_contract(&faulty, store.as_ref());
 }
 
 #[tokio::test]

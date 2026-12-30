@@ -540,6 +540,7 @@ fn revision_job_lookup_obeys_store_contract() {
     .unwrap();
     let store = FaultStore(store, Fault::Clean);
     luggage_contracts::revision_job_contract(&store, &store);
+    luggage_contracts::retry_contract(&store, &store);
 }
 
 #[test]

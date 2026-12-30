@@ -463,7 +463,7 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
     use axum::{http::StatusCode, response::IntoResponse};
 
     let (fixture, embeddings, index) = local_pair();
-    let refusals = Arc::new(AtomicUsize::new(16));
+    let refusals = Arc::new([AtomicUsize::new(16), AtomicUsize::new(16)]);
     let calls = Embeddings::default();
     let _ollama = Peer::serve(
         embeddings,
@@ -479,10 +479,15 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
                         let inputs: Vec<String> =
                             serde_json::from_value(body["input"].clone()).unwrap();
                         let count = inputs.len();
-                        let refused = inputs.iter().any(|text| text.contains("refusal needle"))
-                            && refusals
-                                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-                                .is_ok();
+                        let refused = ["refusal needle one", "refusal needle two"]
+                            .iter()
+                            .zip(refusals.iter())
+                            .any(|(&needle, remaining)| {
+                                inputs.iter().any(|text| text.contains(needle))
+                                    && remaining
+                                        .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                                        .is_ok()
+                            });
                         calls.lock().unwrap().push(inputs);
                         if refused {
                             (StatusCode::BAD_REQUEST, r#"{"error":"refused"}"#).into_response()
@@ -500,16 +505,22 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
     let id = submit(
         &server,
         "partial",
-        &[("bad", "refusal needle"), ("good", "good needle")],
+        &[
+            ("bad-one", "refusal needle one"),
+            ("bad-two", "refusal needle two"),
+            ("good", "good needle"),
+        ],
     );
     let failure = terminal(&server, &id);
     assert_eq!(failure["state"], "partially_succeeded");
-    assert_eq!(failure["sources"][0]["key"], "bad");
-    assert_eq!(failure["sources"][0]["lexical"], "ready");
-    assert_eq!(failure["sources"][0]["semantic"], "failed");
-    assert_eq!(failure["sources"][1]["key"], "good");
-    assert_eq!(failure["sources"][1]["semantic"], "ready");
-    assert_eq!(refusals.load(Relaxed), 0);
+    for (i, key) in ["bad-one", "bad-two"].into_iter().enumerate() {
+        assert_eq!(failure["sources"][i]["key"], key);
+        assert_eq!(failure["sources"][i]["lexical"], "ready");
+        assert_eq!(failure["sources"][i]["semantic"], "failed");
+        assert_eq!(refusals[i].load(Relaxed), 0);
+    }
+    assert_eq!(failure["sources"][2]["key"], "good");
+    assert_eq!(failure["sources"][2]["semantic"], "ready");
     let cli = job(server.address.port(), &id, true);
     assert!(cli.status.success(), "{cli:?}");
     assert_eq!(
@@ -518,16 +529,63 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
     );
     assert_eq!(submit_failed_again(&server, &id), failure);
 
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let workflow_ids = |sql: &str| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let expected = workflow_ids(
+        "SELECT 'revision-' || r.id || '-retry-1' FROM revisions r
+         JOIN sources s ON r.source_id=s.id WHERE s.key IN ('bad-one', 'bad-two') ORDER BY 1",
+    );
+    assert_eq!(expected.len(), 2);
+    db.execute_batch(
+        "CREATE TABLE retry_starts(id TEXT PRIMARY KEY);
+         CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+         WHEN NEW.workflow_uuid LIKE 'revision-%-retry-1'
+         BEGIN
+             INSERT OR IGNORE INTO retry_starts VALUES (NEW.workflow_uuid);
+             SELECT RAISE(FAIL, 'hold start');
+         END;",
+    )
+    .unwrap();
     let cli = retry_job(server.address.port(), &id);
     assert!(cli.status.success(), "{cli:?}");
     let reset: Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(reset["state"], "accepted");
-    assert_eq!(reset["sources"][0]["semantic"], "pending");
-    assert_eq!(reset["sources"][1], failure["sources"][1]);
+    for i in 0..2 {
+        assert_eq!(reset["sources"][i]["semantic"], "pending");
+    }
+    assert_eq!(reset["sources"][2], failure["sources"][2]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let attempted = workflow_ids("SELECT id FROM retry_starts ORDER BY id");
+        if attempted == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected both retry starts {expected:?}, saw {attempted:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    db.execute_batch("DROP TRIGGER hold_start").unwrap();
     let ready = succeeded(&server, &id);
     let repeated = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
     assert_eq!(repeated["result"]["structuredContent"], ready);
-    assert_eq!(points.upserts.load(Relaxed), 2);
+    assert_eq!(
+        workflow_ids(
+            "SELECT workflow_uuid FROM workflow_status
+             WHERE workflow_uuid LIKE 'revision-%-retry-%' ORDER BY workflow_uuid",
+        ),
+        expected
+    );
+    assert_eq!(points.upserts.load(Relaxed), 3);
     let calls = calls.lock().unwrap();
     assert_eq!(
         calls
@@ -537,14 +595,16 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
             .count(),
         1
     );
-    assert_eq!(
-        calls
-            .iter()
-            .flatten()
-            .filter(|s| s.contains("refusal needle"))
-            .count(),
-        17
-    );
+    for needle in ["refusal needle one", "refusal needle two"] {
+        assert_eq!(
+            calls
+                .iter()
+                .flatten()
+                .filter(|s| s.contains(needle))
+                .count(),
+            17
+        );
+    }
     server.terminate();
 }
 
@@ -561,10 +621,17 @@ fn terminal(server: &Server, id: &str) -> Value {
 }
 
 fn submit_failed_again(server: &Server, id: &str) -> Value {
-    let accepted = server.tool("luggage_ingest", json!({
-        "request_id":"partial",
-        "sources":[{"key":"bad","content":"refusal needle"},{"key":"good","content":"good needle"}]
-    }));
+    let accepted = server.tool(
+        "luggage_ingest",
+        json!({
+            "request_id":"partial",
+            "sources":[
+                {"key":"bad-one","content":"refusal needle one"},
+                {"key":"bad-two","content":"refusal needle two"},
+                {"key":"good","content":"good needle"}
+            ]
+        }),
+    );
     let receipt = accepted["result"]["structuredContent"].clone();
     assert_eq!(receipt["job_id"], id);
     receipt

@@ -55,15 +55,14 @@ pub fn revision_job_contract(
 }
 
 pub fn retry_contract(
-    store: &(
-         impl luggage_application::IngestionStore + luggage_application::ExtractionStore + SemanticStore
-     ),
+    store: &(impl luggage_application::ExtractionStore + SemanticStore),
+    ingestion: &dyn luggage_application::IngestionStore,
 ) {
     use luggage_application::{PreparedSource, RevisionAttempt};
     use luggage_domain::{JobId, JobState, LexicalState, Memory, RequestId, SemanticState};
 
     let submit = |name: &str, keys: &[&str]| {
-        store
+        ingestion
             .submit(
                 &RequestId::new(name.into()).unwrap(),
                 &JobId::new(name.into()).unwrap(),
@@ -98,9 +97,9 @@ pub fn retry_contract(
     store.mark_semantic_failed(indexing.into()).unwrap();
     store.complete_revision(ready.into(), &[]).unwrap();
 
-    assert_eq!(store.job(&shared).unwrap().state(), JobState::Failed);
-    assert_eq!(store.job(&job).unwrap().state(), JobState::Accepted);
-    let (receipt, reset) = store.retry_failed(&job).unwrap();
+    assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Failed);
+    assert_eq!(ingestion.job(&job).unwrap().state(), JobState::Accepted);
+    let (receipt, reset) = ingestion.retry_failed(&job).unwrap();
     let states = |receipt: &luggage_domain::AcceptedJob| {
         receipt
             .sources
@@ -143,10 +142,11 @@ pub fn retry_contract(
 
     // The failed attempt can still be replaying its checkpoint when the reset commits.
     assert!(store.pending_original(extraction.into()).unwrap().is_none());
+    store.complete_revision(extraction.into(), &[]).unwrap();
     store.fail_revision(extraction.into()).unwrap();
     store.mark_semantic_failed(indexing.into()).unwrap();
-    assert_eq!(store.retry_failed(&job).unwrap(), (receipt, Vec::new()));
-    assert_eq!(store.job(&shared).unwrap().state(), JobState::Accepted);
+    assert_eq!(ingestion.retry_failed(&job).unwrap(), (receipt, Vec::new()));
+    assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Accepted);
     assert_eq!(store.revision_retries(ready).unwrap(), 0);
 }
 
@@ -467,6 +467,16 @@ pub struct HeldUpsert {
 }
 
 impl FakeVectorStore {
+    pub fn with_existing_collection() -> Self {
+        Self {
+            collection: Mutex::new(FakeCollection {
+                exists: true,
+                ..FakeCollection::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn hold_next_upsert(&self) -> HeldUpsert {
         let (notify, entered) = mpsc::channel();
         let (release, wait) = mpsc::channel();

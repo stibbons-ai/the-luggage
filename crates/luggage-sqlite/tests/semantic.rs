@@ -91,9 +91,8 @@ fn resolves_revisions_to_their_earliest_job() {
 #[test]
 fn retries_reset_failed_stages_and_ignore_a_repeated_request() {
     let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("vault");
-    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
-    luggage_contracts::retry_contract(store.as_ref());
+    let (store, _) = SqliteStore::open(&scratch.path().join("vault"), vault(), model()).unwrap();
+    luggage_contracts::retry_contract(&store, &store);
 }
 
 #[test]
