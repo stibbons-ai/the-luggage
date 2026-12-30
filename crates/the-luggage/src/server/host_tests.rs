@@ -94,6 +94,13 @@ impl IngestionStore for FaultStore {
         &self,
         job: &JobId,
     ) -> Result<(AcceptedJob, Vec<luggage_application::RevisionAttempt>), StoreError> {
+        if job.as_str() == RETRY_FAULT_JOB {
+            match self.1 {
+                Fault::Panic => panic!("{MARKER}"),
+                Fault::Stall => hold("test_store_entered"),
+                _ => (),
+            }
+        }
         self.0.retry_failed(job)
     }
 }
@@ -108,6 +115,10 @@ impl ExtractionStore for FaultStore {
 
     fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
         self.0.job_revisions(job)
+    }
+
+    fn revision_job(&self, id: RevisionId) -> Result<Option<JobId>, StoreError> {
+        self.0.revision_job(id)
     }
 
     fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
@@ -456,13 +467,79 @@ impl Drop for Host {
     }
 }
 
-fn receipt(mut stream: TcpStream) -> Value {
+fn response(mut stream: TcpStream) -> String {
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
     assert!(!reply.contains(MARKER), "{reply}");
     let (_, body) = reply.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str::<Value>(body).unwrap()["result"]["structuredContent"].take()
+    body.to_owned()
+}
+
+fn receipt(stream: TcpStream) -> Value {
+    serde_json::from_str::<Value>(&response(stream)).unwrap()["result"]["structuredContent"].take()
+}
+
+const RETRY_FAULT_JOB: &str = "test-private-retry";
+
+fn retry_fault(host: &Host) -> TcpStream {
+    host.tool(
+        "luggage_job",
+        json!({"job_id": RETRY_FAULT_JOB, "retry_failed": true}),
+    )
+}
+
+fn retry_error(stream: TcpStream, code: &str, cause: &str, retryability: &str) -> Value {
+    let reply = response(stream);
+    let error =
+        serde_json::from_str::<Value>(&reply).unwrap()["result"]["structuredContent"]["error"]
+            .take();
+    assert_eq!(
+        error,
+        json!({"code":code, "operation":"retry", "cause":cause, "retryability":retryability, "effect":"unknown", "job_id":RETRY_FAULT_JOB})
+    );
+    assert_eq!(
+        crate::client::tests::decoded_job_error(reply.as_bytes(), true, RETRY_FAULT_JOB, TOKEN),
+        error
+    );
+    error
+}
+
+fn assert_retry_attributed(logs: &[String], error: &Value) {
+    let events = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|mut line| line["fields"].take())
+        .filter(|fields| fields["message"] == "operation_failed" && fields["operation"] == "retry")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "{logs:?}");
+    assert!(Uuid::parse_str(events[0]["correlation_id"].as_str().unwrap()).is_ok());
+    for key in ["code", "operation", "cause", "retryability", "effect"] {
+        assert_eq!(events[0][key], error[key]);
+    }
+    assert_eq!(
+        events[0]["job_id_sha256"],
+        ContentHash::new(Sha256::digest(RETRY_FAULT_JOB.as_bytes()).into()).to_string()
+    );
+    assert!(events[0].get("job_id").is_none());
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains(RETRY_FAULT_JOB) || line.contains(MARKER))
+    );
+}
+
+#[test]
+fn revision_job_lookup_obeys_store_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &root.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let store = FaultStore(store, Fault::Clean);
+    luggage_contracts::revision_job_contract(&store, &store);
 }
 
 #[test]
@@ -480,8 +557,15 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
         error,
         json!({"code":"internal", "operation":"ingest", "cause":"blocking_task_failed", "retryability":"permanent", "effect":"unknown", "request_id":"fault"})
     );
+    let retry = retry_error(
+        retry_fault(&host),
+        "internal",
+        "blocking_task_failed",
+        "permanent",
+    );
     assert_eq!(receipt(host.submit("next"))["state"], "accepted");
     host.terminate(Duration::from_secs(3));
+    assert_retry_attributed(&host.seen, &retry);
 
     let stderr = host.seen.join("\n");
     assert!(!stderr.contains(MARKER), "{stderr}");
@@ -500,12 +584,14 @@ fn panicked_writer_is_redacted_attributed_and_releases_slot() {
         .iter()
         .filter(|fields| fields["message"] == "panicked")
         .collect::<Vec<_>>();
-    assert_eq!(panics.len(), 1, "{stderr}");
-    assert!(panics[0]["line"].is_number(), "{stderr}");
-    assert_eq!(panics[0]["file"], "host_tests.rs", "{stderr}");
+    assert_eq!(panics.len(), 2, "{stderr}");
+    for panic in panics {
+        assert!(panic["line"].is_number(), "{stderr}");
+        assert_eq!(panic["file"], "host_tests.rs", "{stderr}");
+    }
     let failures = events
         .iter()
-        .filter(|fields| fields["message"] == "operation_failed")
+        .filter(|fields| fields["message"] == "operation_failed" && fields["operation"] == "ingest")
         .collect::<Vec<_>>();
     assert_eq!(failures.len(), 1, "{stderr}");
     let correlation = Uuid::parse_str(failures[0]["correlation_id"].as_str().unwrap()).unwrap();
@@ -618,6 +704,35 @@ fn stalled_write_bounds_admission_and_leaves_status_responsive() {
         .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(jobs, 2, "only the first and running submissions may write");
+}
+
+#[test]
+fn stalled_retry_reports_unknown_and_releases_slot_after_store_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(
+        "server::host_tests::stalled_retry_reports_unknown_and_releases_slot_after_store_returns",
+        &dir.path().join("vault"),
+        Fault::Stall,
+    ) else {
+        return;
+    };
+    let stream = retry_fault(&host);
+    host.event("test_store_entered");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(13)))
+        .unwrap();
+    let accepted = receipt(host.tool("luggage_job", json!({"job_id":"missing"})));
+    assert_eq!(accepted["error"]["code"], "job_not_found");
+    let retry = retry_error(
+        stream,
+        "deadline_exceeded",
+        "operation_deadline",
+        "retryable",
+    );
+    host.release();
+    assert_eq!(receipt(host.submit("next"))["state"], "accepted");
+    host.terminate(Duration::from_secs(3));
+    assert_retry_attributed(&host.seen, &retry);
 }
 
 #[test]

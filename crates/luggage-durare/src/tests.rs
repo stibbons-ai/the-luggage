@@ -1420,10 +1420,11 @@ async fn resumes_revision_between_native_resume_and_enqueue() {
 async fn repairs_committed_retry_without_its_parent_or_first_start() {
     use luggage_domain::JobState;
 
-    for (old_status, old_version, extraction_failed, shared) in [
-        (STATUS_SUCCESS, VERSION, false, false),
-        (STATUS_PENDING, VERSION, true, true),
-        (STATUS_ERROR, "old-version", true, false),
+    for (old_status, old_version, extraction_failed, shared, checkpointed) in [
+        (STATUS_SUCCESS, VERSION, false, false, true),
+        (STATUS_SUCCESS, VERSION, false, false, false),
+        (STATUS_PENDING, VERSION, true, true, false),
+        (STATUS_ERROR, "old-version", true, false, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = open_store(&root.path().join("vault"));
@@ -1482,6 +1483,37 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
                 .unwrap()
                 .is_none()
         );
+        if checkpointed {
+            seed.start::<_, ()>(REVISIONS, revision.get(), revision_options(retry))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE workflow_status SET status='PENDING',executor_id='local' WHERE workflow_uuid=?")
+                .bind(&retry_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            provider
+                .record_step_result(
+                    &retry_id,
+                    0,
+                    "extract-revision",
+                    Default::default(),
+                    None,
+                    None,
+                    Some(EXECUTOR),
+                )
+                .await
+                .unwrap();
+            provider
+                .record_child_workflow(
+                    &retry_id,
+                    1,
+                    SEMANTIC,
+                    &semantic_options(retry).workflow_id.unwrap(),
+                )
+                .await
+                .unwrap();
+        }
         let observer = if shared {
             submit("second")
         } else {
@@ -1502,10 +1534,22 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
             timeout(Duration::from_secs(5), async {
                 loop {
                     let receipt = store.job(&observer).unwrap();
-                    if receipt.state() == JobState::Succeeded {
+                    if receipt.state() == JobState::Succeeded
+                        && (!checkpointed
+                            || provider
+                                .get_workflow_status(&retry_id)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .status
+                                == STATUS_SUCCESS)
+                    {
                         break;
                     }
-                    assert_eq!(receipt.state(), JobState::Accepted);
+                    assert!(matches!(
+                        receipt.state(),
+                        JobState::Accepted | JobState::Succeeded
+                    ));
                     sleep(Duration::from_millis(20)).await;
                 }
             })
@@ -1517,6 +1561,7 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
                     .await
                     .unwrap()
                     .is_some()
+                    == (extraction_failed || checkpointed)
             );
             assert!(
                 provider
@@ -1541,7 +1586,140 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
 }
 
 #[tokio::test]
+async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
+    use luggage_application::{
+        MissingPoints, Point, PointId, VectorError, VectorMatch, VectorReadError, VectorSearch,
+    };
+    use luggage_contracts::{FakeEmbedder, FakeVectorStore};
+    use luggage_domain::JobState;
+
+    #[derive(Default)]
+    struct Counted(FakeVectorStore, Arc<[AtomicUsize; 2]>);
+    impl VectorStore for Counted {
+        fn missing(&self, ids: &[PointId]) -> Result<MissingPoints, VectorReadError> {
+            self.1[0].fetch_add(1, Relaxed);
+            self.0.missing(ids)
+        }
+        fn upsert(&self, points: &[Point]) -> Result<(), VectorError> {
+            self.1[1].fetch_add(1, Relaxed);
+            self.0.upsert(points)
+        }
+        fn search(
+            &self,
+            _: VectorSearch<'_>,
+            _: std::time::Instant,
+        ) -> Result<Vec<VectorMatch>, VectorError> {
+            unreachable!("indexing only")
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let faulty = Arc::new(Faulty {
+        retry_reads: Mutex::new(vec![StoreFailure::Busy]),
+        ..Faulty::new(store.clone())
+    });
+    let vectors = Counted::default();
+    let calls = vectors.1.clone();
+    let peers = Arc::new(SemanticPeers::new(
+        FakeEmbedder::default(),
+        vectors,
+        luggage_contracts::model(),
+    ));
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| send.send((error.cause, error.revision_id)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), |_: &JobId, _| ())
+        .submit(
+            RequestId::new("replay".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    let revision = store.job_revisions(&job).unwrap()[0];
+    let old = revision.into();
+    luggage_application::Extraction::new(store.as_ref(), &Markdown)
+        .run(old)
+        .unwrap();
+    store.mark_semantic_failed(old).unwrap();
+
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    let (seed, provider) = seed_engine(&pool).await;
+    let old_id = semantic_options(old).workflow_id.unwrap();
+    seed.start::<_, ()>(SEMANTIC, revision.get(), semantic_options(old))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_status SET status='CANCELLED' WHERE workflow_uuid=?")
+        .bind(&old_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, attempts) = store.retry_failed(&job).unwrap();
+    workflows
+        .start
+        .0
+        .engine
+        .resume_workflow_on::<()>(&old_id, SEMANTIC)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), seen.recv()).await.unwrap(),
+        Some(("storage_busy", Some(revision)))
+    );
+    timeout(Duration::from_secs(5), async {
+        while provider
+            .get_workflow_status(&old_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            != STATUS_SUCCESS
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.each_ref().map(|n| n.load(Relaxed)), [0, 0]);
+    assert_eq!(store.job(&job).unwrap().state(), JobState::Accepted);
+
+    workflows.start_port().start(&job, Some(attempts[0]));
+    timeout(Duration::from_secs(5), async {
+        while store.job(&job).unwrap().state() != JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls[1].load(Relaxed), 1);
+    workflows.shutdown().await;
+}
+
+#[test]
+fn revision_job_lookup_obeys_store_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    luggage_contracts::revision_job_contract(&Faulty::new(store.clone()), store.as_ref());
+}
+
+#[tokio::test]
 async fn rejects_incompatible_workflow_name_or_version() {
+    for status in [STATUS_CANCELLED, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED] {
+        seeded_recovery(
+            None, Some(status),
+            Some("UPDATE workflow_status SET application_version='other', workflow_uuid=workflow_uuid || '-retry-2' WHERE name='extraction'"),
+            Some(("workflow_identity_incompatible", true)),
+        ).await;
+    }
     seeded_recovery(
         Some(STATUS_SUCCESS),
         None,
@@ -1642,6 +1820,7 @@ struct Faulty {
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
+    retry_reads: Mutex<Vec<StoreFailure>>,
     ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
 }
@@ -1658,6 +1837,7 @@ impl Faulty {
             member_gate: None,
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
+            retry_reads: Mutex::default(),
             ready_memory_queries: Mutex::default(),
             semantic_marks: None,
         }
@@ -1787,10 +1967,14 @@ impl ExtractionStore for Faulty {
         next(&self.revisions)?;
         self.inner.job_revisions(job)
     }
+    fn revision_job(&self, id: RevisionId) -> Result<Option<JobId>, StoreError> {
+        self.inner.revision_job(id)
+    }
     fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
         self.inner.revision_is_pending(id)
     }
     fn revision_retries(&self, id: RevisionId) -> Result<u64, StoreError> {
+        next(&self.retry_reads)?;
         self.inner.revision_retries(id)
     }
     fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1847,6 +2031,8 @@ impl SemanticStore for Faulty {
     }
 }
 
+type Attribution = (&'static str, Option<JobId>, Option<RevisionId>);
+
 struct Run {
     _root: tempfile::TempDir,
     peers: Arc<SemanticPeers>,
@@ -1855,7 +2041,7 @@ struct Run {
     job: JobId,
     workflows: Workflows,
     abandoned: CancellationToken,
-    causes: Arc<Mutex<Vec<&'static str>>>,
+    diagnostics: Arc<Mutex<Vec<Attribution>>>,
 }
 
 async fn scripted(
@@ -1873,9 +2059,9 @@ async fn scripted(
         fail: Mutex::new(fail),
         ..Faulty::new(store.clone())
     });
-    let causes = Arc::new(Mutex::new(Vec::new()));
+    let diagnostics = Arc::new(Mutex::new(Vec::new()));
     let abandoned = CancellationToken::new();
-    let seen = causes.clone();
+    let seen = diagnostics.clone();
     let peers = test_peers();
     let workflows = Workflows::launch(
         location(&store),
@@ -1883,7 +2069,11 @@ async fn scripted(
         Markdown,
         &peers,
         abandoned.clone(),
-        move |e| seen.lock().unwrap().push(e.cause),
+        move |e| {
+            seen.lock()
+                .unwrap()
+                .push((e.cause, e.job_id.clone(), e.revision_id))
+        },
     )
     .await
     .unwrap();
@@ -1902,7 +2092,7 @@ async fn scripted(
         job,
         workflows,
         abandoned,
-        causes,
+        diagnostics,
     }
 }
 
@@ -1973,7 +2163,7 @@ async fn failed_extraction_checkpoint_recovers_in_the_running_engine() {
 #[tokio::test]
 async fn transient_failures_retry_and_log_each_cause_once() {
     use StoreFailure::{Busy, Full};
-    let run = scripted(b"text", vec![Busy], vec![Busy, Full, Full, Full], vec![]).await;
+    let run = scripted(b"text", vec![Busy], vec![Full, Busy, Full], vec![]).await;
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
     let unsignalled = Ingestion::new(run.store.clone(), |_: &JobId, _| ())
         .submit(
@@ -1986,9 +2176,14 @@ async fn transient_failures_retry_and_log_each_cause_once() {
     sleep(Duration::from_millis(350)).await;
     run.workflows.shutdown().await;
     assert_eq!(run.faulty.scans(), 1);
+    let id = run.store.job_revisions(&run.job).unwrap()[0];
     assert_eq!(
-        *run.causes.lock().unwrap(),
-        ["storage_busy", "storage_full", "storage_busy"]
+        *run.diagnostics.lock().unwrap(),
+        [
+            ("storage_busy", Some(run.job.clone()), None),
+            ("storage_full", None, Some(id)),
+            ("storage_busy", None, Some(id)),
+        ]
     );
     assert!(!run.abandoned.is_cancelled());
     assert_eq!(
@@ -2020,7 +2215,12 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Failed);
     run.workflows.shutdown().await;
     assert_eq!(
-        *run.causes.lock().unwrap(),
+        run.diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|error| error.0)
+            .collect::<Vec<_>>(),
         ["invalid_original_utf8", "storage_full"]
     );
     assert!(!run.abandoned.is_cancelled());
@@ -2142,7 +2342,7 @@ async fn terminal_workflow_errors_signal_abandonment() {
 async fn shutdown_interrupts_endless_retry_and_the_next_launch_finishes() {
     let run = scripted(b"needle", vec![], vec![StoreFailure::Full; 1000], vec![]).await;
     timeout(Duration::from_secs(5), async {
-        while run.causes.lock().unwrap().is_empty() {
+        while run.diagnostics.lock().unwrap().is_empty() {
             sleep(Duration::from_millis(10)).await;
         }
     })

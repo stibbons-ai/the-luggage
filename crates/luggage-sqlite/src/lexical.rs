@@ -114,6 +114,24 @@ impl ExtractionStore for SqliteStore {
         Ok(ids)
     }
 
+    fn revision_job(&self, revision: RevisionId) -> Result<Option<JobId>, StoreError> {
+        self.extraction
+            .lock()
+            .map_err(|_| StoreError::extract(StoreFailure::Other))?
+            .query_row(
+                "SELECT j.id FROM revisions r
+                 JOIN job_revisions jr ON jr.source_id=r.source_id AND jr.revision_id=r.id
+                 JOIN jobs j ON j.id=jr.job_id
+                 WHERE r.id=?1 ORDER BY j.sequence LIMIT 1",
+                [revision.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(extraction_error)?
+            .map(|job| JobId::new(job).ok_or_else(corrupt_extraction))
+            .transpose()
+    }
+
     fn revision_is_pending(&self, revision: RevisionId) -> Result<bool, StoreError> {
         let db = self
             .extraction

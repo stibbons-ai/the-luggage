@@ -18,6 +18,42 @@ pub mod http;
 mod search;
 pub use search::search_store_contract;
 
+pub fn revision_job_contract(
+    store: &dyn luggage_application::ExtractionStore,
+    ingestion: &dyn luggage_application::IngestionStore,
+) {
+    use luggage_application::PreparedSource;
+    use luggage_domain::{JobId, RequestId};
+
+    let submit = |id: &str| {
+        let job = JobId::new(id.into()).unwrap();
+        ingestion
+            .submit(
+                &RequestId::new(id.into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new("shared".into()).unwrap(),
+                    hash: ContentHash::new([1; 32]),
+                    content: b"needle".to_vec(),
+                }],
+            )
+            .unwrap();
+        job
+    };
+    let first = submit("z-first");
+    let revision = store.job_revisions(&first).unwrap()[0];
+    assert_eq!(store.revision_job(revision).unwrap(), Some(first.clone()));
+    let shared = submit("a-second");
+    assert_eq!(store.job_revisions(&shared).unwrap(), [revision]);
+    assert_eq!(store.revision_job(revision).unwrap(), Some(first));
+    assert_eq!(
+        store
+            .revision_job(RevisionId::new(i64::MAX).unwrap())
+            .unwrap(),
+        None
+    );
+}
+
 pub fn retry_contract(
     store: &(
          impl luggage_application::IngestionStore + luggage_application::ExtractionStore + SemanticStore
@@ -335,11 +371,26 @@ pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, fai
     assert_eq!(window.text, "ße 🧳 from the vault");
     assert!(window.end_of_memory);
     assert!(store.pending_memory(ready, 1, 0, 1024).unwrap().is_none());
+    store
+        .mark_semantic_ready(luggage_application::RevisionAttempt {
+            id: ready,
+            retries: 1,
+        })
+        .unwrap();
+    assert!(store.semantic_is_pending(ready).unwrap());
+    assert!(!store.has_ready_memories().unwrap());
     store.mark_semantic_ready(ready.into()).unwrap();
     store.mark_semantic_ready(ready.into()).unwrap();
     assert!(store.has_ready_memories().unwrap());
     assert!(!store.semantic_is_pending(ready).unwrap());
     assert!(store.pending_memory(ready, 0, 0, 1024).unwrap().is_none());
+    assert!(store.semantic_is_pending(failed).unwrap());
+    store
+        .mark_semantic_failed(luggage_application::RevisionAttempt {
+            id: failed,
+            retries: 1,
+        })
+        .unwrap();
     assert!(store.semantic_is_pending(failed).unwrap());
     store.mark_semantic_failed(failed.into()).unwrap();
     assert!(!store.semantic_is_pending(failed).unwrap());
@@ -560,12 +611,12 @@ impl FakeSemanticStore {
 
     fn finish(
         &self,
-        revision: RevisionId,
+        attempt: luggage_application::RevisionAttempt,
         state: FakeRevision,
     ) -> Result<(), luggage_application::SemanticStoreError> {
         let mut revisions = self.0.lock().unwrap();
-        let entry = revisions.get_mut(&revision.get()).ok_or_else(corrupt)?;
-        if matches!(entry, FakeRevision::Pending(_)) {
+        let entry = revisions.get_mut(&attempt.id.get()).ok_or_else(corrupt)?;
+        if attempt.retries == 0 && matches!(entry, FakeRevision::Pending(_)) {
             *entry = state;
         }
         Ok(())
@@ -603,14 +654,14 @@ impl SemanticStore for FakeSemanticStore {
         &self,
         attempt: luggage_application::RevisionAttempt,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        self.finish(attempt.id, FakeRevision::Ready)
+        self.finish(attempt, FakeRevision::Ready)
     }
 
     fn mark_semantic_failed(
         &self,
         attempt: luggage_application::RevisionAttempt,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        self.finish(attempt.id, FakeRevision::Failed)
+        self.finish(attempt, FakeRevision::Failed)
     }
 
     fn semantic_is_pending(

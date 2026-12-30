@@ -138,7 +138,7 @@ impl WorkflowStart for Start {
                 return;
             }
             let mut delay = Duration::from_millis(50);
-            let mut last = None;
+            let mut seen = BTreeSet::new();
             loop {
                 let attempt = async {
                     if let Some(retry) = retry {
@@ -162,8 +162,7 @@ impl WorkflowStart for Start {
                     },
                 };
                 let code = sqlite_code(&error);
-                if last != Some(code) {
-                    last = Some(code);
+                if seen.insert(code) {
                     let mut failure = DomainError::new(
                         ErrorCode::StorageFailed,
                         "schedule",
@@ -278,7 +277,7 @@ impl Workflows {
                 if engine.app_version() != VERSION || engine.executor_id() != EXECUTOR {
                     return Err(failed("workflow_identity_changed"));
                 }
-                check_identity(&pool).await?;
+                check_identity(&pool, &work.store).await?;
                 engine
                     .launch()
                     .await
@@ -354,7 +353,10 @@ async fn startup_bound<T>(
 }
 
 // Check before Durare can claim or checkpoint any stored workflow.
-async fn check_identity(pool: &SqlitePool) -> Result<(), DomainError> {
+async fn check_identity<S: ExtractionStore + Send + Sync + 'static>(
+    pool: &SqlitePool,
+    store: &Arc<S>,
+) -> Result<(), DomainError> {
     let id: Option<String> = sqlx::query_scalar(
         "SELECT workflow_uuid FROM workflow_status
          WHERE CASE
@@ -383,15 +385,7 @@ async fn check_identity(pool: &SqlitePool) -> Result<(), DomainError> {
         .and_then(RevisionId::new)
     {
         error.revision_id = Some(revision);
-        let job: Option<String> = sqlx::query_scalar(
-            "SELECT job_id FROM job_revisions WHERE revision_id=?1
-             AND source_id=(SELECT source_id FROM revisions WHERE id=?1) LIMIT 1",
-        )
-        .bind(revision.get())
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| engine_failed("workflow_reconciliation_failed")(error.into()))?;
-        error.job_id = job.and_then(JobId::new);
+        error.job_id = read(store, move |store| store.revision_job(revision)).await?;
     }
     Err(error)
 }
@@ -526,16 +520,9 @@ async fn reconcile_job<S: ExtractionStore + SemanticStore + Send + Sync + 'stati
             if semantic != Existing::Active
                 && read(store, move |store| store.semantic_is_pending(revision)).await?
             {
-                if retries != 0 && semantic == Existing::Missing && state == Existing::Missing {
-                    repair(engine, state, REVISIONS, revision_options, revision.get())
-                        .await
-                        .map_err(&failed)?;
-                } else if retries == 0 || semantic != Existing::Missing || state != Existing::Active
-                {
-                    repair(engine, semantic, SEMANTIC, semantic_options, revision.get())
-                        .await
-                        .map_err(&failed)?;
-                }
+                repair(engine, semantic, SEMANTIC, semantic_options, revision.get())
+                    .await
+                    .map_err(&failed)?;
             }
             Ok(())
         })

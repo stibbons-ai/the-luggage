@@ -19,6 +19,8 @@ impl<E: MemoryExtractor + ?Sized> MemoryExtractor for &E {
 pub trait ExtractionStore {
     fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError>;
     fn job_revisions(&self, job_id: &JobId) -> Result<Vec<RevisionId>, StoreError>;
+    /// The earliest accepted job containing the revision, if any.
+    fn revision_job(&self, revision: RevisionId) -> Result<Option<JobId>, StoreError>;
     fn revision_is_pending(&self, revision: RevisionId) -> Result<bool, StoreError>;
     fn revision_retries(&self, revision: RevisionId) -> Result<u64, StoreError>;
     /// Terminal or superseded attempts return None; a missing revision is an error.

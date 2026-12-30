@@ -673,6 +673,16 @@ mod tests {
                 None,
             ),
             (
+                call(
+                    "luggage_job",
+                    json!({"job_id": "test-private-sdk", "retry_failed": true}),
+                ),
+                "retry",
+                "unknown",
+                None,
+                Some("test-private-sdk"),
+            ),
+            (
                 call("luggage_job", json!({"job_id": "job"})),
                 "job",
                 "not_applied",
@@ -719,14 +729,28 @@ mod tests {
             ),
         ] {
             let body = Bytes::from(body.to_string());
-            let http = rejected(Uuid::nil(), StatusCode::INTERNAL_SERVER_ERROR, &body, b"");
-            let rpc = protocol_error(
-                StatusCode::OK,
-                Uuid::nil(),
-                None,
-                rmcp::model::ErrorCode::INTERNAL_ERROR,
-                body.clone(),
-            );
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let file = log.reopen().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || file.try_clone().unwrap())
+                .finish();
+            let (http, rpc) = tracing::subscriber::with_default(subscriber, || {
+                let http = rejected(
+                    Uuid::new_v4(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &body,
+                    b"private-sdk-payload",
+                );
+                let rpc = protocol_error(
+                    StatusCode::OK,
+                    Uuid::new_v4(),
+                    Some(serde_json::from_value(json!(1)).unwrap()),
+                    rmcp::model::ErrorCode::INTERNAL_ERROR,
+                    body.clone(),
+                );
+                (http, rpc)
+            });
             for (response, pointer, operation) in [
                 (http, "/error", operation),
                 (
@@ -739,15 +763,65 @@ mod tests {
                     },
                 ),
             ] {
-                let reply = to_bytes(response.into_body(), SMALL_BODY).await.unwrap();
-                let reply: Value = serde_json::from_slice(&reply).unwrap();
+                let http_ok = response.status().is_success();
+                let bytes = to_bytes(response.into_body(), SMALL_BODY).await.unwrap();
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
                 let error = reply.pointer(pointer).unwrap();
+                if operation == "retry" {
+                    assert_eq!(error["code"], "internal");
+                    assert_eq!(
+                        error["cause"],
+                        if http_ok {
+                            "mcp_internal_error"
+                        } else {
+                            "mcp_request_rejected"
+                        }
+                    );
+                    assert_eq!(
+                        crate::client::tests::decoded_job_error(
+                            &bytes,
+                            http_ok,
+                            job_id.unwrap(),
+                            "test-token"
+                        ),
+                        *error
+                    );
+                }
                 assert_eq!(error["operation"], operation, "{body:?}");
                 assert_eq!(error["effect"], effect, "{body:?}");
                 assert_eq!(error["request_id"].as_str(), request_id, "{body:?}");
                 assert_eq!(error["job_id"].as_str(), job_id, "{body:?}");
                 if effect == "unknown" {
                     assert_eq!(error["retryability"], "retryable");
+                }
+            }
+            if operation == "retry" {
+                let logs = std::fs::read_to_string(log.path()).unwrap();
+                assert!(
+                    !logs.contains("test-private-sdk") && !logs.contains("private-sdk-payload")
+                );
+                let events = logs
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+                    .collect::<Vec<_>>();
+                assert_eq!(events.len(), 2, "{logs}");
+                assert_ne!(events[0]["correlation_id"], events[1]["correlation_id"]);
+                for (event, cause) in events
+                    .iter()
+                    .zip(["mcp_request_rejected", "mcp_internal_error"])
+                {
+                    assert_eq!(event["cause"], cause);
+                    assert_eq!(event["operation"], "retry");
+                    assert_eq!(event["effect"], "unknown");
+                    assert_eq!(event["retryability"], "retryable");
+                    assert_eq!(
+                        event["job_id_sha256"],
+                        luggage_domain::ContentHash::new(
+                            Sha256::digest(job_id.unwrap().as_bytes()).into()
+                        )
+                        .to_string()
+                    );
+                    assert!(event.get("job_id").is_none());
                 }
             }
         }

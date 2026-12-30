@@ -296,7 +296,7 @@ where
         revision: Option<(RevisionId, &'static str)>,
         attempt: impl Fn() -> Result<T, DomainError> + Clone + Send + 'static,
     ) -> durare::Result<Result<T, DomainError>> {
-        let mut last = None;
+        let mut seen = BTreeSet::new();
         let mut delay = Duration::from_millis(50);
         loop {
             if self.stop.is_cancelled() {
@@ -318,10 +318,8 @@ where
                 error.revision_id = Some(id);
                 error.operation = operation;
             }
-            let cause = (error.cause, error.diagnostic_code);
-            if last != Some(cause) {
+            if seen.insert((error.cause, error.diagnostic_code)) {
                 (self.log)(&error);
-                last = Some(cause);
             }
             if error.retryability == Retryability::Permanent {
                 return Ok(Err(error));

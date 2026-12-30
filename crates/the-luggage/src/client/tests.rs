@@ -10,6 +10,19 @@ use tokio::sync::oneshot;
 
 use super::{read_body, transport_failure};
 
+pub(crate) fn decoded_job_error(
+    bytes: &[u8],
+    http_ok: bool,
+    id: &str,
+    token: &str,
+) -> serde_json::Value {
+    let id = luggage_domain::JobId::new(id.into()).unwrap();
+    let (success, decoded) =
+        super::reply::decode(bytes, http_ok, super::Expected::Job(&id), token).unwrap();
+    assert!(!success);
+    decoded["error"].clone()
+}
+
 const CHUNKED: &str = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
 const PARTIAL: &str =
     "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 6\r\n\r\nab";

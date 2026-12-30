@@ -82,11 +82,70 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
 }
 
 #[test]
+fn resolves_revisions_to_their_earliest_job() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(&root.path().join("vault"), vault(), model()).unwrap();
+    luggage_contracts::revision_job_contract(&store, &store);
+}
+
+#[test]
 fn retries_reset_failed_stages_and_ignore_a_repeated_request() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("vault");
     let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
     luggage_contracts::retry_contract(store.as_ref());
+}
+
+#[test]
+fn retry_rolls_back_both_revisions_on_precommit_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    let id = Ingestion::new(store.clone(), |_: &JobId, _| {})
+        .submit(
+            RequestId::new("retry-rollback".into()).unwrap(),
+            ["one", "two"]
+                .map(|key| (SourceKey::new(key.into()).unwrap(), b"needle".to_vec()))
+                .into(),
+        )
+        .unwrap()
+        .job_id;
+    let revisions = store.job_revisions(&id).unwrap();
+    for &revision in &revisions {
+        store.fail_revision(revision.into()).unwrap();
+    }
+    let retry = Ingestion::new(store.clone(), |_: &JobId, _| {
+        panic!("uncommitted retry scheduled")
+    });
+    let db = Connection::open(&path).unwrap();
+    for (trigger, cause) in [
+        (
+            "AFTER UPDATE OF retries ON revisions WHEN NEW.id=2 BEGIN UPDATE jobs SET request_id='bad id'; END",
+            "storage_corrupt",
+        ),
+        (
+            "BEFORE UPDATE OF retries ON revisions WHEN NEW.id=2 BEGIN SELECT RAISE(ABORT,'abort second reset'); END",
+            "storage_constraint",
+        ),
+    ] {
+        db.execute_batch(&format!("CREATE TRIGGER reject_retry {trigger}"))
+            .unwrap();
+        let error = retry.retry_failed(id.clone()).unwrap_err();
+        assert_eq!(
+            (error.operation, error.effect, error.cause),
+            ("retry", EffectStatus::NotApplied, cause)
+        );
+        let receipt = store.job(&id).unwrap();
+        assert_eq!(receipt.state(), JobState::Failed);
+        for (source, &revision) in receipt.sources.iter().zip(&revisions) {
+            assert_eq!(store.revision_retries(revision).unwrap(), 0);
+            assert_eq!(
+                (source.lexical, source.semantic),
+                (LexicalState::Failed, SemanticState::Failed)
+            );
+        }
+        db.execute_batch("DROP TRIGGER reject_retry").unwrap();
+    }
 }
 
 #[test]
