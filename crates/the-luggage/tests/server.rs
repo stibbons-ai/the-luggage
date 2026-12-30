@@ -162,7 +162,7 @@ fn concurrent_searches_answer_with_a_large_match_dense_memory() {
 fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let fixture = Fixture::new();
     let server = fixture.start();
-    let heading = "Heading\u{1b}[31m";
+    let heading = format!("{TOKEN}\u{1b}[31m");
     let original = format!("# {heading}\nBilingual Grüße\u{1b}[0m --json --config\n");
     let receipt = server.tool(
         "luggage_ingest",
@@ -220,7 +220,7 @@ fn cli_search_matches_mcp_with_verbatim_content_and_validates_queries() {
     let output = cli("Grüße", false);
     assert!(output.status.success(), "{output:?}");
     assert!(!output.stdout.contains(&0x1b));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Heading\\u{1b}[31m"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("{TOKEN}\\u{{1b}}[31m")));
     let max_multibyte = "ü".repeat(2048);
     let output = cli(&max_multibyte, true);
     assert!(output.status.success(), "{output:?}");

@@ -234,12 +234,12 @@ fn search(
             || token_number == Some(hit.recorded_at_unix_ms as u64)
             || hit.source.key.contains(token)
             || hit.source.sha256.contains(token)
-            || hit.excerpt.contains(token)
             || hit.excerpt.is_empty()
             || hit.excerpt.len() > SearchHit::MAX_EXCERPT_BYTES
-            || hit.heading.as_ref().is_some_and(|heading| {
-                heading.len() > SearchHit::MAX_HEADING_BYTES || heading.contains(token)
-            })
+            || hit
+                .heading
+                .as_ref()
+                .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
             || !keys.insert((&hit.source.key, hit.position))
         {
             return None;
@@ -316,6 +316,8 @@ mod tests {
             "markdown",
             "retryable",
             "semantic_search_unavailable",
+            "itl",
+            "ass",
         ] {
             assert!(
                 unwrap(&success, SearchMode::Hybrid, token, false)
@@ -333,8 +335,6 @@ mod tests {
             ("/degraded/cause", "connect"),
             ("/hits/0/source/key", "note"),
             ("/hits/0/source/sha256", "abab"),
-            ("/hits/0/heading", "itl"),
-            ("/hits/0/excerpt", "ass"),
             ("/hits/0/position", "2"),
             ("/hits/0/recorded_at_unix_ms", "34"),
             ("/omitted_hits", "0"),
