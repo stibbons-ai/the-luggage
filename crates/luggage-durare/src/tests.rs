@@ -1174,7 +1174,7 @@ async fn seeded_recovery(
     parent_state: Option<&str>,
     revision_state: Option<&str>,
     mutate: Option<&str>,
-    reject: Option<(&str, bool)>,
+    reject: Option<(&str, bool, Option<StoreFailure>)>,
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -1246,19 +1246,26 @@ async fn seeded_recovery(
     }
     let abandoned = CancellationToken::new();
     let peers = test_peers();
+    let membership_fault = reject.and_then(|(_, _, fault)| fault);
     let launch = Workflows::launch(
         location(&store),
-        store.clone(),
+        Arc::new(Faulty {
+            revision_job_reads: Mutex::new(membership_fault.into_iter().collect()),
+            ..Faulty::new(store.clone())
+        }),
         Markdown,
         &peers,
         abandoned.clone(),
         |e| panic!("{e}"),
     )
     .await;
-    if let Some((cause, child)) = reject {
+    if let Some((cause, child, _)) = reject {
         let error = launch.err().expect("incompatible row launched");
         assert_eq!(error.cause, cause);
-        assert_eq!(error.job_id.as_ref(), Some(&job));
+        assert_eq!(
+            error.job_id.as_ref(),
+            membership_fault.is_none().then_some(&job)
+        );
         assert_eq!(error.revision_id, child.then_some(revision));
         return;
     }
@@ -1717,14 +1724,27 @@ async fn rejects_incompatible_workflow_name_or_version() {
         seeded_recovery(
             None, Some(status),
             Some("UPDATE workflow_status SET application_version='other', workflow_uuid=workflow_uuid || '-retry-2' WHERE name='extraction'"),
-            Some(("workflow_identity_incompatible", true)),
+            Some(("workflow_identity_incompatible", true, None)),
         ).await;
+    }
+    for sql in [
+        "UPDATE workflow_status SET application_version='other' WHERE name='extraction'",
+        "UPDATE workflow_status SET application_version='other', name='semantic',
+         workflow_uuid=replace(workflow_uuid, 'revision-', 'semantic-') WHERE name='extraction'",
+    ] {
+        seeded_recovery(
+            None,
+            Some(STATUS_ENQUEUED),
+            Some(sql),
+            Some(("storage_busy", true, Some(StoreFailure::Busy))),
+        )
+        .await;
     }
     seeded_recovery(
         Some(STATUS_SUCCESS),
         None,
         Some("UPDATE workflow_status SET name='other' WHERE name='jobs'"),
-        Some(("workflow_identity_incompatible", false)),
+        Some(("workflow_identity_incompatible", false, None)),
     )
     .await;
     for sql in [
@@ -1735,7 +1755,7 @@ async fn rejects_incompatible_workflow_name_or_version() {
             Some(STATUS_ENQUEUED),
             None,
             Some(sql),
-            Some(("workflow_identity_incompatible", false)),
+            Some(("workflow_identity_incompatible", false, None)),
         )
         .await;
     }
@@ -1747,7 +1767,7 @@ async fn rejects_incompatible_revision_workflow_state() {
         None,
         Some(STATUS_ENQUEUED),
         Some("UPDATE workflow_status SET status='INCOMPATIBLE' WHERE name='extraction'"),
-        Some(("workflow_state_incompatible", true)),
+        Some(("workflow_state_incompatible", true, None)),
     )
     .await;
 }
@@ -1821,6 +1841,7 @@ struct Faulty {
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
     retry_reads: Mutex<Vec<StoreFailure>>,
+    revision_job_reads: Mutex<Vec<StoreFailure>>,
     ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
 }
@@ -1838,6 +1859,7 @@ impl Faulty {
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
             retry_reads: Mutex::default(),
+            revision_job_reads: Mutex::default(),
             ready_memory_queries: Mutex::default(),
             semantic_marks: None,
         }
@@ -1968,6 +1990,7 @@ impl ExtractionStore for Faulty {
         self.inner.job_revisions(job)
     }
     fn revision_job(&self, id: RevisionId) -> Result<Option<JobId>, StoreError> {
+        next(&self.revision_job_reads)?;
         self.inner.revision_job(id)
     }
     fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {

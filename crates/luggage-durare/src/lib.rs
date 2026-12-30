@@ -385,7 +385,12 @@ async fn check_identity<S: ExtractionStore + Send + Sync + 'static>(
         .and_then(RevisionId::new)
     {
         error.revision_id = Some(revision);
-        error.job_id = read(store, move |store| store.revision_job(revision)).await?;
+        error.job_id = read(store, move |store| store.revision_job(revision))
+            .await
+            .map_err(|mut error| {
+                error.revision_id = Some(revision);
+                error
+            })?;
     }
     Err(error)
 }
