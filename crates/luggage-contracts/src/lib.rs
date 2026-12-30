@@ -155,6 +155,7 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
     points.extend((141..=210).map(|n| point(n, other.clone(), hash, 2, vec![1., 0.])));
     points.push(point(211, source.clone(), hash, 3, vec![900., 600.]));
     points.push(point(212, source.clone(), hash, 4, vec![1., 0.1]));
+    points.push(point(213, other, hash, 0, vec![1., 0.]));
     for batch in points.chunks(16) {
         store.upsert(batch).unwrap();
     }
@@ -166,7 +167,22 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         payload.key == source && payload.hash == hash && payload.position == 0
     }));
     let excluded = std::slice::from_ref(first[0].payload.as_ref().unwrap());
+    let cross_source = [excluded[0].clone(), points[140].payload.clone()];
     for exact in [false, true] {
+        let across_sources = store
+            .search(
+                VectorSearch {
+                    source: None,
+                    ..query(&cross_source, &[], exact)
+                },
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(
+            across_sources.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            [points[212].id, points[211].id, points[210].id],
+            "cross-source memory exclusion (exact={exact})"
+        );
         let second = store
             .search(query(excluded, &[], exact), deadline())
             .unwrap();

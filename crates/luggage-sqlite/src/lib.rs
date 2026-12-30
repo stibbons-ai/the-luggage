@@ -186,7 +186,9 @@ impl IngestionStore for SqliteStore {
         .map_err(before_commit)?;
         {
             let mut source = tx
-                .prepare("INSERT INTO sources(key) VALUES (?1) ON CONFLICT(key) DO NOTHING")
+                .prepare(
+                    "INSERT INTO sources(key, type) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                )
                 .map_err(before_commit)?;
             let mut revision = tx
                 .prepare(

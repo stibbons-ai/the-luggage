@@ -1,8 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use luggage_application::{
     ExtractionStore, IngestionStore, PointId, PointPayload, PreparedSource, RankedMemory,
-    SearchStore, VectorMatch,
+    SEARCH_CANDIDATES, SearchStore, VectorMatch,
 };
 use luggage_domain::{
     ContentHash, JobId, MatchMethod, Memory, RequestId, SearchFilters, SearchLimit, SearchQuery,
@@ -32,6 +35,7 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
     let (distractors, _) = submit("distractors", "a", 9);
     let (superseded, _) = submit("old", "z", 8);
     let (eligible, recorded) = submit("new", "z", 7);
+    let (copy, _) = submit("copy", "other", 7);
     let memory = |text| Memory {
         text,
         heading: None,
@@ -47,9 +51,11 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
     store
         .complete_revision(superseded, &[memory("needle")])
         .unwrap();
-    store
-        .complete_revision(eligible, &[memory("é needle")])
-        .unwrap();
+    for revision in [eligible, copy] {
+        store
+            .complete_revision(revision, &[memory("é needle")])
+            .unwrap();
+    }
     submit("again", "z", 7);
 
     let source = SourceKey::new("z".into()).unwrap();
@@ -61,6 +67,15 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
     )
     .unwrap();
     let query = SearchQuery::new("needle".into()).unwrap();
+    let unfiltered = SearchFilters::default();
+    let candidates = store
+        .lexical_candidates(&query, &unfiltered, deadline())
+        .unwrap();
+    assert_eq!(candidates.len(), SEARCH_CANDIDATES);
+    assert_eq!(
+        candidates.iter().collect::<HashSet<_>>().len(),
+        SEARCH_CANDIDATES
+    );
     let ids = store
         .lexical_candidates(&query, &filters, deadline())
         .unwrap();
@@ -94,7 +109,24 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
         store.resolve_chunks(&chunks, &filters, deadline()).unwrap(),
         [Some(ids[0]), None, None, None, None, None, None, None, None]
     );
-    let ranked = [RankedMemory {
+    let other = SourceKey::new("other".into()).unwrap();
+    let other_filters = SearchFilters::new(Some(other.clone()), None, None, None).unwrap();
+    let other_ids = store
+        .lexical_candidates(&query, &other_filters, deadline())
+        .unwrap();
+    assert_eq!(other_ids.len(), 1);
+    assert_ne!(ids[0], other_ids[0]);
+    assert_eq!(
+        store
+            .resolve_chunks(
+                &[chunk(source.clone(), 7, 0, 3, 9), chunk(other, 7, 0, 3, 9)],
+                &unfiltered,
+                deadline(),
+            )
+            .unwrap(),
+        [Some(ids[0]), Some(other_ids[0])]
+    );
+    let mut ranked = [RankedMemory {
         id: ids[0],
         lexical: false,
         semantic_start: Some(3),
@@ -114,6 +146,16 @@ pub fn search_store_contract(store: &(impl IngestionStore + ExtractionStore + Se
         ("z", SourceType::Markdown, recorded, "needle")
     );
     assert_eq!(hit.match_methods, [MatchMethod::Semantic]);
+
+    ranked[0].lexical = true;
+    let hits = store
+        .search_hits(&query, &filters, &ranked, limit, deadline())
+        .unwrap();
+    assert_eq!(hits[0].excerpt, "é needle");
+    assert_eq!(
+        hits[0].match_methods,
+        [MatchMethod::Lexical, MatchMethod::Semantic]
+    );
     for filters in [
         SearchFilters::new(Some(source.clone()), Some(SourceType::Session), None, None).unwrap(),
         SearchFilters::new(Some(source.clone()), None, None, Some(recorded)).unwrap(),

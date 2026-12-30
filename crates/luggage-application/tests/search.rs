@@ -171,7 +171,10 @@ impl SearchStore for Vault {
                 recorded_at_unix_ms: row.recorded,
                 heading: None,
                 position: hit.id.get() as u64,
-                excerpt: "vault text".into(),
+                excerpt: hit.semantic_start.map_or_else(
+                    || "vault text".into(),
+                    |start| format!("vault text at {start}"),
+                ),
                 match_methods: [
                     hit.lexical.then_some(MatchMethod::Lexical),
                     hit.semantic_start.map(|_| MatchMethod::Semantic),
@@ -195,7 +198,7 @@ fn record(position: u64) -> Record {
     }
 }
 
-struct Embed(RefCell<Vec<String>>);
+struct Embed(RefCell<Vec<(String, Instant)>>);
 
 impl Embedder for Embed {
     fn count_tokens(&self, _: &str) -> Result<usize, EmbedError> {
@@ -204,8 +207,8 @@ impl Embedder for Embed {
     fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         unreachable!()
     }
-    fn embed_query(&self, input: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
-        self.0.borrow_mut().push(input.into());
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        self.0.borrow_mut().push((input.into(), deadline));
         Ok(vec![1.])
     }
 }
@@ -420,6 +423,10 @@ fn vault_and_peer_failures_do_not_return_partial_semantic_hits() {
                 ("lexical", SearchMode::Semantic) => {
                     assert_eq!(result.unwrap().hits[0].position, 2)
                 }
+                ("lexical", SearchMode::Hybrid) => {
+                    assert_eq!(result.unwrap_err().cause, cause);
+                    assert!(vectors.calls.borrow().is_empty(), "lexical must fail first");
+                }
                 ("hits_after_peer_failure", SearchMode::Semantic) => {
                     assert_eq!(result.unwrap_err().cause, "vector_timeout")
                 }
@@ -436,6 +443,7 @@ struct Vectors {
     max_first_page: usize,
     failure: Option<(usize, VectorError)>,
     calls: RefCell<Vec<PageCall>>,
+    deadlines: RefCell<Vec<Instant>>,
 }
 
 impl Vectors {
@@ -445,6 +453,7 @@ impl Vectors {
             max_first_page: 64,
             failure: None,
             calls: RefCell::default(),
+            deadlines: RefCell::default(),
         }
     }
 }
@@ -470,7 +479,12 @@ impl VectorStore for Vectors {
         unreachable!()
     }
 
-    fn search(&self, query: VectorSearch<'_>, _: Instant) -> Result<Vec<VectorMatch>, VectorError> {
+    fn search(
+        &self,
+        query: VectorSearch<'_>,
+        deadline: Instant,
+    ) -> Result<Vec<VectorMatch>, VectorError> {
+        self.deadlines.borrow_mut().push(deadline);
         let excluded = query
             .excluded_memories
             .iter()
@@ -555,7 +569,12 @@ fn hybrid_pages_past_chunks_and_reports_peer_failure_without_hiding_lexical_hits
             (vec![1, 2], 1, true)
         ]
     );
-    assert_eq!(*embedder.0.borrow(), ["prefix:needle"]);
+    let peer_deadline = at - Duration::from_secs(1);
+    assert_eq!(
+        *embedder.0.borrow(),
+        [("prefix:needle".into(), peer_deadline)]
+    );
+    assert_eq!(*vectors.deadlines.borrow(), [peer_deadline; 3]);
     assert_eq!(
         reply
             .hits
@@ -568,6 +587,7 @@ fn hybrid_pages_past_chunks_and_reports_peer_failure_without_hiding_lexical_hits
         reply.hits[0].match_methods,
         [MatchMethod::Lexical, MatchMethod::Semantic]
     );
+    assert_eq!(reply.hits[0].excerpt, "vault text at 1");
     assert_eq!(reply.hits[2].key.as_str(), "vault-source");
     assert!(reply.degraded.is_none());
 
