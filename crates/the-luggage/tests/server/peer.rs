@@ -163,8 +163,25 @@ fn retry_cli_distinguishes_undecoded_replies_from_refusals() {
         call(200, envelope(structured(true, &decoded)).to_string()),
         decoded["error"]
     );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dropped = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        read_call(&mut BufReader::new(stream))
+    });
+    let disconnected = retry_job(port, "missing");
+    assert_eq!(disconnected.status.code(), Some(1));
+    assert_eq!(
+        dropped.join().unwrap()["params"]["arguments"],
+        json!({"job_id":"missing","retry_failed":true})
+    );
+    let error = &serde_json::from_slice::<Value>(&disconnected.stdout).unwrap()["error"];
+    assert_eq!(error["operation"], "retry");
+    assert_eq!(error["cause"], "mcp_transport_failed");
+    assert_eq!(error["effect"], "unknown");
     let refused = retry_job(0, "missing");
     let error = &serde_json::from_slice::<Value>(&refused.stdout).unwrap()["error"];
+    assert_eq!(error["operation"], "retry");
     assert_eq!(error["cause"], "server_unreachable");
     assert_eq!(error["effect"], "not_applied");
 }

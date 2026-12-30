@@ -26,7 +26,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
-use super::support::{Fixture, Server, job, run};
+use super::support::{Fixture, Server, job, retry_job, run};
 
 const WAIT: Duration = Duration::from_secs(8);
 const MARKER: [f32; 4] = [0.127534, 0.872466, -0.343419, 0.905371];
@@ -460,7 +460,6 @@ fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
 
 #[test]
 fn retries_only_failed_sources_over_mcp_and_cli() {
-    use super::support::retry_job;
     use axum::{http::StatusCode, response::IntoResponse};
 
     let (fixture, embeddings, index) = local_pair();
@@ -635,8 +634,76 @@ fn retry_failed_extraction_uses_retained_original() {
 }
 
 #[test]
+fn retry_validates_flags_and_missing_jobs_without_resetting_failures() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON memories BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    ).unwrap();
+    let id = submit(&server, "retry-validation", &[("note", "needle")]);
+    let failed = terminal(&server, &id);
+    assert_eq!(failed["state"], "failed");
+    let lookup = server.tool("luggage_job", json!({"job_id":id,"retry_failed":false}));
+    assert_eq!(lookup["result"]["structuredContent"], failed);
+    for (args, cause) in [
+        (
+            json!({"job_id":id,"retry_failed":"true"}),
+            "invalid_tool_arguments",
+        ),
+        (
+            json!({"job_id":format!("{id} "),"retry_failed":true}),
+            "invalid_job_id",
+        ),
+    ] {
+        let reply = server.tool("luggage_job", args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["cause"], cause,
+            "{reply}"
+        );
+    }
+    let missing = server.tool(
+        "luggage_job",
+        json!({"job_id":"missing","retry_failed":true}),
+    );
+    let cli = retry_job(server.address.port(), "missing");
+    assert_eq!(cli.status.code(), Some(1));
+    let response = &missing["result"]["structuredContent"];
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        *response
+    );
+    assert_eq!(response["error"]["code"], "job_not_found");
+    assert_eq!(response["error"]["operation"], "retry");
+    assert_eq!(response["error"]["effect"], "not_applied");
+    let invalid = retry_job(server.address.port(), &format!("{id} "));
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stdout).unwrap()["error"]["cause"],
+        "invalid_job_id"
+    );
+    for args in [
+        ["job", id.as_str(), "--retry-failed", "--retry-failed"].as_slice(),
+        ["search", "needle", "--retry-failed"].as_slice(),
+    ] {
+        let cli = run::output(Command::new(env!("CARGO_BIN_EXE_luggage")).args(args));
+        assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    }
+    assert_eq!(status(&server, &id), failed);
+    assert_eq!(
+        db.query_row("SELECT retries FROM revisions", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn retry_commit_refusal_agrees_over_mcp_and_cli() {
-    use super::support::{assert_attributed, foreground_failures, retry_job};
+    use super::support::{assert_attributed, foreground_failures};
 
     let fixture = Fixture::new();
     let server = fixture.start();
@@ -697,6 +764,99 @@ fn retry_commit_refusal_agrees_over_mcp_and_cli() {
 }
 
 #[test]
+fn retry_start_keeps_trying_without_restart_and_advances_generation() {
+    live_retry_start(false);
+}
+
+#[test]
+fn retry_start_logs_each_alternating_failure_once() {
+    live_retry_start(true);
+}
+
+fn live_retry_start(alternating: bool) {
+    use sha2::{Digest, Sha256};
+
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, embeds) = ollama(embeddings, None);
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(index, points.clone());
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON memories
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;
+         CREATE TABLE retry_starts(n INTEGER);
+         INSERT INTO retry_starts VALUES (0);
+         CREATE TABLE invalid_start(n INTEGER CHECK(n=0));
+         CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+         WHEN NEW.workflow_uuid LIKE 'revision-%-retry-1'
+         BEGIN
+             UPDATE retry_starts SET n=n+1;
+             INSERT OR FAIL INTO invalid_start SELECT 1 WHERE {alternating} AND (SELECT n FROM retry_starts)=2;
+             SELECT RAISE(FAIL, 'private-schedule-marker');
+         END;",
+    )).unwrap();
+    let id = submit(&server, "live-retry", &[("note", "retry needle")]);
+    assert_eq!(terminal(&server, &id)["state"], "failed");
+    let retry = || {
+        let reply = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
+        assert_eq!(
+            reply["result"]["structuredContent"]["state"], "accepted",
+            "{reply}"
+        );
+    };
+    retry();
+    let deadline = Instant::now() + WAIT;
+    while db
+        .query_row("SELECT n FROM retry_starts", [], |row| row.get::<_, i64>(0))
+        .unwrap()
+        < 3
+    {
+        assert!(Instant::now() < deadline, "retry stopped scheduling");
+        thread::sleep(Duration::from_millis(10));
+    }
+    db.execute_batch("DROP TRIGGER hold_start").unwrap();
+    assert_eq!(terminal(&server, &id)["state"], "failed");
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    retry();
+    succeeded(&server, &id);
+    assert_eq!(
+        db.query_row("SELECT retries FROM revisions", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM workflow_status WHERE workflow_uuid IN ('revision-1-retry-1', 'revision-1-retry-2', 'semantic-1-retry-2')", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(embeds.lock().unwrap().len(), 1);
+    assert_eq!(points.upserts.load(Relaxed), 1);
+
+    let logs = server.stop_and_logs().join("\n");
+    assert!(!logs.contains("private-schedule-marker"));
+    assert!(!logs.contains(&id));
+    let failures = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+        .filter(|fields| fields["operation"] == "schedule")
+        .collect::<Vec<_>>();
+    let hash = |value: &str| {
+        luggage_domain::ContentHash::new(Sha256::digest(value.as_bytes()).into()).to_string()
+    };
+    let expected = [
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER,
+        rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+    ];
+    let expected = &expected[..1 + usize::from(alternating)];
+    assert_eq!(failures.len(), expected.len(), "{failures:?}");
+    for (event, &code) in failures.iter().zip(expected) {
+        assert_eq!(event["cause"], "workflow_start_failed");
+        assert_eq!(event["diagnostic_code"], code);
+        assert_eq!(event["job_id_sha256"], hash(&id));
+        assert_eq!(event["revision_id_sha256"], hash("1"));
+    }
+}
+
+#[test]
 fn incompatible_pending_work_blocks_the_process_until_version_matches() {
     use sha2::{Digest, Sha256};
 
@@ -705,6 +865,7 @@ fn incompatible_pending_work_blocks_the_process_until_version_matches() {
     let (entered, calls) = mpsc::channel();
     let stalled = ollama(embeddings, Some(entered)).0;
     let points = Arc::new(Points::default());
+    let index_addr = index.local_addr().unwrap();
     let _qdrant = qdrant(index, points.clone());
     let server = fixture.start();
     let id = submit(&server, "version", &[("note", "still pending")]);
@@ -713,8 +874,46 @@ fn incompatible_pending_work_blocks_the_process_until_version_matches() {
     drop(stalled);
     let db = Connection::open(&fixture.vault).unwrap();
     assert_eq!(db.execute("UPDATE workflow_status SET application_version='other' WHERE name='semantic' AND status='PENDING'", []).unwrap(), 1);
+    let snapshot = || {
+        [
+            "workflow_status ORDER BY workflow_uuid",
+            "operation_outputs ORDER BY workflow_uuid, function_id",
+        ]
+        .map(|table| {
+            let mut query = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = query.column_count();
+            query
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+    };
+    let before = snapshot();
+    let probe = bind("127.0.0.1:0");
+    let probe_url = format!("http://{}", probe.local_addr().unwrap());
+    let peer_calls = Arc::new(AtomicUsize::new(0));
+    let calls = peer_calls.clone();
+    let _probe = Peer::serve(
+        probe,
+        Router::new().fallback(move || {
+            calls.fetch_add(1, Relaxed);
+            async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+        }),
+    );
+    fixture.set_peers(&probe_url, &probe_url);
     let refused = run::output(&mut fixture.command());
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(snapshot(), before);
+    assert_eq!(peer_calls.load(Relaxed), 0);
+    fixture.set_peers(
+        &format!("http://{embedding_addr}"),
+        &format!("http://{index_addr}"),
+    );
     let stderr = String::from_utf8(refused.stderr).unwrap();
     let failures = stderr
         .lines()

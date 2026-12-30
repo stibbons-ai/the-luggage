@@ -9,13 +9,14 @@ use axum::{
     body::{Body, Bytes},
     response::{IntoResponse, Response},
 };
-use rusqlite::{ErrorCode, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 use super::super::support::tool_request;
 use super::*;
 
 const PAGES: usize = 18;
 const DEADLINE: Duration = Duration::from_secs(12);
+const REPEATED: usize = WINDOWS.len() + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
@@ -256,6 +257,12 @@ fn serve_peers(ollama: TcpListener, qdrant: TcpListener, peer: Arc<PeerState>) -
                     let batch = body["points"].as_array().unwrap();
                     let key = batch[0]["payload"]["source_key"].as_str().unwrap();
                     assert!(batch.iter().all(|p| p["payload"]["source_key"] == key));
+                    assert!(batch.iter().all(|p| {
+                        p["vector"].as_array().is_some_and(|v| {
+                            v.len() == luggage_ollama::model().dimensions() as usize
+                                && v.iter().all(Value::is_number)
+                        })
+                    }));
                     let ids: Vec<_> = batch
                         .iter()
                         .map(|p| p["id"].as_str().unwrap().to_owned())
@@ -349,7 +356,7 @@ fn until<T>(why: &str, mut observe: impl FnMut() -> Option<T>) -> T {
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
-    memories: Vec<(i64, i64, String)>,
+    memories: Vec<(i64, i64, Option<String>, String)>,
     tokens: Vec<(i64, i64, String, i64)>,
     points: BTreeMap<String, Value>,
     sources: Value,
@@ -432,15 +439,31 @@ impl Case {
         )
     }
 
+    fn marker(&self) -> String {
+        format!("matrix-uncommitted-{}-in-trigger", self.request)
+    }
+
     fn arm_sql(&self, db: &Connection, action: &str, when: &str) {
         let when = when
             .replace("$next", &(self.revision + 1).to_string())
             .replace("$request", &self.request)
             .replace("$r", &self.revision.to_string());
+        // The trigger definition itself must not write the marker into the WAL.
+        let marker = self
+            .marker()
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         db.execute_batch(&format!(
-            "CREATE TRIGGER matrix_hold {action} WHEN {when}
-            BEGIN SELECT max(n) FROM (WITH RECURSIVE ticks(n) AS (VALUES(0) UNION ALL
-                SELECT n+1 FROM ticks WHERE n<1000000000) SELECT n FROM ticks); END;"
+            "CREATE TABLE matrix_signal (marker BLOB);
+            CREATE TRIGGER matrix_hold {action} WHEN {when}
+            BEGIN
+                INSERT INTO matrix_signal
+                SELECT CAST(zeroblob(8192) || X'{marker}' || zeroblob(1048576) AS BLOB)
+                FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8));
+                SELECT max(n) FROM (WITH RECURSIVE ticks(n) AS (VALUES(0) UNION ALL
+                    SELECT n+1 FROM ticks WHERE n<1000000000) SELECT n FROM ticks);
+            END;"
         ))
         .unwrap();
     }
@@ -465,7 +488,7 @@ impl Case {
                 "succeeded"
             }
         );
-        self.finished(db, id, self.n >= 16);
+        self.finished(db, id, (16..=17).contains(&self.n));
         assert_eq!(self.members(db), [self.revision, self.revision + 1]);
         let originals = rows(
             db,
@@ -485,9 +508,16 @@ impl Case {
         let memories = rows(
             db,
             &format!(
-                "SELECT m.revision_id,m.position,m.body FROM memories m WHERE {filter} ORDER BY 1,2"
+                "SELECT m.revision_id,m.position,m.heading,m.body FROM memories m WHERE {filter} ORDER BY 1,2"
             ),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get(3)?,
+                ))
+            },
         );
         let tokens = rows(
             db,
@@ -503,6 +533,13 @@ impl Case {
         assert_eq!(good.len(), 1);
         assert_eq!(target.len(), if self.n == 15 { 0 } else { PAGES });
         assert_eq!(memories.len(), target.len() + good.len());
+        assert_eq!(memories.last().unwrap().2, None);
+        for (position, (_, _, heading, _)) in memories[..target.len()].iter().enumerate() {
+            assert_eq!(
+                heading.as_deref(),
+                Some(format!("Section {position}").as_str())
+            );
+        }
         assert_eq!(
             self.target_rows(
                 db,
@@ -557,7 +594,7 @@ impl Case {
     }
 
     // Same predicates on both sides of SIGKILL: an uncommitted successor is not visible.
-    fn at_boundary(&self, vault: &Vault) -> bool {
+    fn at_boundary(&self, vault: &Vault, window: usize) -> bool {
         let Vault { db, peer, .. } = vault;
         let job = self.job(db);
         let r = self.revision;
@@ -568,7 +605,7 @@ impl Case {
         } else {
             semantic.clone()
         };
-        if self.n == 1 {
+        if window == 1 {
             return job.is_none()
                 && ["originals", "job_revisions"].iter().all(|table| {
                     self.target_rows(
@@ -616,7 +653,7 @@ impl Case {
                 && !Self::has_step(db, &semantic_attempt, "index-revision")
         };
         let retries = || self.target_rows(db, "SELECT retries FROM revisions WHERE id=$r");
-        match self.n {
+        match window {
             2 => {
                 self.members(db) == [r, r + 1]
                     && lexical("pending")
@@ -701,8 +738,8 @@ fn recovery(
     let Vault {
         db, peer, fixture, ..
     } = vault;
-    let retry = case.n >= 16;
-    if case.n >= 15 {
+    let retry = (16..=17).contains(&case.n);
+    if (15..=17).contains(&case.n) {
         case.refuse(db);
     }
     let prior = retry.then(|| {
@@ -731,45 +768,63 @@ fn recovery(
         Some(case.submit(&server))
     };
     let id = if let Some(hold) = hold {
-        let release = match hold {
-            Sql(..) => {
-                // A competing writer times out while the WAL reader sees the exact predecessor.
-                // Only the matched trigger holds a write transaction open at that boundary.
-                let probe = Connection::open(&fixture.vault).unwrap();
-                probe.busy_timeout(Duration::from_millis(150)).unwrap();
-                until("did not reach held SQLite write", || {
-                    if !case.at_boundary(vault) {
-                        return None;
-                    }
-                    match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
-                        Err(error)
-                            if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
-                        {
-                            case.at_boundary(vault).then_some(())
-                        }
-                        Ok(()) => None,
-                        Err(error) => panic!("competing writer: {error}"),
-                    }
-                });
-                None
+        let mut window = if case.n == REPEATED { 2 } else { case.n };
+        let mut hold = hold;
+        let mut kills = 0;
+        loop {
+            let release = match hold {
+                Sql(..) => {
+                    let mut wal = fixture.vault.clone().into_os_string();
+                    wal.push("-wal");
+                    let marker = case.marker();
+                    // Only the trigger inserts this marker, which spills before commit.
+                    until("held SQLite trigger did not spill its WAL marker", || {
+                        let found = fs::read(&wal).is_ok_and(|bytes| {
+                            let marker = marker.as_bytes();
+                            const CHUNK: usize = 4096;
+                            bytes.chunks(CHUNK).enumerate().any(|(page, chunk)| {
+                                chunk.contains(&marker[0])
+                                    && chunk.iter().enumerate().any(|(offset, byte)| {
+                                        *byte == marker[0]
+                                            && bytes[page * CHUNK + offset..].starts_with(marker)
+                                    })
+                            })
+                        });
+                        (found && case.at_boundary(vault, window)).then_some(())
+                    });
+                    None
+                }
+                _ => Some(entered.take().unwrap().recv_timeout(DEADLINE).unwrap()),
+            };
+            assert!(case.at_boundary(vault, window), "wrong pre-kill state");
+            server.child.kill().unwrap();
+            let killed: ExitStatus = run::wait(&mut server.child, Duration::from_secs(3));
+            assert_eq!(killed.signal(), Some(9));
+            assert!(case.at_boundary(vault, window), "wrong post-kill state");
+            if matches!(hold, Sql(..)) {
+                db.execute_batch("DROP TRIGGER matrix_hold; DROP TABLE matrix_signal")
+                    .unwrap();
             }
-            _ => Some(entered.unwrap().recv_timeout(DEADLINE).unwrap()),
-        };
-        assert!(case.at_boundary(vault), "wrong pre-kill state");
-        server.child.kill().unwrap();
-        let killed: ExitStatus = run::wait(&mut server.child, Duration::from_secs(3));
-        assert_eq!(killed.signal(), Some(9));
-        assert!(case.at_boundary(vault), "wrong post-kill state");
-        if matches!(hold, Sql(..)) {
-            db.execute_batch("DROP TRIGGER matrix_hold").unwrap();
+            // Dropping the release cancels pre-write/embedding requests, not a persisted PUT.
+            drop(release);
+            kills += 1;
+            if case.n != REPEATED || window == 10 {
+                break;
+            }
+            (window, hold) = if window == 2 {
+                (8, Embed)
+            } else {
+                (10, LostReply)
+            };
+            entered = Some(peer.arm(&case.key, hold));
+            server = fixture.start();
         }
+        assert_eq!(kills, if case.n == REPEATED { 3 } else { 1 });
         if case.n == 15 {
             db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
         }
         db.execute_batch("INSERT INTO memory_fts(memory_fts,rank) VALUES('integrity-check',1)")
             .unwrap();
-        // Dropping the release cancels pre-write/embedding requests, not a persisted PUT.
-        drop(release);
         if let Some(interrupted) = interrupted {
             let _ = interrupted.join().unwrap();
         }
@@ -785,7 +840,7 @@ fn recovery(
     if case.n == 15 && hold.is_none() {
         db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
     }
-    if case.n >= 15 {
+    if (15..=17).contains(&case.n) {
         assert_calls(peer, &case.good, 1, 1, 1);
     }
     if let Some((_, points)) = prior {
@@ -890,7 +945,11 @@ fn assert_no_unexpected_rows(vault: &Vault, snapshots: &[Snapshot]) {
 fn ordered_lane(kill: bool) -> Vec<Snapshot> {
     let (vault, mut server) = Vault::start();
     let mut cases = Vec::new();
-    for (i, (name, hold)) in WINDOWS.into_iter().enumerate() {
+    for (i, (name, hold)) in WINDOWS
+        .into_iter()
+        .chain([("same job interrupted three times", WINDOWS[1].1)])
+        .enumerate()
+    {
         let n = i + 1;
         eprintln!(
             "{} window {n}: {name}",
@@ -940,7 +999,7 @@ fn isolated_lane() -> Vec<Snapshot> {
 
 #[test]
 fn ingestion_kill_matrix() {
-    let (expected, rolling, isolated) = thread::scope(|scope| {
+    let (mut expected, mut rolling, isolated) = thread::scope(|scope| {
         let rolling = scope.spawn(|| ordered_lane(true));
         let isolated = scope.spawn(isolated_lane);
         (
@@ -949,6 +1008,11 @@ fn ingestion_kill_matrix() {
             isolated.join().unwrap(),
         )
     });
+    assert_eq!(
+        rolling.pop().unwrap(),
+        expected.pop().unwrap(),
+        "same job interrupted three times"
+    );
     for (i, ((mut expected, rolling), isolated)) in
         expected.into_iter().zip(rolling).zip(isolated).enumerate()
     {
@@ -973,7 +1037,7 @@ fn lost_vector_reply_is_reconciled_without_restart() {
     let receive = vault.peer.arm(&case.key, LostReply);
     let id = case.submit(&server);
     let release = receive.recv_timeout(DEADLINE).unwrap();
-    assert!(case.at_boundary(&vault));
+    assert!(case.at_boundary(&vault, 10));
     release.send(()).unwrap();
     case.snapshot(&vault, &server, &id);
     assert_reconciled(&vault.peer, &case.key);
