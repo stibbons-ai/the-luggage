@@ -199,17 +199,23 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
             .unwrap();
         assert_eq!(
             second.iter().map(|hit| hit.id).collect::<Vec<_>>(),
-            [points[211].id, points[210].id]
+            [points[211].id, points[210].id],
+            "wrong-hash exclusion must not hide a memory (exact={exact})"
         );
         let third = store
             .search(
-                query(&excluded, std::slice::from_ref(&points[211].id), exact),
+                query(
+                    std::slice::from_ref(first_memory),
+                    std::slice::from_ref(&points[211].id),
+                    exact,
+                ),
                 deadline(),
             )
             .unwrap();
         assert_eq!(
             third.iter().map(|hit| hit.id).collect::<Vec<_>>(),
-            [points[210].id]
+            [points[210].id],
+            "one memory exclusion must hide all its chunks (exact={exact})"
         );
     }
 }
