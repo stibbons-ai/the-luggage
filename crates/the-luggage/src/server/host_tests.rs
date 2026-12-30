@@ -39,7 +39,6 @@ enum Fault {
     Stall,
     Committed,
     ExtractionHold,
-    ExtractionCommitted,
     SearchHold,
     ExpiredSearches(std::sync::atomic::AtomicUsize),
     ExhaustSearchPeerTime,
@@ -141,11 +140,7 @@ impl ExtractionStore for FaultStore {
         attempt: luggage_application::RevisionAttempt,
         memories: &[Memory<'_>],
     ) -> Result<(), StoreError> {
-        self.0.complete_revision(attempt, memories)?;
-        if matches!(self.1, Fault::ExtractionCommitted) && attempt.id.get() == 1 {
-            hold("test_extraction_committed");
-        }
-        Ok(())
+        self.0.complete_revision(attempt, memories)
     }
 
     fn fail_revision(

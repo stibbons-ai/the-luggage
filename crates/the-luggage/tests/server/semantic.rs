@@ -1,3 +1,5 @@
+#[path = "kill_matrix.rs"]
+mod kill_matrix;
 #[path = "search_process.rs"]
 mod search_process;
 
@@ -515,7 +517,6 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
         serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
         failure
     );
-    eprintln!("luggage job: {failure}");
     assert_eq!(submit_failed_again(&server, &id), failure);
 
     let cli = retry_job(server.address.port(), &id);
@@ -524,9 +525,7 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
     assert_eq!(reset["state"], "accepted");
     assert_eq!(reset["sources"][0]["semantic"], "pending");
     assert_eq!(reset["sources"][1], failure["sources"][1]);
-    eprintln!("luggage job --retry-failed: {reset}");
     let ready = succeeded(&server, &id);
-    eprintln!("luggage job: {ready}");
     let repeated = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
     assert_eq!(repeated["result"]["structuredContent"], ready);
     assert_eq!(points.upserts.load(Relaxed), 2);
