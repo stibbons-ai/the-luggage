@@ -415,8 +415,10 @@ fn read_failures_keep_distinct_causes_over_mcp_and_cli() {
     server.ready(&second);
     server.wait_for_cause("vector_connect");
     let db = Connection::open(&fixture.vault).unwrap();
-    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
-        .unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF; INSERT INTO sources(key, type) VALUES ('other', 'markdown');",
+    )
+    .unwrap();
     assert_eq!(
         db.execute(
             "INSERT INTO job_revisions(job_id, source_id, revision_id)

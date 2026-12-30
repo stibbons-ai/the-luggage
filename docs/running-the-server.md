@@ -97,7 +97,7 @@ Each hit represents one memory. It includes the source key, revision hash and ty
 
 When a peer is unavailable, hybrid search returns lexical results with `degraded` containing `code`, `cause` and `retryability`; `degraded` is `null` otherwise. Semantic mode fails with `semantic_search_unavailable` and the same cause. An absent Qdrant collection reports `vector_collection_missing`; searches never create it. A query may queue behind indexing at Ollama and degrade while a large ingestion runs. Active revisions with pending or failed indexing can still match points already present. A nondegraded reply does not certify completeness: use `luggage_job` for readiness.
 
-Search has a 10-second call deadline. A peer can time out earlier so hybrid can still return lexical results; other search deadline failures report `operation_deadline`. SQLite can finish work inside one memory before releasing the slot. For an expensive lexical query, try a shorter or rarer term.
+Search has a 10-second call deadline. A peer can time out earlier so hybrid can still return lexical results; at the deadline, a search still waiting for a slot reports `overloaded` with cause `operation_wait_deadline`, while an already running search reports `operation_deadline`. SQLite can finish work inside one memory before releasing the slot. For an expensive lexical query, try a shorter or rarer term.
 
 ## Run under a supervisor
 

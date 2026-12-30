@@ -608,8 +608,10 @@ fn a_broken_entry_invalidates_the_entire_receipt() {
             let app = ingestion(open(&path));
             let job = submit(&app, "req", sources).unwrap();
             let db = Connection::open(&path).unwrap();
-            db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO sources(key) VALUES ('other');")
-                .unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF; INSERT INTO sources(key, type) VALUES ('other', 'markdown');",
+            )
+            .unwrap();
             assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
             for (operation, result) in [
                 ("lookup", app.job(job.job_id)),

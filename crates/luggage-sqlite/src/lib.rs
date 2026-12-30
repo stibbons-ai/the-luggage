@@ -12,7 +12,7 @@ use std::{
 use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure, VaultId};
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EmbeddingModel, JobId, LexicalState, RequestId,
-    SemanticState, SourceKey, SourceReceipt, VaultName,
+    SemanticState, SourceKey, SourceReceipt, SourceType, VaultName,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -203,7 +203,9 @@ impl IngestionStore for SqliteStore {
             for input in sources {
                 let key = input.key.as_str();
                 let hash = input.hash.as_bytes();
-                source.execute([key]).map_err(before_commit)?;
+                source
+                    .execute([key, SourceType::Markdown.as_str()])
+                    .map_err(before_commit)?;
                 let new_revision: Option<i64> = revision
                     .query_row(params![key, hash, job_id.as_str()], |row| row.get(0))
                     .optional()
