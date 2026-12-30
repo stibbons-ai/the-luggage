@@ -140,7 +140,7 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         vector,
     };
     let mut points = (1..=70)
-        .map(|n| point(n, source.clone(), hash, 0, vec![1., 0.]))
+        .map(|n| point(n, source.clone(), hash, 0, vec![1., 0.01]))
         .collect::<Vec<_>>();
     points.extend((71..=140).map(|n| {
         point(
@@ -166,8 +166,15 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         let payload = hit.payload.as_ref().unwrap();
         payload.key == source && payload.hash == hash && payload.position == 0
     }));
-    let excluded = std::slice::from_ref(first[0].payload.as_ref().unwrap());
-    let cross_source = [excluded[0].clone(), points[140].payload.clone()];
+    let first_memory = first[0].payload.as_ref().unwrap();
+    let cross_source = [first_memory.clone(), points[140].payload.clone()];
+    let excluded = [
+        first_memory.clone(),
+        PointPayload {
+            hash: ContentHash::new([3; 32]),
+            ..points[211].payload.clone()
+        },
+    ];
     for exact in [false, true] {
         let across_sources = store
             .search(
@@ -184,7 +191,7 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
             "cross-source memory exclusion (exact={exact})"
         );
         let second = store
-            .search(query(excluded, &[], exact), deadline())
+            .search(query(&excluded, &[], exact), deadline())
             .unwrap();
         assert_eq!(
             second.iter().map(|hit| hit.id).collect::<Vec<_>>(),
@@ -192,7 +199,7 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         );
         let third = store
             .search(
-                query(excluded, std::slice::from_ref(&points[211].id), exact),
+                query(&excluded, std::slice::from_ref(&points[211].id), exact),
                 deadline(),
             )
             .unwrap();
