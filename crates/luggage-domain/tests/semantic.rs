@@ -26,8 +26,12 @@ fn success_requires_both_readiness_states_for_every_source() {
     assert_eq!(job.state().as_str(), "accepted");
     job.sources[1].semantic = SemanticState::Ready;
     assert_eq!(job.semantic(), SemanticState::Failed);
-    assert_eq!(job.state().as_str(), "accepted");
+    assert_eq!(job.state().as_str(), "partially_succeeded");
+    job.sources[1].lexical = LexicalState::Failed;
+    job.sources[1].semantic = SemanticState::Failed;
+    assert_eq!(job.state().as_str(), "failed");
     job.sources[0].semantic = SemanticState::Ready;
+    job.sources[1].semantic = SemanticState::Ready;
     job.sources[1].lexical = LexicalState::Pending;
     assert_eq!(job.state().as_str(), "accepted");
     job.sources[1].lexical = LexicalState::Ready;

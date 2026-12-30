@@ -19,7 +19,7 @@ use durare::{
     StateProvider, WorkflowOptions, WorkflowQueue,
 };
 use luggage_application::{
-    ExtractionStore, MemoryExtractor, SemanticPeers, SemanticStore, WorkflowStart,
+    ExtractionStore, MemoryExtractor, RevisionAttempt, SemanticPeers, SemanticStore, WorkflowStart,
 };
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, Retryability, RevisionId};
 use sqlx::{
@@ -80,12 +80,20 @@ fn job_options(id: &JobId) -> WorkflowOptions {
     WorkflowOptions::with_id(format!("job-{}", id.as_str())).queue(JOBS)
 }
 
-fn revision_options(id: RevisionId) -> WorkflowOptions {
-    WorkflowOptions::with_id(format!("revision-{}", id.get())).queue(REVISIONS)
+fn revision_options(attempt: RevisionAttempt) -> WorkflowOptions {
+    WorkflowOptions::with_id(attempt_id("revision", attempt)).queue(REVISIONS)
 }
 
-fn semantic_options(id: RevisionId) -> WorkflowOptions {
-    WorkflowOptions::with_id(format!("semantic-{}", id.get())).queue(SEMANTIC)
+fn semantic_options(attempt: RevisionAttempt) -> WorkflowOptions {
+    WorkflowOptions::with_id(attempt_id("semantic", attempt)).queue(SEMANTIC)
+}
+
+fn attempt_id(prefix: &str, attempt: RevisionAttempt) -> String {
+    let id = attempt.id.get();
+    match attempt.retries {
+        0 => format!("{prefix}-{id}"),
+        k => format!("{prefix}-{id}-retry-{k}"),
+    }
 }
 
 struct EngineRuntime(Option<Runtime>, CancellationToken);
@@ -114,25 +122,37 @@ struct Scheduler {
     engine: DurableEngine,
     stop: CancellationToken,
     abandoned: CancellationToken,
-    starting: Mutex<BTreeSet<JobId>>,
+    starting: Mutex<BTreeSet<String>>,
     log: Log,
 }
 
 impl WorkflowStart for Start {
-    fn start(&self, job: &JobId) {
+    fn start(&self, job: &JobId, retry: Option<RevisionAttempt>) {
         let start = self.0.clone();
         let job = job.clone();
         let abandoned = start.abandoned.clone();
         let task = self.0.handle.spawn(async move {
-            if !start.starting.lock().unwrap().insert(job.clone()) {
+            let options = || retry.map_or_else(|| job_options(&job), revision_options);
+            let id = options().workflow_id.unwrap();
+            if !start.starting.lock().unwrap().insert(id.clone()) {
                 return;
             }
             let mut delay = Duration::from_millis(50);
             let mut last = None;
             loop {
-                let attempt = start
-                    .engine
-                    .start::<_, ()>(JOBS, job.as_str(), job_options(&job));
+                let attempt = async {
+                    if let Some(retry) = retry {
+                        start
+                            .engine
+                            .start::<_, ()>(REVISIONS, retry.id.get(), options())
+                            .await
+                    } else {
+                        start
+                            .engine
+                            .start::<_, ()>(JOBS, job.as_str(), options())
+                            .await
+                    }
+                };
                 let error = tokio::select! {
                     biased;
                     _ = start.stop.cancelled() => break,
@@ -152,6 +172,7 @@ impl WorkflowStart for Start {
                         EffectStatus::Unknown,
                     );
                     failure.job_id = Some(job.clone());
+                    failure.revision_id = retry.map(|attempt| attempt.id);
                     failure.diagnostic_code = code;
                     (start.log)(&failure);
                 }
@@ -160,7 +181,7 @@ impl WorkflowStart for Start {
                     _ = sleep(delay) => delay = next_delay(delay),
                 }
             }
-            start.starting.lock().unwrap().remove(&job);
+            start.starting.lock().unwrap().remove(&id);
         });
         self.0.handle.spawn(async move {
             if task.await.is_err_and(|error| error.is_panic()) {
@@ -225,7 +246,7 @@ impl Workflows {
                 let pool = open_pool(&path, identity, 5)
                     .await
                     .map_err(|error| engine_failed("workflow_pool_failed")(error.into()))?;
-                let provider = Arc::new(SqliteProvider::from_pool(pool));
+                let provider = Arc::new(SqliteProvider::from_pool(pool.clone()));
                 let mut builder = DurableEngine::builder(provider.clone());
                 let jobs = work.clone();
                 let extraction = work.clone();
@@ -257,6 +278,7 @@ impl Workflows {
                 if engine.app_version() != VERSION || engine.executor_id() != EXECUTOR {
                     return Err(failed("workflow_identity_changed"));
                 }
+                check_identity(&pool).await?;
                 engine
                     .launch()
                     .await
@@ -331,6 +353,49 @@ async fn startup_bound<T>(
         .map_err(|_| failed("workflow_startup_deadline"))?
 }
 
+// Check before Durare can claim or checkpoint any stored workflow.
+async fn check_identity(pool: &SqlitePool) -> Result<(), DomainError> {
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT workflow_uuid FROM workflow_status
+         WHERE CASE
+             WHEN workflow_uuid GLOB 'job-*' THEN name IS NOT ?1
+             WHEN workflow_uuid GLOB 'revision-*' THEN name IS NOT ?2
+             WHEN workflow_uuid GLOB 'semantic-*' THEN name IS NOT ?3
+             ELSE 1 END
+         OR (status IS NOT 'SUCCESS' AND status IS NOT 'ERROR' AND application_version IS NOT ?4)
+         LIMIT 1",
+    )
+    .bind(JOBS)
+    .bind(REVISIONS)
+    .bind(SEMANTIC)
+    .bind(VERSION)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| engine_failed("workflow_reconciliation_failed")(error.into()))?;
+    let Some(id) = id else { return Ok(()) };
+    let mut error = failed("workflow_identity_incompatible");
+    if let Some(job) = id.strip_prefix("job-") {
+        error.job_id = JobId::new(job.to_owned());
+    } else if let Some(revision) = id
+        .strip_prefix("revision-")
+        .or_else(|| id.strip_prefix("semantic-"))
+        .and_then(|id| id.split('-').next()?.parse().ok())
+        .and_then(RevisionId::new)
+    {
+        error.revision_id = Some(revision);
+        let job: Option<String> = sqlx::query_scalar(
+            "SELECT job_id FROM job_revisions WHERE revision_id=?1
+             AND source_id=(SELECT source_id FROM revisions WHERE id=?1) LIMIT 1",
+        )
+        .bind(revision.get())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| engine_failed("workflow_reconciliation_failed")(error.into()))?;
+        error.job_id = job.and_then(JobId::new);
+    }
+    Err(error)
+}
+
 #[derive(PartialEq, Eq)]
 enum Existing {
     Missing,
@@ -352,7 +417,10 @@ async fn existing(
     else {
         return Ok(Existing::Missing);
     };
-    if row.name != queue || row.app_version != VERSION {
+    if row.name != queue
+        || (!matches!(row.status.as_str(), STATUS_SUCCESS | STATUS_ERROR)
+            && row.app_version != VERSION)
+    {
         return Err(failed("workflow_identity_incompatible"));
     }
     match row.status.as_str() {
@@ -413,41 +481,63 @@ async fn reconcile_job<S: ExtractionStore + SemanticStore + Send + Sync + 'stati
     let failed = engine_failed("workflow_reconciliation_failed");
     let options = job_options(job);
     let id = options.workflow_id.as_deref().unwrap();
-    let parent = startup_bound(deadline, existing(provider, id, JOBS)).await?;
+    let mut parent = None;
     let members = job.clone();
-    let mut lexical_pending = false;
     for revision in startup_bound(
         deadline,
         read(store, move |store| store.job_revisions(&members)),
     )
     .await?
     {
-        lexical_pending |= startup_bound(deadline, async {
-            let options = revision_options(revision);
-            let id = options.workflow_id.as_deref().unwrap();
-            let state = existing(provider, id, REVISIONS).await?;
+        startup_bound(deadline, async {
+            let retries = read(store, move |store| store.revision_retries(revision)).await?;
+            let attempt = RevisionAttempt {
+                id: revision,
+                retries,
+            };
+            let revision_options = revision_options(attempt);
+            let state = existing(
+                provider,
+                revision_options.workflow_id.as_deref().unwrap(),
+                REVISIONS,
+            )
+            .await?;
             // Read the vault after the engine: a run finishing in between is not pending.
             if read(store, move |store| store.revision_is_pending(revision)).await? {
-                // A new parent starts its missing children. An existing one may have
-                // checkpointed the start already, so replay would not repeat it.
-                if state != Existing::Missing || parent != Existing::Missing {
-                    repair(engine, state, REVISIONS, options, revision.get())
+                if retries == 0 && parent.is_none() {
+                    parent = Some(existing(provider, id, JOBS).await?);
+                }
+                // A missing parent will start missing k=0 children. An existing
+                // parent may already have checkpointed the start.
+                if retries != 0 || state != Existing::Missing || parent != Some(Existing::Missing) {
+                    repair(engine, state, REVISIONS, revision_options, revision.get())
                         .await
                         .map_err(&failed)?;
                 }
-                return Ok(true);
+                return Ok(());
             }
-            let options = semantic_options(revision);
-            let id = options.workflow_id.as_deref().unwrap();
-            let state = existing(provider, id, SEMANTIC).await?;
-            if state != Existing::Active
+            let semantic_options = semantic_options(attempt);
+            let semantic = existing(
+                provider,
+                semantic_options.workflow_id.as_deref().unwrap(),
+                SEMANTIC,
+            )
+            .await?;
+            if semantic != Existing::Active
                 && read(store, move |store| store.semantic_is_pending(revision)).await?
             {
-                repair(engine, state, SEMANTIC, options, revision.get())
-                    .await
-                    .map_err(&failed)?;
+                if retries != 0 && semantic == Existing::Missing && state == Existing::Missing {
+                    repair(engine, state, REVISIONS, revision_options, revision.get())
+                        .await
+                        .map_err(&failed)?;
+                } else if retries == 0 || semantic != Existing::Missing || state != Existing::Active
+                {
+                    repair(engine, semantic, SEMANTIC, semantic_options, revision.get())
+                        .await
+                        .map_err(&failed)?;
+                }
             }
-            Ok(false)
+            Ok(())
         })
         .await
         .map_err(|mut error| {
@@ -455,7 +545,7 @@ async fn reconcile_job<S: ExtractionStore + SemanticStore + Send + Sync + 'stati
             error
         })?;
     }
-    if lexical_pending {
+    if let Some(parent) = parent {
         startup_bound(deadline, async {
             repair(engine, parent, JOBS, options, job.as_str())
                 .await

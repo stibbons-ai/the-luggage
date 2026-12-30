@@ -177,8 +177,8 @@ async fn run<
     };
     let stop = CancellationToken::new();
     let scheduler = workflows.start_port();
-    let tools = Tools::new(store, Arc::downgrade(peers), move |job| {
-        scheduler.start(job)
+    let tools = Tools::new(store, Arc::downgrade(peers), move |job, retry| {
+        scheduler.start(job, retry)
     });
     let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
@@ -454,7 +454,11 @@ fn protocol_error(
         && request["method"] == "tools/call"
         && CallToolRequestParams::deserialize(&request["params"]).is_err()
     {
-        let operation = tools::operation(request["params"]["name"].as_str().unwrap_or_default());
+        let params = &request["params"];
+        let operation = tools::operation(
+            params["name"].as_str().unwrap_or_default(),
+            &params["arguments"]["retry_failed"],
+        );
         let result = tools::failed(
             correlation,
             &tools::invalid(operation, "invalid_tool_arguments"),
@@ -519,7 +523,11 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
     {
         let params = &request["params"];
         let args = &params["arguments"];
-        match tools::operation(params["name"].as_str().unwrap_or_default()) {
+        let operation = tools::operation(
+            params["name"].as_str().unwrap_or_default(),
+            &args["retry_failed"],
+        );
+        match operation {
             "ingest" => {
                 // The SDK can fail after dispatch.
                 let mut error = DomainError::new(
@@ -534,8 +542,18 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
                     .and_then(|id| RequestId::new(id.to_owned()));
                 return error;
             }
-            "job" => {
-                let mut error = wire::failure(ErrorCode::Internal, "job", cause);
+            "job" | "retry" => {
+                let mut error = if operation == "retry" {
+                    DomainError::new(
+                        ErrorCode::Internal,
+                        operation,
+                        cause,
+                        Retryability::Retryable,
+                        EffectStatus::Unknown,
+                    )
+                } else {
+                    wire::failure(ErrorCode::Internal, operation, cause)
+                };
                 error.job_id = args["job_id"]
                     .as_str()
                     .and_then(|id| JobId::new(id.to_owned()));
@@ -746,7 +764,7 @@ mod tests {
             luggage_ollama::model(),
         )
         .unwrap();
-        let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {});
+        let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {});
         let token = "upload-timeout";
         let app = router(http(
             Sha256::digest(token).into(),
@@ -822,7 +840,7 @@ mod tests {
         let stop = CancellationToken::new();
         let state = http(
             Sha256::digest("token").into(),
-            &Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {}),
+            &Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {}),
             stop.clone(),
             None,
             Duration::from_millis(10),
@@ -924,7 +942,7 @@ mod tests {
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
-            let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_| {});
+            let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {});
             let token = "stalled-receipt-test";
             let state = http(
                 Sha256::digest(token).into(),

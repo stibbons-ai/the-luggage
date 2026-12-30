@@ -173,10 +173,18 @@ impl AcceptedJob {
     }
 
     pub fn state(&self) -> JobState {
-        if self.lexical() == LexicalState::Ready && self.semantic() == SemanticState::Ready {
-            JobState::Succeeded
-        } else {
-            JobState::Accepted
+        let (mut ready, mut failed) = (false, false);
+        for source in &self.sources {
+            match (source.lexical, source.semantic) {
+                (LexicalState::Failed, _) | (_, SemanticState::Failed) => failed = true,
+                (LexicalState::Ready, SemanticState::Ready) => ready = true,
+                _ => return JobState::Accepted,
+            }
+        }
+        match (ready, failed) {
+            (true, true) => JobState::PartiallySucceeded,
+            (false, true) => JobState::Failed,
+            (_, false) => JobState::Succeeded,
         }
     }
 }

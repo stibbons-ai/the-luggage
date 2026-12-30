@@ -1,4 +1,4 @@
-use luggage_application::{ExtractionStore, StoreError, StoreFailure};
+use luggage_application::{ExtractionStore, RevisionAttempt, StoreError, StoreFailure};
 use luggage_domain::{JobId, LexicalState, Memory, RevisionId, SemanticState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -131,23 +131,37 @@ impl ExtractionStore for SqliteStore {
         Ok(LexicalState::parse(&state).ok_or_else(corrupt_extraction)? == LexicalState::Pending)
     }
 
-    fn pending_original(&self, revision: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
+    fn revision_retries(&self, revision: RevisionId) -> Result<u64, StoreError> {
+        self.extraction
+            .lock()
+            .map_err(|_| StoreError::extract(StoreFailure::Other))?
+            .query_row(
+                "SELECT retries FROM revisions WHERE id=?1",
+                [revision.get()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(extraction_error)?
+            .ok_or_else(corrupt_extraction)
+    }
+
+    fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError> {
         let db = self
             .extraction
             .lock()
             .map_err(|_| StoreError::extract(StoreFailure::Other))?;
         db.query_row(
-            "SELECT lexical, CASE WHEN lexical='pending' THEN o.original END
+            "SELECT lexical, retries=?2, CASE WHEN lexical='pending' AND retries=?2 THEN o.original END
             FROM revisions r JOIN originals o ON o.revision_id=r.id WHERE r.id=?1",
-            [revision.get()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            params![attempt.id.get(), attempt.retries],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
         )
         .optional()
         .map_err(extraction_error)?
         .and_then(
-            |(state, bytes)| match (LexicalState::parse(&state)?, bytes) {
-                (LexicalState::Pending, Some(bytes)) => Some(Some(bytes)),
-                (LexicalState::Ready | LexicalState::Failed, None) => Some(None),
+            |(state, same_attempt, bytes)| match (LexicalState::parse(&state)?, same_attempt, bytes) {
+                (LexicalState::Pending, true, Some(bytes)) => Some(Some(bytes)),
+                (LexicalState::Ready | LexicalState::Failed, _, None) | (_, false, None) => Some(None),
                 _ => None,
             },
         )
@@ -156,23 +170,24 @@ impl ExtractionStore for SqliteStore {
 
     fn complete_revision(
         &self,
-        revision: RevisionId,
+        attempt: RevisionAttempt,
         memories: &[Memory<'_>],
     ) -> Result<(), StoreError> {
-        self.finish_revision(revision, Some(memories))
+        self.finish_revision(attempt, Some(memories))
     }
 
-    fn fail_revision(&self, revision: RevisionId) -> Result<(), StoreError> {
-        self.finish_revision(revision, None)
+    fn fail_revision(&self, attempt: RevisionAttempt) -> Result<(), StoreError> {
+        self.finish_revision(attempt, None)
     }
 }
 
 impl SqliteStore {
     fn finish_revision(
         &self,
-        revision: RevisionId,
+        attempt: RevisionAttempt,
         memories: Option<&[Memory<'_>]>,
     ) -> Result<(), StoreError> {
+        let revision = attempt.id;
         let mut db = self
             .write
             .lock()
@@ -180,16 +195,18 @@ impl SqliteStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(extraction_error)?;
-        let (source, state): (i64, String) = tx
+        let (source, state, retries): (i64, String, u64) = tx
             .query_row(
-                "SELECT source_id, lexical FROM revisions WHERE id=?1",
+                "SELECT source_id, lexical, retries FROM revisions WHERE id=?1",
                 [revision.get()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(extraction_error)?
             .ok_or_else(corrupt_extraction)?;
-        if LexicalState::parse(&state).ok_or_else(corrupt_extraction)? != LexicalState::Pending {
+        if retries != attempt.retries
+            || LexicalState::parse(&state).ok_or_else(corrupt_extraction)? != LexicalState::Pending
+        {
             return Ok(());
         }
         let state = if let Some(memories) = memories {

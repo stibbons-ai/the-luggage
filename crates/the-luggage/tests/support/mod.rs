@@ -117,6 +117,17 @@ pub fn job(port: u16, id: &str, json: bool) -> Output {
     job_at(&format!("http://127.0.0.1:{port}/mcp"), id, json)
 }
 
+pub fn retry_job(port: u16, id: &str) -> Output {
+    client(
+        &format!("http://127.0.0.1:{port}/mcp"),
+        "job",
+        id,
+        true,
+        TOKEN,
+        &["--retry-failed"],
+    )
+}
+
 pub fn job_at(url: &str, id: &str, json: bool) -> Output {
     job_with_token(url, id, json, TOKEN)
 }

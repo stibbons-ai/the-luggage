@@ -89,10 +89,16 @@ fn skips_a_heading_that_leaves_too_little_room_for_text() {
                     memory
                 }))
         }
-        fn mark_semantic_ready(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+        fn mark_semantic_ready(
+            &self,
+            _: luggage_application::RevisionAttempt,
+        ) -> Result<(), SemanticStoreError> {
             unreachable!()
         }
-        fn mark_semantic_failed(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+        fn mark_semantic_failed(
+            &self,
+            _: luggage_application::RevisionAttempt,
+        ) -> Result<(), SemanticStoreError> {
             unreachable!()
         }
         fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {

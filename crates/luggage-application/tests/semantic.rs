@@ -34,10 +34,16 @@ impl SemanticStore for Store {
             }
         }))
     }
-    fn mark_semantic_ready(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_ready(
+        &self,
+        _: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         Ok(())
     }
-    fn mark_semantic_failed(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_failed(
+        &self,
+        _: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         Ok(())
     }
     fn semantic_is_pending(&self, _: RevisionId) -> Result<bool, SemanticStoreError> {
@@ -76,11 +82,17 @@ impl SemanticStore for Sections<'_> {
         }))
     }
 
-    fn mark_semantic_ready(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_ready(
+        &self,
+        _: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         Ok(())
     }
 
-    fn mark_semantic_failed(&self, _: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_failed(
+        &self,
+        _: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         Ok(())
     }
 

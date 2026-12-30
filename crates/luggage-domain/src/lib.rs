@@ -63,6 +63,8 @@ impl SemanticState {
 named_enum!(JobState {
     Accepted = "accepted",
     Succeeded = "succeeded",
+    PartiallySucceeded = "partially_succeeded",
+    Failed = "failed",
 });
 
 named_enum!(ErrorCode {

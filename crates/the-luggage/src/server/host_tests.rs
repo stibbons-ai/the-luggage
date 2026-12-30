@@ -90,6 +90,13 @@ impl IngestionStore for FaultStore {
         }
         self.0.job(job)
     }
+
+    fn retry_failed(
+        &self,
+        job: &JobId,
+    ) -> Result<(AcceptedJob, Vec<luggage_application::RevisionAttempt>), StoreError> {
+        self.0.retry_failed(job)
+    }
 }
 
 impl ExtractionStore for FaultStore {
@@ -111,33 +118,47 @@ impl ExtractionStore for FaultStore {
         self.0.revision_is_pending(id)
     }
 
-    fn pending_original(&self, id: RevisionId) -> Result<Option<Vec<u8>>, StoreError> {
-        if matches!(self.1, Fault::ExtractionHold) && id.get() == 2 {
+    fn revision_retries(&self, id: RevisionId) -> Result<u64, StoreError> {
+        self.0.revision_retries(id)
+    }
+
+    fn pending_original(
+        &self,
+        attempt: luggage_application::RevisionAttempt,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if matches!(self.1, Fault::ExtractionHold) && attempt.id.get() == 2 {
             hold("test_extraction_entered");
         }
         if let Fault::ExtractionFailures(barrier, _) = &self.1 {
             barrier.wait();
             return Ok(Some(vec![0xff]));
         }
-        self.0.pending_original(id)
+        self.0.pending_original(attempt)
     }
 
-    fn complete_revision(&self, id: RevisionId, memories: &[Memory<'_>]) -> Result<(), StoreError> {
-        self.0.complete_revision(id, memories)?;
-        if matches!(self.1, Fault::ExtractionCommitted) && id.get() == 1 {
+    fn complete_revision(
+        &self,
+        attempt: luggage_application::RevisionAttempt,
+        memories: &[Memory<'_>],
+    ) -> Result<(), StoreError> {
+        self.0.complete_revision(attempt, memories)?;
+        if matches!(self.1, Fault::ExtractionCommitted) && attempt.id.get() == 1 {
             hold("test_extraction_committed");
         }
         Ok(())
     }
 
-    fn fail_revision(&self, id: RevisionId) -> Result<(), StoreError> {
+    fn fail_revision(
+        &self,
+        attempt: luggage_application::RevisionAttempt,
+    ) -> Result<(), StoreError> {
         if let Fault::ExtractionFailures(_, failed) = &self.1
-            && id.get() == 1
+            && attempt.id.get() == 1
             && !failed.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return Err(StoreError::extract(luggage_application::StoreFailure::Full));
         }
-        self.0.fail_revision(id)
+        self.0.fail_revision(attempt)
     }
 }
 
@@ -152,11 +173,17 @@ impl SemanticStore for FaultStore {
         self.0.pending_memory(id, position, offset, max_bytes)
     }
 
-    fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_ready(
+        &self,
+        id: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         self.0.mark_semantic_ready(id)
     }
 
-    fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
+    fn mark_semantic_failed(
+        &self,
+        id: luggage_application::RevisionAttempt,
+    ) -> Result<(), SemanticStoreError> {
         self.0.mark_semantic_failed(id)
     }
 
@@ -561,6 +588,17 @@ fn stalled_write_bounds_admission_and_leaves_status_responsive() {
         &receipt(host.submit("ninth"))["error"],
         "ninth",
         "operation_pool_full",
+    );
+    let retry = receipt(host.tool(
+        "luggage_job",
+        json!({"job_id": accepted["job_id"], "retry_failed":true}),
+    ));
+    assert_eq!(
+        retry["error"],
+        json!({
+            "code":"overloaded", "operation":"retry", "cause":"operation_pool_full",
+            "retryability":"retryable", "effect":"not_applied", "job_id":accepted["job_id"],
+        })
     );
     assert_eq!(
         receipt(host.tool("luggage_job", json!({"job_id": accepted["job_id"]}))),

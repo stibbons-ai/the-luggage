@@ -22,6 +22,13 @@ impl IngestionStore for FailingStore {
     fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
         Err(StoreError::read(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
     }
+
+    fn retry_failed(
+        &self,
+        _: &JobId,
+    ) -> Result<(AcceptedJob, Vec<luggage_application::RevisionAttempt>), StoreError> {
+        Err(StoreError::retry_commit(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
+    }
 }
 
 #[test]
@@ -102,7 +109,7 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         ),
     ] {
         let request = RequestId::new("request-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure), |_: &JobId| {
+        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
             panic!("unaccepted job started")
         })
         .submit(
@@ -118,7 +125,7 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.request_id, Some(request));
         assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         let job = JobId::new("job-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure), |_: &JobId| {
+        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
             panic!("unaccepted job started")
         })
         .job(job.clone())
@@ -128,6 +135,18 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.cause, cause);
         assert_eq!(error.retryability, retryability);
         assert_eq!(error.effect, NotApplied);
+        assert_eq!(error.job_id.as_ref(), Some(&job));
+        assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
+        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
+            panic!("unconfirmed retry started")
+        })
+        .retry_failed(job.clone())
+        .unwrap_err();
+        assert_eq!(error.code.as_str(), code);
+        assert_eq!(error.operation, "retry");
+        assert_eq!(error.cause, cause);
+        assert_eq!(error.retryability, Retryable);
+        assert_eq!(error.effect, Unknown);
         assert_eq!(error.job_id, Some(job));
         assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         let commit = StoreError::commit(failure).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC));
@@ -140,7 +159,7 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
 
 #[test]
 fn invalid_source_sets_never_reach_the_store() {
-    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), |_: &JobId| {
+    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), |_: &JobId, _| {
         panic!("invalid job started")
     });
     let key = SourceKey::new("same".into()).unwrap();

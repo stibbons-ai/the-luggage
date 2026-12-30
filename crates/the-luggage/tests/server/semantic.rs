@@ -457,6 +457,293 @@ fn saved_but_unconfirmed_upsert_needs_lookup_before_ready() {
 }
 
 #[test]
+fn retries_only_failed_sources_over_mcp_and_cli() {
+    use super::support::retry_job;
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    let (fixture, embeddings, index) = local_pair();
+    let refusals = Arc::new(AtomicUsize::new(16));
+    let calls = Embeddings::default();
+    let _ollama = Peer::serve(
+        embeddings,
+        Router::new().route("/api/tags", get(ollama_tags)).route(
+            "/api/embed",
+            post({
+                let calls = calls.clone();
+                let refusals = refusals.clone();
+                move |Json(body): Json<Value>| {
+                    let calls = calls.clone();
+                    let refusals = refusals.clone();
+                    async move {
+                        let inputs: Vec<String> =
+                            serde_json::from_value(body["input"].clone()).unwrap();
+                        let count = inputs.len();
+                        let refused = inputs.iter().any(|text| text.contains("refusal needle"))
+                            && refusals
+                                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                                .is_ok();
+                        calls.lock().unwrap().push(inputs);
+                        if refused {
+                            (StatusCode::BAD_REQUEST, r#"{"error":"refused"}"#).into_response()
+                        } else {
+                            Json(json!({"embeddings":vec![vector(); count]})).into_response()
+                        }
+                    }
+                }
+            }),
+        ),
+    );
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(index, points.clone());
+    let mut server = fixture.start();
+    let id = submit(
+        &server,
+        "partial",
+        &[("bad", "refusal needle"), ("good", "good needle")],
+    );
+    let failure = terminal(&server, &id);
+    assert_eq!(failure["state"], "partially_succeeded");
+    assert_eq!(failure["sources"][0]["key"], "bad");
+    assert_eq!(failure["sources"][0]["lexical"], "ready");
+    assert_eq!(failure["sources"][0]["semantic"], "failed");
+    assert_eq!(failure["sources"][1]["key"], "good");
+    assert_eq!(failure["sources"][1]["semantic"], "ready");
+    assert_eq!(refusals.load(Relaxed), 0);
+    let cli = job(server.address.port(), &id, true);
+    assert!(cli.status.success(), "{cli:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        failure
+    );
+    eprintln!("luggage job: {failure}");
+    assert_eq!(submit_failed_again(&server, &id), failure);
+
+    let cli = retry_job(server.address.port(), &id);
+    assert!(cli.status.success(), "{cli:?}");
+    let reset: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(reset["state"], "accepted");
+    assert_eq!(reset["sources"][0]["semantic"], "pending");
+    assert_eq!(reset["sources"][1], failure["sources"][1]);
+    eprintln!("luggage job --retry-failed: {reset}");
+    let ready = succeeded(&server, &id);
+    eprintln!("luggage job: {ready}");
+    let repeated = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
+    assert_eq!(repeated["result"]["structuredContent"], ready);
+    assert_eq!(points.upserts.load(Relaxed), 2);
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .flatten()
+            .filter(|s| s.contains("good needle"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .flatten()
+            .filter(|s| s.contains("refusal needle"))
+            .count(),
+        17
+    );
+    server.terminate();
+}
+
+fn terminal(server: &Server, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let receipt = status(server, id);
+        if receipt["state"] != "accepted" {
+            return receipt;
+        }
+        assert!(Instant::now() < deadline, "{receipt}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn submit_failed_again(server: &Server, id: &str) -> Value {
+    let accepted = server.tool("luggage_ingest", json!({
+        "request_id":"partial",
+        "sources":[{"key":"bad","content":"refusal needle"},{"key":"good","content":"good needle"}]
+    }));
+    let receipt = accepted["result"]["structuredContent"].clone();
+    assert_eq!(receipt["job_id"], id);
+    receipt
+}
+
+#[test]
+fn retry_failed_extraction_uses_retained_original() {
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, embeds) = ollama(embeddings, None);
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(index, points.clone());
+    let mut server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON memories
+        WHEN NEW.body='recovered needle' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    let id = submit(&server, "failed-extract", &[("note", "recovered needle")]);
+    let receipt = terminal(&server, &id);
+    assert_eq!(receipt["state"], "failed");
+    assert_eq!(receipt["sources"][0]["lexical"], "failed");
+    assert_eq!(receipt["sources"][0]["semantic"], "failed");
+    assert!(embeds.lock().unwrap().is_empty());
+    let cli = job(server.address.port(), &id, true);
+    assert!(cli.status.success(), "{cli:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        receipt
+    );
+    db.execute_batch(
+        "DROP TRIGGER refuse;
+        CREATE TRIGGER hold_start BEFORE INSERT ON workflow_status
+        WHEN NEW.workflow_uuid LIKE '%-retry-%' OR NEW.name='jobs'
+        BEGIN SELECT RAISE(ABORT, 'hold start'); END;",
+    )
+    .unwrap();
+    let request =
+        super::support::tool_request("luggage_job", json!({"job_id":id,"retry_failed":true}));
+    // Do not read the committed reply. Recover the decision through a lookup.
+    drop(
+        server
+            .request(reqwest::Method::POST, "/mcp")
+            .json(&request)
+            .send()
+            .unwrap(),
+    );
+    server.wait_for_cause("workflow_start_failed");
+    let reset = status(&server, &id);
+    assert_eq!(reset["state"], "accepted");
+    assert_eq!(reset["sources"][0]["lexical"], "pending");
+    assert_eq!(reset["sources"][0]["semantic"], "pending");
+    let shared = submit(&server, "shared-retry", &[("note", "recovered needle")]);
+    let repeated = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
+    assert_eq!(repeated["result"]["structuredContent"], reset);
+    server.kill_and_logs();
+    assert_eq!(db.query_row("SELECT count(*) FROM workflow_status WHERE workflow_uuid LIKE '%-retry-%' OR workflow_uuid=?1",
+        [format!("job-{shared}")], |row| row.get::<_, u64>(0)).unwrap(), 0);
+    db.execute_batch("DROP TRIGGER hold_start").unwrap();
+    let mut server = fixture.start();
+    succeeded(&server, &id);
+    succeeded(&server, &shared);
+    assert_lexical(&server, "recovered", "recovered needle");
+    assert_eq!(embeds.lock().unwrap().len(), 1);
+    assert_eq!(points.upserts.load(Relaxed), 1);
+    server.terminate();
+}
+
+#[test]
+fn retry_commit_refusal_agrees_over_mcp_and_cli() {
+    use super::support::{assert_attributed, foreground_failures, retry_job};
+
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let db = Connection::open(&fixture.vault).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON memories
+        BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    let id = submit(&server, "commit-refusal", &[("note", "needle")]);
+    let failed = terminal(&server, &id);
+    assert_eq!(failed["state"], "failed");
+    db.execute_batch(
+        "CREATE TABLE retry_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE retry_deferred (id INTEGER REFERENCES retry_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_retry_commit AFTER UPDATE OF retries ON revisions
+         BEGIN INSERT INTO retry_deferred VALUES (1); END;",
+    ).unwrap();
+    let mcp = server.tool("luggage_job", json!({"job_id":id,"retry_failed":true}));
+    assert_eq!(mcp["result"]["isError"], true);
+    let response = &mcp["result"]["structuredContent"];
+    assert_eq!(
+        response["error"],
+        json!({
+            "code":"storage_failed", "operation":"retry", "cause":"storage_constraint",
+            "effect":"unknown", "retryability":"retryable", "job_id":id,
+        })
+    );
+    let cli = retry_job(server.address.port(), &id);
+    assert_eq!(cli.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.stdout).unwrap(),
+        *response
+    );
+    assert_eq!(status(&server, &id), failed);
+    assert_eq!(
+        db.query_row("SELECT retries FROM revisions", [], |row| row
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    let logs = server.stop_and_logs();
+    let retries = logs
+        .into_iter()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["fields"]["operation"] == "retry"
+        })
+        .collect::<Vec<_>>();
+    let diagnostic = json!(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY);
+    assert_eq!(
+        foreground_failures(&retries)
+            .map(|fields| fields["diagnostic_code"].clone())
+            .collect::<Vec<_>>(),
+        [diagnostic.clone(), diagnostic]
+    );
+    let error = response["error"].clone();
+    assert_attributed(&retries, &[error.clone(), error]);
+}
+
+#[test]
+fn incompatible_pending_work_blocks_the_process_until_version_matches() {
+    use sha2::{Digest, Sha256};
+
+    let (fixture, embeddings, index) = local_pair();
+    let embedding_addr = embeddings.local_addr().unwrap();
+    let (entered, calls) = mpsc::channel();
+    let stalled = ollama(embeddings, Some(entered)).0;
+    let points = Arc::new(Points::default());
+    let _qdrant = qdrant(index, points.clone());
+    let server = fixture.start();
+    let id = submit(&server, "version", &[("note", "still pending")]);
+    calls.recv_timeout(WAIT).unwrap();
+    server.kill_and_logs();
+    drop(stalled);
+    let db = Connection::open(&fixture.vault).unwrap();
+    assert_eq!(db.execute("UPDATE workflow_status SET application_version='other' WHERE name='semantic' AND status='PENDING'", []).unwrap(), 1);
+    let refused = run::output(&mut fixture.command());
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    let failures = stderr
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["fields"]["cause"] == "workflow_identity_incompatible")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{stderr}");
+    assert_eq!(
+        failures[0]["fields"]["job_id_sha256"],
+        luggage_domain::ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string()
+    );
+    assert!(!stderr.contains(&id));
+    assert_eq!(
+        db.query_row("SELECT semantic FROM revisions", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "pending"
+    );
+    assert_eq!(db.execute("UPDATE workflow_status SET application_version='luggage-v1' WHERE name='semantic' AND status='PENDING' AND application_version='other'", []).unwrap(), 1);
+    let (_ollama, embeds) = ollama(bind(embedding_addr), None);
+    let mut server = fixture.start();
+    succeeded(&server, &id);
+    assert_eq!(embeds.lock().unwrap().len(), 1);
+    assert_eq!(points.upserts.load(Relaxed), 1);
+    server.terminate();
+}
+
+#[test]
 fn ollama_refusal_text_never_reaches_diagnostics_or_receipts() {
     use axum::{http::StatusCode, response::IntoResponse};
 

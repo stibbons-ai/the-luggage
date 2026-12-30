@@ -18,6 +18,102 @@ pub mod http;
 mod search;
 pub use search::search_store_contract;
 
+pub fn retry_contract(
+    store: &(
+         impl luggage_application::IngestionStore + luggage_application::ExtractionStore + SemanticStore
+     ),
+) {
+    use luggage_application::{PreparedSource, RevisionAttempt};
+    use luggage_domain::{JobId, JobState, LexicalState, Memory, RequestId, SemanticState};
+
+    let submit = |name: &str, keys: &[&str]| {
+        store
+            .submit(
+                &RequestId::new(name.into()).unwrap(),
+                &JobId::new(name.into()).unwrap(),
+                &keys
+                    .iter()
+                    .map(|key| PreparedSource {
+                        key: SourceKey::new((*key).into()).unwrap(),
+                        hash: ContentHash::new([1; 32]),
+                        content: b"original".to_vec(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .job_id
+    };
+    let job = submit("retry-job", &["extraction", "indexing", "pending", "ready"]);
+    let ids = store.job_revisions(&job).unwrap();
+    let [extraction, indexing, _, ready] = ids[..] else {
+        panic!("four revisions")
+    };
+    let shared = submit("shared-job", &["extraction", "indexing"]);
+    store.fail_revision(extraction.into()).unwrap();
+    store
+        .complete_revision(
+            indexing.into(),
+            &[Memory {
+                text: "original",
+                heading: None,
+            }],
+        )
+        .unwrap();
+    store.mark_semantic_failed(indexing.into()).unwrap();
+    store.complete_revision(ready.into(), &[]).unwrap();
+
+    assert_eq!(store.job(&shared).unwrap().state(), JobState::Failed);
+    assert_eq!(store.job(&job).unwrap().state(), JobState::Accepted);
+    let (receipt, reset) = store.retry_failed(&job).unwrap();
+    let states = |receipt: &luggage_domain::AcceptedJob| {
+        receipt
+            .sources
+            .iter()
+            .map(|s| (s.lexical, s.semantic))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        states(&receipt),
+        [
+            (LexicalState::Pending, SemanticState::Pending),
+            (LexicalState::Ready, SemanticState::Pending),
+            (LexicalState::Pending, SemanticState::Pending),
+            (LexicalState::Ready, SemanticState::Ready),
+        ]
+    );
+    assert_eq!(reset.len(), 2);
+    for id in [extraction, indexing] {
+        assert!(reset.contains(&RevisionAttempt { id, retries: 1 }));
+        assert_eq!(store.revision_retries(id).unwrap(), 1);
+    }
+    assert_eq!(
+        store
+            .pending_original(RevisionAttempt {
+                id: extraction,
+                retries: 1
+            })
+            .unwrap()
+            .unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        store
+            .pending_memory(indexing, 0, 0, 8192)
+            .unwrap()
+            .unwrap()
+            .text,
+        "original"
+    );
+
+    // The failed attempt can still be replaying its checkpoint when the reset commits.
+    assert!(store.pending_original(extraction.into()).unwrap().is_none());
+    store.fail_revision(extraction.into()).unwrap();
+    store.mark_semantic_failed(indexing.into()).unwrap();
+    assert_eq!(store.retry_failed(&job).unwrap(), (receipt, Vec::new()));
+    assert_eq!(store.job(&shared).unwrap().state(), JobState::Accepted);
+    assert_eq!(store.revision_retries(ready).unwrap(), 0);
+}
+
 pub fn model() -> EmbeddingModel<'static> {
     EmbeddingModel::new(
         "test:1",
@@ -239,13 +335,13 @@ pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, fai
     assert_eq!(window.text, "ße 🧳 from the vault");
     assert!(window.end_of_memory);
     assert!(store.pending_memory(ready, 1, 0, 1024).unwrap().is_none());
-    store.mark_semantic_ready(ready).unwrap();
-    store.mark_semantic_ready(ready).unwrap();
+    store.mark_semantic_ready(ready.into()).unwrap();
+    store.mark_semantic_ready(ready.into()).unwrap();
     assert!(store.has_ready_memories().unwrap());
     assert!(!store.semantic_is_pending(ready).unwrap());
     assert!(store.pending_memory(ready, 0, 0, 1024).unwrap().is_none());
     assert!(store.semantic_is_pending(failed).unwrap());
-    store.mark_semantic_failed(failed).unwrap();
+    store.mark_semantic_failed(failed.into()).unwrap();
     assert!(!store.semantic_is_pending(failed).unwrap());
 }
 
@@ -505,16 +601,16 @@ impl SemanticStore for FakeSemanticStore {
 
     fn mark_semantic_ready(
         &self,
-        revision: RevisionId,
+        attempt: luggage_application::RevisionAttempt,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        self.finish(revision, FakeRevision::Ready)
+        self.finish(attempt.id, FakeRevision::Ready)
     }
 
     fn mark_semantic_failed(
         &self,
-        revision: RevisionId,
+        attempt: luggage_application::RevisionAttempt,
     ) -> Result<(), luggage_application::SemanticStoreError> {
-        self.finish(revision, FakeRevision::Failed)
+        self.finish(attempt.id, FakeRevision::Failed)
     }
 
     fn semantic_is_pending(

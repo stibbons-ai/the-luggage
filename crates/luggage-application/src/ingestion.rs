@@ -4,18 +4,18 @@ use luggage_domain::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{IngestionStore, PreparedSource};
+use crate::{IngestionStore, PreparedSource, RevisionAttempt};
 
 pub const MAX_JOB_SOURCES: usize = 16;
 
 /// Schedule durable work without blocking, after a job is accepted.
 pub trait WorkflowStart {
-    fn start(&self, job_id: &JobId);
+    fn start(&self, job_id: &JobId, retry: Option<RevisionAttempt>);
 }
 
-impl<F: Fn(&JobId)> WorkflowStart for F {
-    fn start(&self, job_id: &JobId) {
-        self(job_id);
+impl<F: Fn(&JobId, Option<RevisionAttempt>)> WorkflowStart for F {
+    fn start(&self, job_id: &JobId, retry: Option<RevisionAttempt>) {
+        self(job_id, retry);
     }
 }
 
@@ -74,9 +74,21 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
                 error
             })?;
         if accepted.lexical() == LexicalState::Pending {
-            self.workflows.start(&accepted.job_id);
+            self.workflows.start(&accepted.job_id, None);
         }
         Ok(accepted)
+    }
+
+    pub fn retry_failed(&self, job_id: JobId) -> Result<AcceptedJob, DomainError> {
+        let (receipt, reset) = self.store.retry_failed(&job_id).map_err(|error| {
+            let mut error = DomainError::from(error);
+            error.job_id = Some(job_id);
+            error
+        })?;
+        for retry in reset {
+            self.workflows.start(&receipt.job_id, Some(retry));
+        }
+        Ok(receipt)
     }
 
     pub fn job(&self, job_id: JobId) -> Result<AcceptedJob, DomainError> {

@@ -6,7 +6,7 @@ use luggage_domain::{
 };
 use uuid::Uuid;
 
-use crate::StoreError;
+use crate::{RevisionAttempt, StoreError};
 
 pub trait Embedder {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError>;
@@ -98,8 +98,8 @@ pub trait SemanticStore {
         offset: usize,
         max_bytes: usize,
     ) -> Result<Option<SemanticMemory>, SemanticStoreError>;
-    fn mark_semantic_ready(&self, revision: RevisionId) -> Result<(), SemanticStoreError>;
-    fn mark_semantic_failed(&self, revision: RevisionId) -> Result<(), SemanticStoreError>;
+    fn mark_semantic_ready(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError>;
+    fn mark_semantic_failed(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError>;
     fn semantic_is_pending(&self, revision: RevisionId) -> Result<bool, SemanticStoreError>;
     fn has_ready_memories(&self) -> Result<bool, SemanticStoreError>;
 }

@@ -1,5 +1,5 @@
 use luggage_application::{
-    SemanticMemory, SemanticStore, SemanticStoreError, StoreError, StoreFailure,
+    RevisionAttempt, SemanticMemory, SemanticStore, SemanticStoreError, StoreError, StoreFailure,
 };
 use luggage_domain::{ContentHash, LexicalState, RevisionId, SearchHit, SemanticState, SourceKey};
 use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionBehavior, params};
@@ -7,6 +7,7 @@ use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionBehavior,
 use crate::{SqliteStore, failure};
 
 struct Revision {
+    retries: u64,
     lexical: LexicalState,
     semantic: SemanticState,
     key: SourceKey,
@@ -28,9 +29,9 @@ fn corrupt() -> SemanticStoreError {
 }
 
 fn revision(db: &Connection, id: RevisionId) -> Result<Revision, SemanticStoreError> {
-    let (lexical, semantic, key, hash, has_original) = db
+    let (lexical, semantic, key, hash, has_original, retries) = db
         .query_row(
-            "SELECT r.lexical, r.semantic, s.key, r.hash, o.revision_id IS NOT NULL
+            "SELECT r.lexical, r.semantic, s.key, r.hash, o.revision_id IS NOT NULL, r.retries
          FROM revisions r LEFT JOIN sources s ON s.id=r.source_id
          LEFT JOIN originals o ON o.revision_id=r.id WHERE r.id=?1",
             [id.get()],
@@ -41,6 +42,7 @@ fn revision(db: &Connection, id: RevisionId) -> Result<Revision, SemanticStoreEr
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, [u8; 32]>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, u64>(5)?,
                 ))
             },
         )
@@ -58,6 +60,7 @@ fn revision(db: &Connection, id: RevisionId) -> Result<Revision, SemanticStoreEr
     }
     let key = key.and_then(SourceKey::new).ok_or_else(corrupt)?;
     Ok(Revision {
+        retries,
         lexical,
         semantic,
         key,
@@ -135,12 +138,12 @@ impl SemanticStore for SqliteStore {
         }))
     }
 
-    fn mark_semantic_ready(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
-        self.finish_semantic(id, SemanticState::Ready)
+    fn mark_semantic_ready(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError> {
+        self.finish_semantic(attempt, SemanticState::Ready)
     }
 
-    fn mark_semantic_failed(&self, id: RevisionId) -> Result<(), SemanticStoreError> {
-        self.finish_semantic(id, SemanticState::Failed)
+    fn mark_semantic_failed(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError> {
+        self.finish_semantic(attempt, SemanticState::Failed)
     }
 
     fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
@@ -169,9 +172,10 @@ impl SemanticStore for SqliteStore {
 impl SqliteStore {
     fn finish_semantic(
         &self,
-        id: RevisionId,
+        attempt: RevisionAttempt,
         semantic: SemanticState,
     ) -> Result<(), SemanticStoreError> {
+        let id = attempt.id;
         let mut db = self
             .write
             .lock()
@@ -180,6 +184,9 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
         let state = revision(&tx, id)?;
+        if state.retries != attempt.retries {
+            return Ok(());
+        }
         if state.lexical == LexicalState::Pending {
             return Err(StoreError::extract(StoreFailure::Constraint).into());
         }

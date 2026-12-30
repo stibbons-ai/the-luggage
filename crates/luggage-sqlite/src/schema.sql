@@ -23,6 +23,7 @@ CREATE TABLE revisions (
     recorded_at_unix_ms INTEGER NOT NULL CHECK (recorded_at_unix_ms >= 0),
     lexical TEXT NOT NULL DEFAULT 'pending' CHECK (lexical IN ('pending', 'ready', 'failed')),
     semantic TEXT NOT NULL DEFAULT 'pending' CHECK (semantic IN ('pending', 'ready', 'failed')),
+    retries INTEGER NOT NULL DEFAULT 0 CHECK (retries >= 0),
     CHECK (lexical = 'ready' OR semantic = lexical),
     UNIQUE (source_id, hash),
     UNIQUE (source_id, id)

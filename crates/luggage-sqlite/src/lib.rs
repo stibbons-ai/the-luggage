@@ -9,10 +9,12 @@ use std::{
     sync::Mutex,
 };
 
-use luggage_application::{IngestionStore, PreparedSource, StoreError, StoreFailure, VaultId};
+use luggage_application::{
+    IngestionStore, PreparedSource, RevisionAttempt, StoreError, StoreFailure, VaultId,
+};
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EmbeddingModel, JobId, LexicalState, RequestId,
-    SemanticState, SourceKey, SourceReceipt, SourceType, VaultName,
+    RevisionId, SemanticState, SourceKey, SourceReceipt, SourceType, VaultName,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -238,6 +240,48 @@ impl IngestionStore for SqliteStore {
             .map_err(|_| StoreError::read(StoreFailure::Other))?;
         self.receipt(&db, job_id.clone(), StoreError::read)
     }
+
+    fn retry_failed(
+        &self,
+        job_id: &JobId,
+    ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
+        let before_commit = |error| failure(error, StoreError::retry);
+        let mut db = self
+            .write
+            .lock()
+            .map_err(|_| StoreError::retry(StoreFailure::Other))?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(before_commit)?;
+        let mut reset = Vec::new();
+        {
+            let mut statement = tx
+                .prepare(
+                    "UPDATE revisions
+                 SET lexical=CASE WHEN lexical='failed' THEN 'pending' ELSE lexical END,
+                     semantic='pending', retries=retries+1
+                 WHERE id IN (SELECT revision_id FROM job_revisions WHERE job_id=?1)
+                   AND (lexical='failed' OR semantic='failed')
+                 RETURNING id, retries",
+                )
+                .map_err(before_commit)?;
+            let mut rows = statement.query([job_id.as_str()]).map_err(before_commit)?;
+            while let Some(row) = rows.next().map_err(before_commit)? {
+                let id = RevisionId::new(row.get(0).map_err(before_commit)?)
+                    .ok_or_else(|| StoreError::retry(StoreFailure::Corrupt))?;
+                reset.push(RevisionAttempt {
+                    id,
+                    retries: row.get(1).map_err(before_commit)?,
+                });
+            }
+        }
+        let receipt = self.receipt(&tx, job_id.clone(), StoreError::retry)?;
+        if !reset.is_empty() {
+            tx.commit()
+                .map_err(|error| failure(error, StoreError::retry_commit))?;
+        }
+        Ok((receipt, reset))
+    }
 }
 
 fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> StoreError {
@@ -461,7 +505,7 @@ mod tests {
                     db.execute_batch(&limit).unwrap();
                 }
             }
-            let error = Ingestion::new(store, |_: &JobId| {})
+            let error = Ingestion::new(store, |_: &JobId, _| {})
                 .submit(
                     RequestId::new("test".into()).unwrap(),
                     vec![(SourceKey::new("source".into()).unwrap(), content)],

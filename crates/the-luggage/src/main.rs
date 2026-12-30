@@ -25,7 +25,7 @@ fn main() -> ExitCode {
                     search(input, options)
                 }
                 Some("job") => match client_options(options, None) {
-                    Some((json, path)) => client::job(input, json, path),
+                    Some((json, path, retry)) => client::job(input, json, path, retry),
                     None => usage(),
                 },
                 _ => usage(),
@@ -41,14 +41,14 @@ fn search(query: &OsString, options: &[OsString]) -> ExitCode {
         args.insert("query".into(), query.into());
     }
     match client_options(options, Some(&mut args)) {
-        Some((json, path)) => client::search(args, json, path),
+        Some((json, path, _)) => client::search(args, json, path),
         None => usage(),
     }
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: luggage --version | serve [--config P] | job <id> [--json] [--config P] | search [--] <query> [--mode hybrid|lexical|semantic] [--limit N] [--max-tokens N] [--source KEY] [--source-type markdown|session] [--recorded-from MS] [--recorded-until MS] [--json] [--config P]"
+        "Usage: luggage --version | serve [--config P] | job <id> [--retry-failed] [--json] [--config P] | search [--] <query> [--mode hybrid|lexical|semantic] [--limit N] [--max-tokens N] [--source KEY] [--source-type markdown|session] [--recorded-from MS] [--recorded-until MS] [--json] [--config P]"
     );
     ExitCode::from(2)
 }
@@ -56,12 +56,16 @@ fn usage() -> ExitCode {
 fn client_options(
     mut args: &[OsString],
     mut search: Option<&mut serde_json::Map<String, serde_json::Value>>,
-) -> Option<(bool, Option<PathBuf>)> {
-    let (mut json, mut config) = (false, None);
+) -> Option<(bool, Option<PathBuf>, bool)> {
+    let (mut json, mut config, mut retry) = (false, None, false);
     while !args.is_empty() {
         match args {
             [flag, rest @ ..] if flag == "--json" && !json => {
                 json = true;
+                args = rest;
+            }
+            [flag, rest @ ..] if flag == "--retry-failed" && search.is_none() && !retry => {
+                retry = true;
                 args = rest;
             }
             [flag, path, rest @ ..] if flag == "--config" && config.is_none() => {
@@ -93,7 +97,7 @@ fn client_options(
             _ => return None,
         }
     }
-    Some((json, config))
+    Some((json, config, retry))
 }
 
 fn serve(path: Option<PathBuf>) -> ExitCode {

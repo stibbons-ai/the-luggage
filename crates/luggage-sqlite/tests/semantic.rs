@@ -12,7 +12,7 @@ fn vault() -> VaultName {
 }
 
 fn submit_note(store: &std::sync::Arc<SqliteStore>, key: &str) -> (JobId, RevisionId) {
-    let job = Ingestion::new(store.clone(), |_: &JobId| {})
+    let job = Ingestion::new(store.clone(), |_: &JobId, _| {})
         .submit(
             RequestId::new(key.into()).unwrap(),
             vec![(
@@ -48,7 +48,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     ] {
         store
             .complete_revision(
-                id,
+                id.into(),
                 &[Memory {
                     text: CONTRACT_TEXT,
                     heading: Some(heading),
@@ -58,8 +58,8 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         let memory = store.pending_memory(id, 0, 0, 8192).unwrap().unwrap();
         assert_eq!(memory.heading.as_deref(), expected);
     }
-    store.fail_revision(c_revision).unwrap();
-    store.complete_revision(empty_revision, &[]).unwrap();
+    store.fail_revision(c_revision.into()).unwrap();
+    store.complete_revision(empty_revision.into(), &[]).unwrap();
     assert_eq!(store.unfinished_jobs().unwrap(), [a.clone(), b.clone()]);
     assert_eq!(store.job(&a).unwrap().state(), JobState::Accepted);
     assert_eq!(store.job(&empty).unwrap().state(), JobState::Succeeded);
@@ -75,10 +75,18 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     let refused = reopened.job(&b).unwrap();
     assert_eq!(refused.lexical(), LexicalState::Ready);
     assert_eq!(refused.semantic(), SemanticState::Failed);
-    assert_eq!(refused.state(), JobState::Accepted);
+    assert_eq!(refused.state(), JobState::Failed);
     let failed_extraction = reopened.job(&c).unwrap();
     assert_eq!(failed_extraction.lexical(), LexicalState::Failed);
     assert_eq!(failed_extraction.semantic(), SemanticState::Failed);
+}
+
+#[test]
+fn retries_reset_failed_stages_and_ignore_a_repeated_request() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    luggage_contracts::retry_contract(store.as_ref());
 }
 
 #[test]
@@ -123,7 +131,7 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
         let (job, revision) = submit_note(&store, key);
         store
             .complete_revision(
-                revision,
+                revision.into(),
                 &[Memory {
                     text: "note",
                     heading: None,
@@ -138,9 +146,9 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
 
         let mark = || {
             if state == SemanticState::Ready {
-                store.mark_semantic_ready(revision)
+                store.mark_semantic_ready(revision.into())
             } else {
-                store.mark_semantic_failed(revision)
+                store.mark_semantic_failed(revision.into())
             }
         };
         let error = DomainError::from(mark().unwrap_err());
@@ -165,7 +173,7 @@ fn broken_source_reference_is_not_a_completed_revision() {
     let (job, revision) = submit_note(&store, "note");
     store
         .complete_revision(
-            revision,
+            revision.into(),
             &[Memory {
                 text: "note",
                 heading: None,
@@ -181,7 +189,7 @@ fn broken_source_reference_is_not_a_completed_revision() {
         luggage_domain::DomainError::from(error).cause,
         "storage_corrupt"
     );
-    let error = store.mark_semantic_ready(revision).unwrap_err();
+    let error = store.mark_semantic_ready(revision.into()).unwrap_err();
     assert_eq!(
         luggage_domain::DomainError::from(error).cause,
         "storage_corrupt"
@@ -256,7 +264,7 @@ fn a_hole_in_memory_positions_is_corruption_not_the_end() {
         heading: None,
     };
     store
-        .complete_revision(revision, &[memory("one"), memory("two")])
+        .complete_revision(revision.into(), &[memory("one"), memory("two")])
         .unwrap();
     let db = Connection::open(path).unwrap();
     db.execute("DELETE FROM memories WHERE position=0", [])
