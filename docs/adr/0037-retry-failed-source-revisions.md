@@ -1,6 +1,6 @@
 # Retry failed source revisions
 
-Status: Accepted; amends [ADR 0034](0034-adopt-durare-after-vault-acceptance.md) and [ADR 0035](0035-confirm-semantic-indexing-before-success.md).
+Status: Accepted; amends [ADR 0034](0034-adopt-durare-after-vault-acceptance.md), [ADR 0035](0035-confirm-semantic-indexing-before-success.md) and [ADR 0036](0036-implement-scoped-hybrid-search.md).
 
 A source fails if either readiness stage fails and succeeds only when both are ready. A job stays `accepted` while any source is pending. With none pending, the job is `succeeded` if all sources succeeded, `failed` if all failed, or `partially_succeeded` otherwise. Keep the receipt at schema version 1 and identify each failure using the source's stage values. Lookup succeeds even for a failed job.
 
@@ -12,4 +12,6 @@ Startup uses the stored retry count. It repairs retries directly even if a job's
 
 Vault schema 6 adds a non-negative retry count defaulting to zero. Refuse older vaults and recover by replaying retained originals, including from schema 5. Migration is tracked by [issue #30](https://github.com/stibbons-ai/the-luggage/issues/30).
 
-Source: [Issue #10](https://github.com/stibbons-ai/the-luggage/issues/10).
+If the vault reports a commit error after durably resetting a retry (no known SQLite fault causes this), repeating the retry leaves those pending revisions untouched and the next startup schedules them.
+
+Source: [Issue #10](https://github.com/stibbons-ai/the-luggage/issues/10) requires ingestion to finish after crashes without loss or duplication, to reconcile lost acknowledgements, to identify each failed source in partial success, to retry failed sources only, and to migrate incompatible pending work or block it visibly. The implementing crew chose the separate `failed` state, the retry option on `luggage_job`, retry counts with distinct workflow IDs, blocking instead of migrating incompatible workflow versions, ignoring the versions of finished rows, and refusing schema 5 vaults.

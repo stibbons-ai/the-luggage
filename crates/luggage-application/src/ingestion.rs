@@ -8,7 +8,8 @@ use crate::{IngestionStore, PreparedSource, RevisionAttempt};
 
 pub const MAX_JOB_SOURCES: usize = 16;
 
-/// Schedule durable work without blocking, after a job is accepted.
+/// Schedule durable work without blocking after acceptance or a retry reset.
+/// With `Some`, start only that revision attempt; `job_id` is for attribution.
 pub trait WorkflowStart {
     fn start(&self, job_id: &JobId, retry: Option<RevisionAttempt>);
 }
