@@ -174,7 +174,7 @@ struct HostEmbedder;
 impl Embedder for HostEmbedder {
     fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
         if Instant::now() >= deadline {
-            return Err(EmbedError::Timeout);
+            return Err(EmbedError::DeadlineElapsed);
         }
         Ok(self.embed(&[input])?.pop().expect("singleton"))
     }

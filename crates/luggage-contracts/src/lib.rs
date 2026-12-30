@@ -31,6 +31,10 @@ pub fn model() -> EmbeddingModel<'static> {
 
 pub fn embedder_contract(embedder: &dyn Embedder, dimensions: usize) {
     let inputs = ["Grüße aus Köln", "The fox jumped over the fence"];
+    assert_eq!(
+        embedder.embed_query(inputs[0], Instant::now()),
+        Err(EmbedError::DeadlineElapsed)
+    );
     for &input in &inputs {
         assert!(embedder.count_tokens(input).unwrap() > 0);
     }
@@ -120,7 +124,7 @@ pub fn vector_search_contract(store: &dyn VectorStore) {
         store
             .search(query(&[], &[], false), Instant::now())
             .unwrap_err(),
-        VectorError::Timeout
+        VectorError::DeadlineElapsed
     );
     assert_eq!(
         store.search(query(&[], &[], true), deadline()).unwrap_err(),
@@ -283,7 +287,7 @@ impl Embedder for FakeEmbedder {
 
     fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
         if Instant::now() >= deadline {
-            return Err(EmbedError::Timeout);
+            return Err(EmbedError::DeadlineElapsed);
         }
         Ok(self.embed(&[input])?.pop().expect("singleton embedding"))
     }
@@ -377,7 +381,7 @@ impl VectorStore for FakeVectorStore {
         deadline: Instant,
     ) -> Result<Vec<VectorMatch>, VectorError> {
         if Instant::now() >= deadline {
-            return Err(VectorError::Timeout);
+            return Err(VectorError::DeadlineElapsed);
         }
         if self.outage.load(Relaxed) {
             return Err(VectorError::Connect);

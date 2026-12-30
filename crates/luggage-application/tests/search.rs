@@ -206,7 +206,8 @@ fn record(position: u64) -> Record {
     }
 }
 
-struct Embed(RefCell<Vec<(String, Instant)>>);
+#[derive(Default)]
+struct Embed(RefCell<Vec<(String, Instant)>>, Option<EmbedError>);
 
 impl Embedder for Embed {
     fn count_tokens(&self, _: &str) -> Result<usize, EmbedError> {
@@ -216,7 +217,13 @@ impl Embedder for Embed {
         unreachable!()
     }
     fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        if Instant::now() >= deadline {
+            return Err(EmbedError::DeadlineElapsed);
+        }
         self.0.borrow_mut().push((input.into(), deadline));
+        if let Some(error) = self.1 {
+            return Err(error);
+        }
         Ok(vec![1.])
     }
 }
@@ -239,7 +246,7 @@ fn run_search(
     mode: SearchMode,
     events: &RefCell<Vec<&'static str>>,
 ) -> Result<luggage_application::SearchOutcome, luggage_domain::DomainError> {
-    let embedder = Embed(RefCell::default());
+    let embedder = Embed::default();
     let peers = SemanticSearch::new(&embedder, vectors, model());
     let strategy = match mode {
         SearchMode::Hybrid => SearchStrategy::Hybrid(peers),
@@ -452,14 +459,25 @@ fn vault_work_exhausts_peer_time_without_blame_for_uncalled_peers() {
         } else {
             "scope"
         };
-        for (stage, calls) in [(first, 0), ("resolve", 1)] {
+        for (stage, embed_calls, vector_calls) in [
+            (first, 0, 0),
+            ("resolve", 1, 1),
+            ("embed", 1, 0),
+            ("vector", 1, 2),
+        ] {
             let vault = Vault {
                 records: (1..=2).map(record).collect(),
-                exhaust_peer_time_at: Some(stage),
+                exhaust_peer_time_at: matches!(stage, "lexical" | "scope" | "resolve")
+                    .then_some(stage),
                 ..Vault::default()
             };
-            let vectors = Vectors::new((0..64).map(|i| point(&vault.records[1], i, 0)).collect());
-            let embedder = Embed(RefCell::default());
+            let mut vectors =
+                Vectors::new((0..64).map(|i| point(&vault.records[1], i, 0)).collect());
+            vectors.failure = (stage == "vector").then_some((2, VectorError::DeadlineElapsed));
+            let embedder = Embed(
+                RefCell::default(),
+                (stage == "embed").then_some(EmbedError::DeadlineElapsed),
+            );
             let peers = SemanticSearch::new(&embedder, &vectors, model());
             let strategy = if mode == SearchMode::Hybrid {
                 SearchStrategy::Hybrid(peers)
@@ -472,17 +490,26 @@ fn vault_work_exhausts_peer_time_without_blame_for_uncalled_peers() {
                 &SearchFilters::default(),
                 SearchLimit::default(),
                 strategy,
-                Instant::now() + Duration::from_millis(1100),
+                Instant::now()
+                    + Duration::from_millis(if stage == "resolve" { 1500 } else { 1100 }),
                 &|error| events.borrow_mut().push(error.cause),
             );
-            assert_eq!(embedder.0.borrow().len(), calls, "{stage} {mode:?}");
-            assert_eq!(vectors.calls.borrow().len(), calls, "{stage} {mode:?}");
+            assert_eq!(embedder.0.borrow().len(), embed_calls, "{stage} {mode:?}");
+            assert_eq!(
+                vectors.calls.borrow().len(),
+                vector_calls,
+                "{stage} {mode:?}"
+            );
             let failure = if mode == SearchMode::Hybrid {
                 let reply = reply.unwrap();
                 assert_eq!(reply.hits.len(), 1);
                 assert_eq!(reply.hits[0].position, 1);
                 assert_eq!(reply.hits[0].match_methods, [MatchMethod::Lexical]);
-                assert_eq!(events.into_inner(), ["search_time_exhausted"]);
+                assert_eq!(
+                    events.into_inner(),
+                    ["search_time_exhausted"],
+                    "{stage} {mode:?}"
+                );
                 reply.degraded.unwrap()
             } else {
                 assert!(events.into_inner().is_empty());
@@ -557,6 +584,9 @@ impl VectorStore for Vectors {
         query: VectorSearch<'_>,
         deadline: Instant,
     ) -> Result<Vec<VectorMatch>, VectorError> {
+        if Instant::now() >= deadline {
+            return Err(VectorError::DeadlineElapsed);
+        }
         self.deadlines.borrow_mut().push(deadline);
         let excluded = query
             .excluded_memories
@@ -603,7 +633,7 @@ impl VectorStore for Vectors {
 #[test]
 fn hybrid_pages_past_chunks_and_reports_peer_failure_without_hiding_lexical_hits() {
     let model = model();
-    let embedder = Embed(RefCell::default());
+    let embedder = Embed::default();
     let vault = Vault {
         records: (1..=3).map(record).collect(),
         ..Vault::default()

@@ -208,7 +208,7 @@ fn remaining(deadline: Option<Instant>, cap: Duration) -> Result<Duration, Embed
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
             .map(|time| time.min(cap))
-            .ok_or(EmbedError::Timeout),
+            .ok_or(EmbedError::DeadlineElapsed),
     }
 }
 

@@ -41,7 +41,7 @@ fn search_without_collection_never_writes_or_dials_after_deadline() {
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         adapter.search(query(), Instant::now()).unwrap_err(),
-        VectorError::Timeout
+        VectorError::DeadlineElapsed
     );
     assert_eq!(
         listener.accept().unwrap_err().kind(),

@@ -12,6 +12,7 @@ pub trait Embedder {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError>;
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
     /// Verify the model and attempt one query under the given deadline.
+    /// Return `DeadlineElapsed` if the deadline passes before the next request is sent.
     fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError>;
 }
 
@@ -24,7 +25,8 @@ pub trait VectorStore {
     /// Return success only after every point is confirmed.
     fn upsert(&self, points: &[Point]) -> Result<(), VectorError>;
     /// Check the collection without creating it; return at most one page in similarity order.
-    /// Apply scope and exclusions before limiting. An elapsed deadline never contacts the peer.
+    /// Apply scope and exclusions before limiting.
+    /// Return `DeadlineElapsed` if the deadline passes before the next request is sent.
     fn search(
         &self,
         query: VectorSearch<'_>,
@@ -182,6 +184,8 @@ pub struct PointPayload {
 pub enum EmbedError {
     Connect,
     Timeout,
+    /// The deadline passed before the next request was sent.
+    DeadlineElapsed,
     Transport,
     Http,
     ReplyTooLarge,
@@ -203,6 +207,7 @@ impl From<EmbedError> for DomainError {
         let cause = match error {
             EmbedError::Connect => "embedding_connect",
             EmbedError::Timeout => "embedding_timeout",
+            EmbedError::DeadlineElapsed => "search_time_exhausted",
             EmbedError::Transport => "embedding_transport",
             EmbedError::Http => "embedding_http",
             EmbedError::ReplyTooLarge => "embedding_reply_too_large",
@@ -237,6 +242,8 @@ impl From<EmbedError> for DomainError {
 pub enum VectorError {
     Connect,
     Timeout,
+    /// The deadline passed before the next request was sent.
+    DeadlineElapsed,
     Transport,
     Http,
     ReplyTooLarge,
@@ -281,6 +288,7 @@ impl VectorError {
         let cause = match self {
             Self::Connect => "vector_connect",
             Self::Timeout => "vector_timeout",
+            Self::DeadlineElapsed => "search_time_exhausted",
             Self::Transport => "vector_transport",
             Self::Http => "vector_http",
             Self::ReplyTooLarge => "vector_reply_too_large",

@@ -21,7 +21,7 @@ fn query_skips_expired_calls_and_does_not_probe_one_refusal() {
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         adapter.embed_query("private", Instant::now()),
-        Err(EmbedError::Timeout)
+        Err(EmbedError::DeadlineElapsed)
     );
     assert_eq!(
         listener.accept().unwrap_err().kind(),

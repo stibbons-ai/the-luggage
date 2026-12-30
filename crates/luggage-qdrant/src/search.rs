@@ -19,7 +19,7 @@ impl Qdrant {
                 .checked_duration_since(Instant::now())
                 .filter(|time| !time.is_zero())
                 .map(|time| time.min(DEADLINE))
-                .ok_or(VectorError::Timeout)
+                .ok_or(VectorError::DeadlineElapsed)
         };
         let collection = self
             .http
@@ -106,7 +106,7 @@ impl Qdrant {
                 })
             })
             .collect();
-        remaining()?;
+        remaining().map_err(|_| VectorError::Timeout)?;
         matches
     }
 }
