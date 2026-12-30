@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -9,8 +10,9 @@ use luggage_application::{
     StoreFailure, VectorError, VectorMatch, VectorReadError, VectorSearch, VectorStore,
 };
 use luggage_domain::{
-    ContentHash, EmbeddingModel, ErrorCode, MatchMethod, MemoryId, SearchFilters, SearchHit,
-    SearchLimit, SearchMode, SearchQuery, SourceKey, SourceType, VaultName,
+    ContentHash, EffectStatus, EmbeddingModel, ErrorCode, MatchMethod, MemoryId, Retryability,
+    SearchFilters, SearchHit, SearchLimit, SearchMode, SearchQuery, SourceKey, SourceType,
+    VaultName,
 };
 
 #[test]
@@ -66,10 +68,16 @@ impl Record {
 struct Vault {
     records: Vec<Record>,
     fault: Option<&'static str>,
+    exhaust_peer_time_at: Option<&'static str>,
 }
 
 impl Vault {
-    fn fail(&self, stage: &str) -> Result<(), StoreError> {
+    fn fail(&self, stage: &str, deadline: Instant) -> Result<(), StoreError> {
+        if self.exhaust_peer_time_at == Some(stage) {
+            thread::sleep(
+                (deadline - Duration::from_secs(1)).saturating_duration_since(Instant::now()),
+            );
+        }
         if self.fault == Some(stage) {
             return Err(StoreError::search(if stage == "lexical" {
                 StoreFailure::SearchTermTooLong
@@ -92,9 +100,9 @@ impl SearchStore for Vault {
         &self,
         _: &SearchQuery,
         filters: &SearchFilters,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<Vec<MemoryId>, StoreError> {
-        self.fail("lexical")?;
+        self.fail("lexical", deadline)?;
         Ok(self
             .records
             .iter()
@@ -107,9 +115,9 @@ impl SearchStore for Vault {
     fn semantic_scope(
         &self,
         filters: &SearchFilters,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<Vec<ContentHash>, StoreError> {
-        self.fail("scope")?;
+        self.fail("scope", deadline)?;
         let mut hashes = Vec::new();
         for row in self.records.iter().filter(|row| row.passes(filters)) {
             if !hashes.contains(&row.hash) {
@@ -123,9 +131,9 @@ impl SearchStore for Vault {
         &self,
         chunks: &[VectorMatch],
         filters: &SearchFilters,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<Vec<Option<MemoryId>>, StoreError> {
-        self.fail("resolve")?;
+        self.fail("resolve", deadline)?;
         Ok(chunks
             .iter()
             .map(|chunk| {
@@ -152,9 +160,9 @@ impl SearchStore for Vault {
         filters: &SearchFilters,
         ranked: &[RankedMemory],
         limit: SearchLimit,
-        _: Instant,
+        deadline: Instant,
     ) -> Result<Vec<SearchHit>, StoreError> {
-        self.fail("hits")?;
+        self.fail("hits", deadline)?;
         Ok(ranked
             .iter()
             .filter_map(|hit| {
@@ -270,7 +278,7 @@ fn filters_keep_the_eligible_memory_ahead_of_both_candidate_cutoffs() {
     records.push(record(65));
     let vault = Vault {
         records,
-        fault: None,
+        ..Vault::default()
     };
     let events = RefCell::default();
     for source in [None, Some(vault.records[64].key.clone())] {
@@ -308,7 +316,7 @@ fn filters_keep_the_eligible_memory_ahead_of_both_candidate_cutoffs() {
 fn stale_pages_make_progress_and_fifty_distinct_memories_end_paging() {
     let vault = Vault {
         records: (1..=51).map(record).collect(),
-        fault: None,
+        ..Vault::default()
     };
     let mut points = (100..164)
         .map(|i| point(&vault.records[0], i, 99))
@@ -349,7 +357,7 @@ fn stale_pages_make_progress_and_fifty_distinct_memories_end_paging() {
 fn vault_and_peer_failures_do_not_return_partial_semantic_hits() {
     let mut vault = Vault {
         records: (1..=3).map(record).collect(),
-        fault: None,
+        ..Vault::default()
     };
     for mode in [SearchMode::Hybrid, SearchMode::Semantic] {
         for (stage, cause, event) in [
@@ -432,6 +440,71 @@ fn vault_and_peer_failures_do_not_return_partial_semantic_hits() {
                 }
                 _ => assert_eq!(result.unwrap_err().cause, cause, "{stage} {mode:?}"),
             }
+        }
+    }
+}
+
+#[test]
+fn vault_work_exhausts_peer_time_without_blame_for_uncalled_peers() {
+    for mode in [SearchMode::Hybrid, SearchMode::Semantic] {
+        let first = if mode == SearchMode::Hybrid {
+            "lexical"
+        } else {
+            "scope"
+        };
+        for (stage, calls) in [(first, 0), ("resolve", 1)] {
+            let vault = Vault {
+                records: (1..=2).map(record).collect(),
+                exhaust_peer_time_at: Some(stage),
+                ..Vault::default()
+            };
+            let vectors = Vectors::new((0..64).map(|i| point(&vault.records[1], i, 0)).collect());
+            let embedder = Embed(RefCell::default());
+            let peers = SemanticSearch::new(&embedder, &vectors, model());
+            let strategy = if mode == SearchMode::Hybrid {
+                SearchStrategy::Hybrid(peers)
+            } else {
+                SearchStrategy::Semantic(peers)
+            };
+            let events = RefCell::new(Vec::new());
+            let reply = Search::new(&vault, &ReciprocalRankFusion).run(
+                &SearchQuery::new("needle".into()).unwrap(),
+                &SearchFilters::default(),
+                SearchLimit::default(),
+                strategy,
+                Instant::now() + Duration::from_millis(1100),
+                &|error| events.borrow_mut().push(error.cause),
+            );
+            assert_eq!(embedder.0.borrow().len(), calls, "{stage} {mode:?}");
+            assert_eq!(vectors.calls.borrow().len(), calls, "{stage} {mode:?}");
+            let failure = if mode == SearchMode::Hybrid {
+                let reply = reply.unwrap();
+                assert_eq!(reply.hits.len(), 1);
+                assert_eq!(reply.hits[0].position, 1);
+                assert_eq!(reply.hits[0].match_methods, [MatchMethod::Lexical]);
+                assert_eq!(events.into_inner(), ["search_time_exhausted"]);
+                reply.degraded.unwrap()
+            } else {
+                assert!(events.into_inner().is_empty());
+                reply.unwrap_err()
+            };
+            assert_eq!(
+                (
+                    failure.code,
+                    failure.operation,
+                    failure.cause,
+                    failure.retryability,
+                    failure.effect
+                ),
+                (
+                    ErrorCode::SemanticSearchUnavailable,
+                    "search",
+                    "search_time_exhausted",
+                    Retryability::Retryable,
+                    EffectStatus::NotApplied
+                ),
+                "{stage} {mode:?}"
+            );
         }
     }
 }
@@ -533,7 +606,7 @@ fn hybrid_pages_past_chunks_and_reports_peer_failure_without_hiding_lexical_hits
     let embedder = Embed(RefCell::default());
     let vault = Vault {
         records: (1..=3).map(record).collect(),
-        fault: None,
+        ..Vault::default()
     };
     let mut points = (0..64)
         .map(|i| point(&vault.records[0], i, if i == 0 { 99 } else { i as usize }))

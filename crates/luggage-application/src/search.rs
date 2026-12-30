@@ -4,8 +4,8 @@ use std::{
 };
 
 use luggage_domain::{
-    ContentHash, DomainError, EmbeddingModel, ErrorCode, MemoryId, SearchFilters, SearchHit,
-    SearchLimit, SearchMode, SearchQuery, VaultName,
+    ContentHash, DomainError, EffectStatus, EmbeddingModel, ErrorCode, MemoryId, Retryability,
+    SearchFilters, SearchHit, SearchLimit, SearchMode, SearchQuery, VaultName,
 };
 
 use crate::{
@@ -126,11 +126,11 @@ impl<'a> Search<'a> {
         {
             Ok(candidates) => (candidates.unwrap_or_default(), None),
             Err(SemanticFailure::Vault(error)) => return Err(error.into()),
-            Err(SemanticFailure::Peer(error)) if mode == SearchMode::Hybrid => {
+            Err(SemanticFailure::Unavailable(error)) if mode == SearchMode::Hybrid => {
                 on_degraded(&error);
                 (Vec::new(), Some(error))
             }
-            Err(SemanticFailure::Peer(error)) => return Err(error),
+            Err(SemanticFailure::Unavailable(error)) => return Err(error),
         };
         let semantic_ids = semantic.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let ranked = self
@@ -172,11 +172,11 @@ impl<'a> Search<'a> {
         }
         let peer_deadline = deadline
             .checked_sub(Duration::from_secs(1))
-            .ok_or_else(|| embed_failure(EmbedError::Timeout))?;
-        if Instant::now() >= peer_deadline {
-            return Err(embed_failure(EmbedError::Timeout));
-        }
+            .ok_or_else(peer_time_exhausted)?;
         let input = format!("{}{}", peers.model.query_prefix(), query.as_str());
+        if Instant::now() >= peer_deadline {
+            return Err(peer_time_exhausted());
+        }
         let vector = peers
             .embedder
             .embed_query(&input, peer_deadline)
@@ -188,7 +188,7 @@ impl<'a> Search<'a> {
         let mut exact = false;
         loop {
             if Instant::now() >= peer_deadline {
-                return Err(vector_failure(VectorError::Timeout));
+                return Err(peer_time_exhausted());
             }
             let page = peers
                 .vectors
@@ -243,16 +243,26 @@ impl<'a> Search<'a> {
 
 enum SemanticFailure {
     Vault(StoreError),
-    Peer(DomainError),
+    Unavailable(DomainError),
+}
+
+fn peer_time_exhausted() -> SemanticFailure {
+    SemanticFailure::Unavailable(DomainError::new(
+        ErrorCode::SemanticSearchUnavailable,
+        "search",
+        "search_time_exhausted",
+        Retryability::Retryable,
+        EffectStatus::NotApplied,
+    ))
 }
 
 fn embed_failure(error: EmbedError) -> SemanticFailure {
     let mut error = DomainError::from(error);
     error.code = ErrorCode::SemanticSearchUnavailable;
     error.operation = "search";
-    SemanticFailure::Peer(error)
+    SemanticFailure::Unavailable(error)
 }
 
 fn vector_failure(error: VectorError) -> SemanticFailure {
-    SemanticFailure::Peer(error.search_failure())
+    SemanticFailure::Unavailable(error.search_failure())
 }

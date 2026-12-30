@@ -325,26 +325,37 @@ fn ready(host: &Host, job: &Value) -> Value {
     }
 }
 
+const CLI_CONFIG: &str = "LUGGAGE_HOST_TEST_CLI_CONFIG";
+const CLI_MODE: &str = "LUGGAGE_HOST_TEST_CLI_MODE";
+const PRIVATE_QUERY: &str = "private-needle";
+
+fn reexec_search_cli() {
+    if let Some(config) = std::env::var_os(CLI_CONFIG) {
+        std::process::exit(
+            if crate::search(
+                &PRIVATE_QUERY.into(),
+                &[
+                    "--config".into(),
+                    config,
+                    "--json".into(),
+                    "--mode".into(),
+                    std::env::var_os(CLI_MODE).unwrap(),
+                ],
+            ) == std::process::ExitCode::SUCCESS
+            {
+                0
+            } else {
+                1
+            },
+        );
+    }
+}
+
 #[test]
 fn expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable() {
     const CASE: &str = "server::host_tests::workflows::expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable";
-    const CLI_CONFIG: &str = "LUGGAGE_HOST_TEST_CLI_CONFIG";
-    const QUERY: &str = "private-needle";
 
-    if let Some(config) = std::env::var_os(CLI_CONFIG) {
-        let exit = crate::search(
-            &QUERY.into(),
-            &[
-                "--config".into(),
-                config,
-                "--json".into(),
-                "--mode".into(),
-                "lexical".into(),
-            ],
-        );
-        assert_eq!(exit, std::process::ExitCode::FAILURE);
-        std::process::exit(1);
-    }
+    reexec_search_cli();
     let dir = tempfile::tempdir().unwrap();
     let Some(mut host) = Host::start(
         CASE,
@@ -353,9 +364,12 @@ fn expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable() {
     ) else {
         return;
     };
-    let accepted = receipt(host.tool("luggage_ingest", note("ready", &[("note", QUERY)])));
+    let accepted = receipt(host.tool("luggage_ingest", note("ready", &[("note", PRIVATE_QUERY)])));
     ready(&host, &accepted["job_id"]);
-    let mcp = receipt(host.tool("luggage_search", json!({"query": QUERY, "mode":"lexical"})));
+    let mcp = receipt(host.tool(
+        "luggage_search",
+        json!({"query": PRIVATE_QUERY, "mode":"lexical"}),
+    ));
     assert_eq!(
         mcp["error"],
         json!({
@@ -364,34 +378,104 @@ fn expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable() {
         })
     );
 
-    let config = dir.path().join("client.toml");
-    let token = dir.path().join("token");
+    let config = search_cli_config(dir.path(), host.address);
+    assert_eq!(search_cli(CASE, &config, "lexical", 1), mcp);
+
+    let hits = search(&host, PRIVATE_QUERY);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["excerpt"], PRIVATE_QUERY);
+    host.terminate(Duration::from_secs(3));
+    assert_search_failures(&host, &mcp["error"], 2);
+}
+
+#[test]
+fn exhausted_search_peer_time_agrees_over_mcp_and_cli_without_blaming_peers() {
+    const CASE: &str = "server::host_tests::workflows::exhausted_search_peer_time_agrees_over_mcp_and_cli_without_blaming_peers";
+
+    reexec_search_cli();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut host) = Host::start(
+        CASE,
+        &dir.path().join("vault"),
+        Fault::ExhaustSearchPeerTime,
+    ) else {
+        return;
+    };
+    let accepted = receipt(host.tool("luggage_ingest", note("ready", &[("note", PRIVATE_QUERY)])));
+    ready(&host, &accepted["job_id"]);
+    let config = search_cli_config(dir.path(), host.address);
+    let [hybrid, semantic] = ["hybrid", "semantic"].map(|mode| {
+        let stream = host.tool(
+            "luggage_search",
+            json!({"query": PRIVATE_QUERY, "mode":mode}),
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        stream
+    });
+    let (hybrid, semantic) = thread::scope(|scope| {
+        let cli_hybrid = scope.spawn(|| search_cli(CASE, &config, "hybrid", 0));
+        let cli_semantic = scope.spawn(|| search_cli(CASE, &config, "semantic", 1));
+        let hybrid = receipt(hybrid);
+        let semantic = receipt(semantic);
+        assert_eq!(cli_hybrid.join().unwrap(), hybrid);
+        assert_eq!(cli_semantic.join().unwrap(), semantic);
+        (hybrid, semantic)
+    });
+
+    assert_eq!(hybrid["mode"], "hybrid");
+    assert_eq!(hybrid["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(hybrid["hits"][0]["excerpt"], PRIVATE_QUERY);
+    assert_eq!(hybrid["hits"][0]["match_methods"], json!(["lexical"]));
+    assert_eq!(
+        hybrid["degraded"],
+        json!({
+            "code":"semantic_search_unavailable", "cause":"search_time_exhausted",
+            "retryability":"retryable"
+        })
+    );
+    assert_eq!(
+        semantic["error"],
+        json!({
+            "code":"semantic_search_unavailable", "operation":"search", "cause":"search_time_exhausted",
+            "retryability":"retryable", "effect":"not_applied"
+        })
+    );
+    host.terminate(Duration::from_secs(3));
+    assert_search_failures(&host, &semantic["error"], 4);
+}
+
+fn search_cli_config(dir: &Path, address: SocketAddr) -> PathBuf {
+    let config = dir.join("client.toml");
+    let token = dir.join("token");
     fs::write(&token, TOKEN).unwrap();
     fs::write(
         &config,
         format!(
-            "url='http://{}/mcp'\ntoken_file='{}'\n",
-            host.address,
+            "url='http://{address}/mcp'\ntoken_file='{}'\n",
             token.display()
         ),
     )
     .unwrap();
+    config
+}
+
+fn search_cli(case: &str, config: &Path, mode: &str, exit_code: i32) -> Value {
     let cli = child_process::output(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CASE, "--nocapture"])
-            .env(CLI_CONFIG, config),
+            .args(["--exact", case, "--nocapture"])
+            .env(CLI_CONFIG, config)
+            .env(CLI_MODE, mode),
     );
-    assert_eq!(cli.status.code(), Some(1), "{cli:?}");
+    assert_eq!(cli.status.code(), Some(exit_code), "{cli:?}");
     assert!(cli.stderr.is_empty(), "{cli:?}");
     let stdout = std::str::from_utf8(&cli.stdout).unwrap();
     let cli_json = stdout.lines().find(|line| line.starts_with('{')).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(cli_json).unwrap(), mcp);
+    serde_json::from_str(cli_json).unwrap()
+}
 
-    let hits = search(&host, QUERY);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["excerpt"], QUERY);
-    host.terminate(Duration::from_secs(3));
-
+fn assert_search_failures(host: &Host, error: &Value, count: usize) {
     let mut correlations = std::collections::BTreeSet::new();
     for event in host
         .seen
@@ -406,17 +490,17 @@ fn expired_search_agrees_over_mcp_and_cli_and_leaves_connection_usable() {
             correlations
                 .insert(Uuid::parse_str(fields["correlation_id"].as_str().unwrap()).unwrap())
         );
-        for (key, value) in mcp["error"].as_object().unwrap() {
+        for (key, value) in error.as_object().unwrap() {
             assert_eq!(fields[key], *value, "{fields}");
         }
         assert!(fields.get("diagnostic_code").is_none(), "{fields}");
     }
-    assert_eq!(correlations.len(), 2, "{:?}", host.seen);
+    assert_eq!(correlations.len(), count, "{:?}", host.seen);
     assert!(
         !host
             .seen
             .iter()
-            .any(|line| line.contains(QUERY) || line.contains(TOKEN)),
+            .any(|line| line.contains(PRIVATE_QUERY) || line.contains(TOKEN)),
         "{:?}",
         host.seen
     );

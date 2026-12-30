@@ -42,6 +42,7 @@ enum Fault {
     ExtractionCommitted,
     SearchHold,
     ExpiredSearches(std::sync::atomic::AtomicUsize),
+    ExhaustSearchPeerTime,
     EngineDiagnostic,
     Startup,
     Reconcile,
@@ -200,6 +201,11 @@ impl SearchStore for FaultStore {
         filters: &SearchFilters,
         deadline: Instant,
     ) -> Result<Vec<ContentHash>, StoreError> {
+        if matches!(self.1, Fault::ExhaustSearchPeerTime) {
+            thread::sleep(
+                (deadline - Duration::from_secs(1)).saturating_duration_since(Instant::now()),
+            );
+        }
         self.0.semantic_scope(filters, deadline)
     }
 
