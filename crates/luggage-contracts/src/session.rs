@@ -69,7 +69,7 @@ pub fn session_custody_contract(store: &impl IngestionStore) {
             (error.retryability, error.effect),
             (Retryability::Permanent, EffectStatus::NotApplied)
         );
-        submit(name, &[witness(SourceType::Session)]).unwrap();
+        submit(&format!("{name}-after"), &[witness(SourceType::Session)]).unwrap();
     }
 }
 

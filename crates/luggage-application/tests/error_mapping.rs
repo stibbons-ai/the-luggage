@@ -196,6 +196,20 @@ impl luggage_application::WorkflowStart for RejectStart {
 
 #[test]
 fn invalid_source_sets_never_reach_the_store() {
+    use luggage_application::{
+        RecognizedSession, SessionRecognitionError, SessionRecognizer, SourceInput,
+    };
+
+    struct SameSession;
+    impl SessionRecognizer for SameSession {
+        fn recognize(&self, _: &str) -> Result<RecognizedSession, SessionRecognitionError> {
+            Ok(RecognizedSession {
+                key: SourceKey::new("omp:p".into()).unwrap(),
+                head_len: 0,
+            })
+        }
+    }
+
     let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), RejectStart);
     let key = SourceKey::new("same".into()).unwrap();
     for (sources, cause) in [
@@ -219,4 +233,25 @@ fn invalid_source_sets_never_reach_the_store() {
         assert_eq!(error.retryability, Retryability::Permanent);
         assert_eq!(error.effect, EffectStatus::NotApplied);
     }
+
+    let prefix = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"p\"}\n",
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+    );
+    let next = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"next\"}}\n";
+    let error = ingestion
+        .submit_sources(
+            RequestId::new("id".into()).unwrap(),
+            vec![
+                SourceInput::Session(prefix.into()),
+                SourceInput::Markdown(SourceKey::new("z".into()).unwrap(), "note".into()),
+                SourceInput::Session(format!("{prefix}{next}")),
+            ],
+            &SameSession,
+        )
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_request");
+    assert_eq!(error.cause, "duplicate_source");
+    assert_eq!(error.retryability, Retryability::Permanent);
+    assert_eq!(error.effect, EffectStatus::NotApplied);
 }

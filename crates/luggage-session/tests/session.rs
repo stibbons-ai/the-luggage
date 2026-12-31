@@ -63,11 +63,27 @@ fn recognizes_claude_identity_from_first_message_and_indexes_only_text() {
 
 #[test]
 fn claude_main_key_survives_a_later_sidechain_marker() {
-    let first = "{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
+    let first = "{\"type\":\"user\",\"sessionId\":\"p\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
     let next = "{\"type\":\"assistant\",\"sessionId\":\"p\",\"isSidechain\":true,\"agentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"next\"}}\n";
     let recognized = Session.recognize(first).unwrap();
     assert_eq!(recognized.key.as_str(), "claude-code:p");
+    let memories = Session.extract(first, SourceType::Session, &recognized.key);
+    assert_eq!(
+        memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+        ["first"]
+    );
     assert_eq!(Session.recognize(&format!("{first}{next}")), Ok(recognized));
+}
+
+#[test]
+fn extracts_claude_message_with_false_meta_flag() {
+    let source = "{\"type\":\"user\",\"sessionId\":\"p\",\"isMeta\":false,\"message\":{\"role\":\"user\",\"content\":\"prompt\"}}\n";
+    let recognized = Session.recognize(source).unwrap();
+    let memories = Session.extract(source, SourceType::Session, &recognized.key);
+    assert_eq!(
+        memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+        ["prompt"]
+    );
 }
 
 #[test]
