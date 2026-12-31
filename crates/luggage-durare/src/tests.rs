@@ -1174,7 +1174,17 @@ async fn seeded_recovery(
     parent_state: Option<&str>,
     revision_state: Option<&str>,
     mutate: Option<&str>,
-    reject: Option<(&str, bool, Option<StoreFailure>)>,
+    reject: Option<(&str, Option<bool>, Option<StoreFailure>)>,
+) {
+    seeded_recovery_at(parent_state, revision_state, mutate, reject, false).await;
+}
+
+async fn seeded_recovery_at(
+    parent_state: Option<&str>,
+    revision_state: Option<&str>,
+    mutate: Option<&str>,
+    reject: Option<(&str, Option<bool>, Option<StoreFailure>)>,
+    indexing_only: bool,
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -1190,6 +1200,13 @@ async fn seeded_recovery(
         .unwrap()
         .job_id;
     let revision = store.job_revisions(&job).unwrap()[0];
+    if indexing_only {
+        luggage_application::Extraction::new(store.as_ref(), &Markdown)
+            .run(revision.into())
+            .unwrap();
+    }
+    let identity_refusal =
+        reject.is_some_and(|(cause, _, _)| cause == "workflow_identity_incompatible");
     if parent_state.is_some() || revision_state.is_some() {
         let (path, identity) = store.location();
         let pool = open_pool(path, identity, 1).await.unwrap();
@@ -1242,6 +1259,12 @@ async fn seeded_recovery(
                 1
             );
         }
+        if identity_refusal {
+            sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         pool.close().await;
     }
     let abandoned = CancellationToken::new();
@@ -1264,9 +1287,23 @@ async fn seeded_recovery(
         assert_eq!(error.cause, cause);
         assert_eq!(
             error.job_id.as_ref(),
-            membership_fault.is_none().then_some(&job)
+            (membership_fault.is_none() && child.is_some()).then_some(&job)
         );
-        assert_eq!(error.revision_id, child.then_some(revision));
+        assert_eq!(error.revision_id, (child == Some(true)).then_some(revision));
+        if identity_refusal {
+            let (path, identity) = store.location();
+            let pool = open_pool(path, identity, 1).await.unwrap();
+            let registered: i64 = sqlx::query_scalar("SELECT count(*) FROM application_versions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                registered, 0,
+                "engine registered its version before refusing startup"
+            );
+            assert_workflow_rows_unchanged(&pool, "").await;
+            pool.close().await;
+        }
         return;
     }
     let workflows = launch.unwrap();
@@ -1312,6 +1349,26 @@ async fn seeded_recovery(
     pool.close().await;
     workflows.shutdown().await;
     assert!(!abandoned.is_cancelled());
+}
+
+async fn assert_workflow_rows_unchanged(pool: &SqlitePool, current_filter: &str) {
+    for sql in [
+        format!(
+            "SELECT * FROM workflow_status {current_filter} EXCEPT SELECT * FROM expected_workflows"
+        ),
+        format!(
+            "SELECT * FROM expected_workflows EXCEPT SELECT * FROM workflow_status {current_filter}"
+        ),
+    ] {
+        assert!(
+            sqlx::query(&sql)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                .is_none(),
+            "stored workflow rows changed: {sql}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1425,6 +1482,22 @@ async fn resumes_revision_between_native_resume_and_enqueue() {
 
 #[tokio::test]
 async fn repairs_retry_alongside_finished_workflows_of_another_version() {
+    retry_with_incompatible_history(None, false).await;
+}
+
+#[tokio::test]
+async fn repairs_retry_alongside_parked_workflows_of_another_version() {
+    for status in [STATUS_CANCELLED, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED] {
+        retry_with_incompatible_history(Some(status), false).await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_later_incompatible_workflow_after_skipping_parked_history() {
+    retry_with_incompatible_history(Some(STATUS_CANCELLED), true).await;
+}
+
+async fn retry_with_incompatible_history(parked: Option<&str>, reject_current: bool) {
     use luggage_application::{IndexBatch, IndexCursor, Indexing};
     use luggage_contracts::{FakeEmbedder, FakeVectorStore, model};
     use luggage_domain::JobState;
@@ -1489,29 +1562,68 @@ async fn repairs_retry_alongside_finished_workflows_of_another_version() {
             .unwrap();
     }
     sqlx::query(
-        "UPDATE workflow_status SET status=CASE WHEN workflow_uuid=?1 THEN 'ERROR' ELSE 'SUCCESS' END,
+        "UPDATE workflow_status SET status=coalesce(?2, CASE WHEN workflow_uuid=?1 THEN 'ERROR' ELSE 'SUCCESS' END),
          application_version='old-version', executor_id='local'",
     )
     .bind(attempt_id("semantic", failed.into()))
+    .bind(parked)
     .execute(&pool)
     .await
     .unwrap();
+    if reject_current {
+        // The pending attempt sorts after skipped rows and a full page of finished history.
+        sqlx::query(
+            "WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<128)
+             INSERT INTO workflow_status (workflow_uuid, name, status, application_version, created_at, updated_at)
+             SELECT 'job-history-' || n, 'jobs', 'SUCCESS', 'old-version', 0, 0 FROM history",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE workflow_status SET workflow_uuid=workflow_uuid || '-retry-1' WHERE workflow_uuid=?")
+            .bind(attempt_id("semantic", failed.into()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
+        .execute(&pool)
+        .await
+        .unwrap();
     drop(seed);
-    pool.close().await;
 
     // Commit the reset without scheduling any retry work.
     let (reset, _) = store.retry_failed(&job).unwrap();
     assert_eq!(reset.state(), JobState::Accepted);
-    let workflows = Workflows::launch(
+    let diagnostics = Arc::new(AtomicUsize::new(0));
+    let launch = Workflows::launch(
         location(&store),
         store.clone(),
         Markdown,
         &peers,
         CancellationToken::new(),
-        |error| panic!("{error}"),
+        {
+            let diagnostics = diagnostics.clone();
+            move |_| {
+                diagnostics.fetch_add(1, Relaxed);
+            }
+        },
     )
-    .await
-    .unwrap();
+    .await;
+    if reject_current {
+        let error = launch.err().expect("later incompatible row launched");
+        assert_eq!(error.cause, "workflow_identity_incompatible");
+        assert_eq!(error.job_id.as_ref(), Some(&job));
+        assert_eq!(
+            error.revision_id,
+            Some(failed),
+            "later pending attempt was not identified"
+        );
+        assert_workflow_rows_unchanged(&pool, "").await;
+        pool.close().await;
+        return;
+    }
+    let workflows = launch.unwrap_or_else(|error| panic!("history blocked retry: {error:?}"));
     timeout(Duration::from_secs(5), async {
         while store.job(&job).unwrap().state() != JobState::Succeeded {
             sleep(Duration::from_millis(20)).await;
@@ -1522,6 +1634,9 @@ async fn repairs_retry_alongside_finished_workflows_of_another_version() {
     assert_eq!(store.revision_retries(ready).unwrap(), 0);
     assert_eq!(store.revision_retries(failed).unwrap(), 1);
     workflows.shutdown().await;
+    assert_eq!(diagnostics.load(Relaxed), 0);
+    assert_workflow_rows_unchanged(&pool, "WHERE application_version='old-version'").await;
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -1827,7 +1942,7 @@ async fn rejects_incompatible_workflow_name_or_version() {
         seeded_recovery(
             None, Some(status),
             Some("UPDATE workflow_status SET application_version='other', workflow_uuid=workflow_uuid || '-retry-2' WHERE name='extraction'"),
-            Some(("workflow_identity_incompatible", true, None)),
+            Some(("workflow_identity_incompatible", Some(true), None)),
         ).await;
     }
     for sql in [
@@ -1839,7 +1954,7 @@ async fn rejects_incompatible_workflow_name_or_version() {
             None,
             Some(STATUS_ENQUEUED),
             Some(sql),
-            Some(("storage_busy", true, Some(StoreFailure::Busy))),
+            Some(("storage_busy", Some(true), Some(StoreFailure::Busy))),
         )
         .await;
     }
@@ -1847,7 +1962,7 @@ async fn rejects_incompatible_workflow_name_or_version() {
         Some(STATUS_SUCCESS),
         None,
         Some("UPDATE workflow_status SET name='other' WHERE name='jobs'"),
-        Some(("workflow_identity_incompatible", false, None)),
+        Some(("workflow_identity_incompatible", Some(false), None)),
     )
     .await;
     for sql in [
@@ -1858,10 +1973,79 @@ async fn rejects_incompatible_workflow_name_or_version() {
             Some(STATUS_ENQUEUED),
             None,
             Some(sql),
-            Some(("workflow_identity_incompatible", false, None)),
+            Some(("workflow_identity_incompatible", Some(false), None)),
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn rejects_parked_incompatible_workflows_with_pending_work() {
+    for status in [STATUS_CANCELLED, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED] {
+        for (indexing_only, sql) in [
+            (
+                false,
+                "UPDATE workflow_status SET application_version='other'",
+            ),
+            (
+                true,
+                "UPDATE workflow_status SET application_version='other'",
+            ),
+            (
+                true,
+                "UPDATE workflow_status SET application_version='other', name='semantic',
+                    workflow_uuid=replace(workflow_uuid, 'revision-', 'semantic-')",
+            ),
+        ] {
+            seeded_recovery_at(
+                None,
+                Some(status),
+                Some(sql),
+                Some(("workflow_identity_incompatible", Some(true), None)),
+                indexing_only,
+            )
+            .await;
+        }
+        seeded_recovery(
+            Some(status),
+            None,
+            Some("UPDATE workflow_status SET application_version='other'"),
+            Some(("workflow_identity_incompatible", Some(false), None)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_unknown_prefix_and_malformed_revision_retry_suffix() {
+    for (sql, child) in [
+        ("UPDATE workflow_status SET workflow_uuid='other-1'", None),
+        ("UPDATE workflow_status SET workflow_uuid=''", None),
+        ("UPDATE workflow_status SET workflow_uuid=NULL", None),
+        (
+            "UPDATE workflow_status SET workflow_uuid=workflow_uuid || '-retry-no'",
+            Some(true),
+        ),
+    ] {
+        seeded_recovery(
+            None,
+            Some(STATUS_SUCCESS),
+            Some(sql),
+            Some(("workflow_identity_incompatible", child, None)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn refuses_unversioned_enqueued_work_before_launching_engine() {
+    seeded_recovery(
+        Some(STATUS_ENQUEUED),
+        None,
+        Some("UPDATE workflow_status SET application_version=NULL"),
+        Some(("workflow_identity_incompatible", Some(false), None)),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1870,7 +2054,7 @@ async fn rejects_incompatible_revision_workflow_state() {
         None,
         Some(STATUS_ENQUEUED),
         Some("UPDATE workflow_status SET status='INCOMPATIBLE' WHERE name='extraction'"),
-        Some(("workflow_state_incompatible", true, None)),
+        Some(("workflow_state_incompatible", Some(true), None)),
     )
     .await;
 }

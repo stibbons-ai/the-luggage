@@ -96,6 +96,34 @@ fn attempt_id(prefix: &str, attempt: RevisionAttempt) -> String {
     }
 }
 
+enum InvalidAttempt {
+    Revision,
+    Retries(RevisionId),
+}
+
+fn parse_revision_attempt(workflow_id: &str) -> Result<RevisionAttempt, InvalidAttempt> {
+    let identity = workflow_id
+        .strip_prefix("revision-")
+        .or_else(|| workflow_id.strip_prefix("semantic-"))
+        .ok_or(InvalidAttempt::Revision)?;
+    let (id, suffix) = identity
+        .split_once('-')
+        .map_or((identity, None), |(id, suffix)| (id, Some(suffix)));
+    let id = id
+        .parse()
+        .ok()
+        .and_then(RevisionId::new)
+        .ok_or(InvalidAttempt::Revision)?;
+    let retries = match suffix {
+        None => 0,
+        Some(suffix) => suffix
+            .strip_prefix("retry-")
+            .and_then(|k| k.parse().ok())
+            .ok_or(InvalidAttempt::Retries(id))?,
+    };
+    Ok(RevisionAttempt { id, retries })
+}
+
 struct EngineRuntime(Option<Runtime>, CancellationToken);
 
 impl Drop for EngineRuntime {
@@ -353,37 +381,116 @@ async fn startup_bound<T>(
 }
 
 // Check before Durare can claim or checkpoint any stored workflow.
-async fn check_identity<S: ExtractionStore + Send + Sync + 'static>(
+async fn check_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
     pool: &SqlitePool,
     store: &Arc<S>,
 ) -> Result<(), DomainError> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT workflow_uuid FROM workflow_status
-         WHERE CASE
-             WHEN workflow_uuid GLOB 'job-*' THEN name IS NOT ?1
-             WHEN workflow_uuid GLOB 'revision-*' THEN name IS NOT ?2
-             WHEN workflow_uuid GLOB 'semantic-*' THEN name IS NOT ?3
-             ELSE 1 END
-         OR (status IS NOT 'SUCCESS' AND status IS NOT 'ERROR' AND application_version IS NOT ?4)
-         LIMIT 1",
+    const PAGE: i64 = 128;
+    let sql_error =
+        |error: sqlx::Error| engine_failed("workflow_reconciliation_failed")(error.into());
+    let missing_id: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE workflow_uuid IS NULL)",
     )
-    .bind(JOBS)
-    .bind(REVISIONS)
-    .bind(SEMANTIC)
-    .bind(VERSION)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
-    .map_err(|error| engine_failed("workflow_reconciliation_failed")(error.into()))?;
-    let Some(id) = id else { return Ok(()) };
+    .map_err(sql_error)?;
+    if missing_id {
+        return Err(failed("workflow_identity_incompatible"));
+    }
+    let mut after = None;
+    loop {
+        // Bound memory independently of the size of the workflow history.
+        let rows: Vec<(String, Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT workflow_uuid, name, status, application_version IS ?1
+             FROM workflow_status
+             WHERE workflow_uuid >= coalesce(?2, '') AND workflow_uuid IS NOT ?2
+             ORDER BY workflow_uuid LIMIT ?3",
+        )
+        .bind(VERSION)
+        .bind(after.as_deref())
+        .bind(PAGE)
+        .fetch_all(pool)
+        .await
+        .map_err(sql_error)?;
+        let last_page = (rows.len() as i64) < PAGE;
+        for (id, name, status, same_version) in rows {
+            check_workflow_identity(store, &id, name.as_deref(), status.as_deref(), same_version)
+                .await?;
+            after = Some(id);
+        }
+        if last_page {
+            return Ok(());
+        }
+    }
+}
+
+async fn check_workflow_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
+    store: &Arc<S>,
+    id: &str,
+    name: Option<&str>,
+    status: Option<&str>,
+    same_version: bool,
+) -> Result<(), DomainError> {
+    let compatible_version = same_version || matches!(status, Some(STATUS_SUCCESS | STATUS_ERROR));
+    let parked = matches!(
+        status,
+        Some(STATUS_CANCELLED | STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED)
+    );
     let mut error = failed("workflow_identity_incompatible");
     if let Some(job) = id.strip_prefix("job-") {
-        error.job_id = JobId::new(job.to_owned());
-    } else if let Some(revision) = id
-        .strip_prefix("revision-")
-        .or_else(|| id.strip_prefix("semantic-"))
-        .and_then(|id| id.split('-').next()?.parse().ok())
-        .and_then(RevisionId::new)
-    {
+        let Some(job) = JobId::new(job.to_owned()) else {
+            return Err(error);
+        };
+        if name == Some(JOBS) {
+            if compatible_version {
+                return Ok(());
+            }
+            if parked {
+                let member = job.clone();
+                let pending = read(store, move |store| -> Result<_, DomainError> {
+                    for id in store.job_revisions(&member)? {
+                        if attempt_has_pending_work(store, id.into())? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await
+                .map_err(|mut error| {
+                    error.job_id = Some(job.clone());
+                    error
+                })?;
+                if !pending {
+                    return Ok(());
+                }
+            }
+        }
+        error.job_id = Some(job);
+    } else {
+        let expected = if id.starts_with("revision-") {
+            REVISIONS
+        } else {
+            SEMANTIC
+        };
+        let revision = match parse_revision_attempt(id) {
+            Ok(attempt) => {
+                if name == Some(expected)
+                    && (compatible_version
+                        || (parked
+                            && !read(store, move |store| attempt_has_pending_work(store, attempt))
+                                .await
+                                .map_err(|mut error| {
+                                    error.revision_id = Some(attempt.id);
+                                    error
+                                })?))
+                {
+                    return Ok(());
+                }
+                attempt.id
+            }
+            Err(InvalidAttempt::Retries(id)) => id,
+            Err(InvalidAttempt::Revision) => return Err(error),
+        };
         error.revision_id = Some(revision);
         error.job_id = read(store, move |store| store.revision_job(revision))
             .await
@@ -393,6 +500,21 @@ async fn check_identity<S: ExtractionStore + Send + Sync + 'static>(
             })?;
     }
     Err(error)
+}
+
+fn attempt_has_pending_work<S: ExtractionStore + SemanticStore>(
+    store: &S,
+    attempt: RevisionAttempt,
+) -> Result<bool, DomainError> {
+    let id = attempt.id;
+    (|| {
+        Ok(store.revision_retries(id)? <= attempt.retries
+            && (store.revision_is_pending(id)? || store.semantic_is_pending(id)?))
+    })()
+    .map_err(|mut error: DomainError| {
+        error.revision_id = Some(id);
+        error
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -416,12 +538,6 @@ async fn existing(
     else {
         return Ok(Existing::Missing);
     };
-    if row.name != queue
-        || (!matches!(row.status.as_str(), STATUS_SUCCESS | STATUS_ERROR)
-            && row.app_version != VERSION)
-    {
-        return Err(failed("workflow_identity_incompatible"));
-    }
     match row.status.as_str() {
         STATUS_SUCCESS | STATUS_ERROR => Ok(Existing::Terminal),
         STATUS_CANCELLED | STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED => Ok(Existing::Parked),

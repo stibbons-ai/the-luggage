@@ -17,7 +17,8 @@ use tokio::{sync::Semaphore, task::spawn_blocking, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Log, REVISIONS, SEMANTIC, SemanticPeers, failed, next_delay, revision_options, semantic_options,
+    InvalidAttempt, Log, REVISIONS, SEMANTIC, SemanticPeers, failed, next_delay,
+    parse_revision_attempt, revision_options, semantic_options,
 };
 
 type SemanticDiagnostics = BTreeSet<(
@@ -338,13 +339,11 @@ pub(super) fn semantic_delay(delay: Duration) -> Duration {
 
 fn revision_attempt(ctx: &DurableContext, input: i64) -> durare::Result<RevisionAttempt> {
     let id = RevisionId::new(input).ok_or_else(|| Error::app("invalid revision id"))?;
-    let retries = match ctx.workflow_id().rsplit_once("-retry-") {
-        Some((_, k)) => k
-            .parse()
-            .map_err(|_| Error::app("invalid revision retry count"))?,
-        None => 0,
-    };
-    Ok(RevisionAttempt { id, retries })
+    match parse_revision_attempt(ctx.workflow_id()) {
+        Ok(attempt) if attempt.id == id => Ok(attempt),
+        Err(InvalidAttempt::Retries(_)) => Err(Error::app("invalid revision retry count")),
+        _ => Err(Error::app("invalid revision id")),
+    }
 }
 
 fn stopped(ctx: &DurableContext) -> Error {
