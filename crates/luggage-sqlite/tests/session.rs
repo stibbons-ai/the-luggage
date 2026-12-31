@@ -196,7 +196,7 @@ fn memory(text: &str) -> Memory<'_> {
 
 type SessionSubmit<'a> = dyn Fn(&str, String) -> Result<AcceptedJob, DomainError> + 'a;
 
-fn with_session_vault(test: impl FnOnce(&SqliteStore, &Connection, &SessionSubmit<'_>)) {
+fn with_session_vault(test: impl FnOnce(&Arc<SqliteStore>, &Connection, &SessionSubmit<'_>)) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     let store = Arc::new(
@@ -351,6 +351,73 @@ fn search_reports_damaged_active_session_chains() {
             }
         });
     }
+}
+
+#[test]
+fn search_reports_missing_markdown_active_revision() {
+    with_session_vault(|store, db, _| {
+        let job = Ingestion::new(store.clone(), luggage_contracts::NoWorkflowStart)
+            .submit(
+                RequestId::new("markdown".into()).unwrap(),
+                vec![(
+                    SourceKey::new("markdown".into()).unwrap(),
+                    b"needle".to_vec(),
+                )],
+            )
+            .unwrap();
+        store
+            .complete_revision(attempt(store, &job), &[memory("needle")])
+            .unwrap();
+        assert_matching_memory_corrupt(store, db, "UPDATE sources SET active_revision_id=NULL");
+    });
+}
+
+#[test]
+fn search_reports_failed_active_session_revision_for_ready_prefix_hit() {
+    with_session_vault(|store, db, submit| {
+        let first = submit("first", format!("{HEADER}{FIRST}")).unwrap();
+        let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
+        for (job, text) in [(&first, "needle"), (&second, "unrelated")] {
+            store
+                .complete_revision(attempt(store, job), &[memory(text)])
+                .unwrap();
+        }
+        assert_matching_memory_corrupt(
+            store,
+            db,
+            "UPDATE revisions SET lexical='failed', semantic='failed'
+             WHERE id=(SELECT active_revision_id FROM sources)",
+        );
+    });
+}
+
+fn assert_matching_memory_corrupt(store: &SqliteStore, db: &Connection, damage: &str) {
+    let query = SearchQuery::new("needle".into()).unwrap();
+    let filters = SearchFilters::default();
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    let candidates = || store.lexical_candidates(&query, &filters, deadline());
+    let ids = candidates().unwrap();
+    assert_eq!(ids.len(), 1);
+    let ranked = [RankedMemory {
+        id: ids[0],
+        lexical: true,
+        semantic_start: None,
+    }];
+    assert_eq!(db.execute(damage, []).unwrap(), 1);
+    let candidates = candidates().map_err(|error| DomainError::from(error).cause);
+    let hits = store
+        .search_hits(
+            &query,
+            &filters,
+            &ranked,
+            SearchLimit::default(),
+            deadline(),
+        )
+        .map_err(|error| DomainError::from(error).cause);
+    assert_eq!(
+        (candidates, hits),
+        (Err("storage_corrupt"), Err("storage_corrupt"))
+    );
 }
 
 #[test]

@@ -1024,6 +1024,7 @@ async fn panicked_start_signals_abandonment() {
     timeout(Duration::from_secs(2), abandoned.cancelled())
         .await
         .unwrap();
+    assert!(workflows.start.0.starting.lock().unwrap().is_empty());
     workflows.shutdown().await;
 }
 
@@ -3442,6 +3443,70 @@ async fn exercise_retry_backlog(restart: bool) {
         jobs.iter()
             .all(|job| store.job(job).unwrap().state() == JobState::Succeeded)
     );
+    if !restart {
+        timeout(Duration::from_secs(2), async {
+            while !workflows.start.0.starting.lock().unwrap().is_empty() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("successful retry batch retained reservations");
+    }
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_batch_skips_a_foreign_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let peers = test_peers();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let (job, revisions) = pending_pair(&store);
+    for id in revisions {
+        store.fail_revision(RevisionAttempt::first(id)).unwrap();
+    }
+    let (_, attempts) = store.retry_failed(&job.job_id).unwrap();
+    let [first, second] = attempts.as_slice() else {
+        panic!("expected two retry attempts");
+    };
+    let reserved = attempt_id("revision", *first);
+    let runnable = attempt_id("revision", *second);
+    let start = workflows.start_port();
+    let starting = &start.0.starting;
+    assert!(starting.lock().unwrap().insert(reserved.clone()));
+    start.start_retries(&job.job_id, attempts);
+
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    let started = timeout(Duration::from_secs(5), async {
+        loop {
+            let ids = sqlx::query_scalar::<_, String>(
+                "SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid IN (?, ?)",
+            )
+            .bind(&reserved)
+            .bind(&runnable)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            if ids.contains(&runnable) && !starting.lock().unwrap().contains(&runnable) {
+                break ids;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("retry batch did not start past the foreign reservation");
+    assert_eq!(started, [runnable]);
+    assert_eq!(*starting.lock().unwrap(), BTreeSet::from([reserved]));
     workflows.shutdown().await;
 }
 
