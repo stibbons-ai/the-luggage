@@ -36,7 +36,8 @@ use tokio_util::sync::CancellationToken;
 
 const VERSION: &str = "luggage-v1";
 const EXECUTOR: &str = "local";
-// Bound engine launch, the pending scan and each repair separately, not the whole backlog.
+// Bound launch, the pending scan and each repair separately, not the whole backlog.
+// Launch includes checking all stored workflow history, so that scan grows with the vault.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 const HEALTH_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(25)
@@ -537,6 +538,7 @@ fn attempt_has_pending_work<S: ExtractionStore + SemanticStore>(
 ) -> Result<bool, DomainError> {
     let id = attempt.id;
     identity_read(|| -> Result<_, DomainError> {
+        // A row ahead of the vault's retry count is unexplained, so its pending work blocks.
         Ok(store.revision_retries(id)? <= attempt.retries
             && (store.revision_is_pending(id)? || store.semantic_is_pending(id)?))
     })
