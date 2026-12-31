@@ -749,10 +749,9 @@ fn retry_validates_flags_and_missing_jobs_without_resetting_failures() {
     assert_eq!(response["error"]["effect"], "not_applied");
     let invalid = retry_job(server.address.port(), &format!("{id} "));
     assert_eq!(invalid.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&invalid.stdout).unwrap()["error"]["cause"],
-        "invalid_job_id"
-    );
+    let invalid = serde_json::from_slice::<Value>(&invalid.stdout).unwrap();
+    assert_eq!(invalid["error"]["cause"], "invalid_job_id");
+    assert_eq!(invalid["error"]["operation"], "retry");
     for args in [
         ["job", id.as_str(), "--retry-failed", "--retry-failed"].as_slice(),
         ["search", "needle", "--retry-failed"].as_slice(),

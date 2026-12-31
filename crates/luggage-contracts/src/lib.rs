@@ -184,9 +184,36 @@ pub fn retry_contract(
     store
         .mark_semantic_failed(RevisionAttempt::first(indexing))
         .unwrap();
+    let outdated = RevisionAttempt::first(extraction);
+    store.mark_semantic_ready(outdated).unwrap();
+    assert_eq!(ingestion.job(&job).unwrap(), receipt);
+    store.mark_semantic_failed(outdated).unwrap();
+    assert_eq!(ingestion.job(&job).unwrap(), receipt);
+
+    let current = RevisionAttempt {
+        id: extraction,
+        retries: 1,
+    };
+    let error = luggage_domain::DomainError::from(store.mark_semantic_ready(current).unwrap_err());
+    assert_eq!(error.cause, "storage_constraint");
+    assert_eq!(ingestion.job(&job).unwrap(), receipt);
+    let error = luggage_domain::DomainError::from(store.mark_semantic_failed(current).unwrap_err());
+    assert_eq!(error.cause, "storage_constraint");
+    assert_eq!(ingestion.job(&job).unwrap(), receipt);
+
+    let index_retry = RevisionAttempt {
+        id: indexing,
+        retries: 1,
+    };
     assert_eq!(ingestion.retry_failed(&job).unwrap(), (receipt, Vec::new()));
     assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Accepted);
     assert_eq!(store.revision_retries(ready).unwrap(), 0);
+
+    store.mark_semantic_ready(index_retry).unwrap();
+    let indexed = ingestion.job(&job).unwrap();
+    assert_eq!(indexed.sources[1].semantic, SemanticState::Ready);
+    store.mark_semantic_failed(index_retry).unwrap();
+    assert_eq!(ingestion.job(&job).unwrap(), indexed);
 }
 
 pub fn model() -> EmbeddingModel<'static> {

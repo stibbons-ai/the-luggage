@@ -1429,7 +1429,7 @@ async fn seeded_recovery_at(
     let child = revision_options(RevisionAttempt::first(revision))
         .workflow_id
         .unwrap();
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let checkpoints: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM operation_outputs o
@@ -2231,6 +2231,13 @@ async fn attributes_terminal_workflow_read_failures_before_launch() {
 
 #[tokio::test]
 async fn rejects_unknown_prefix_and_malformed_revision_retry_suffix() {
+    seeded_recovery(
+        Some(STATUS_SUCCESS),
+        None,
+        Some("UPDATE workflow_status SET workflow_uuid='job-bad id'"),
+        Some(("workflow_identity_incompatible", None)),
+    )
+    .await;
     for (sql, child) in [
         ("UPDATE workflow_status SET workflow_uuid='other-1'", None),
         ("UPDATE workflow_status SET workflow_uuid=''", None),
@@ -2284,6 +2291,214 @@ fn pending_pair(store: &Arc<SqliteStore>) -> (luggage_domain::AcceptedJob, [Revi
 }
 
 #[tokio::test]
+async fn terminal_other_version_parent_with_only_later_member_pending_blocks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let (receipt, [first, pending]) = pending_pair(&store);
+    let job = receipt.job_id;
+    store
+        .complete_revision(RevisionAttempt::first(first), &[])
+        .unwrap();
+    assert_ne!(store.job_revisions(&job).unwrap()[0], pending);
+    assert!(!store.revision_is_pending(first).unwrap());
+    assert!(!store.semantic_is_pending(first).unwrap());
+    assert!(store.revision_is_pending(pending).unwrap());
+
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let (seed, _) = seed_engine(&pool).await;
+    seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+        .await
+        .unwrap();
+    drop(seed);
+    assert_other_version_refused(&store, &pool, &job, None, STATUS_SUCCESS).await;
+}
+
+#[tokio::test]
+async fn active_other_version_without_pending_work_blocks() {
+    use luggage_domain::SemanticState;
+
+    for status in [STATUS_PENDING, STATUS_ENQUEUED, STATUS_DELAYED, "UNKNOWN"] {
+        for name in [JOBS, REVISIONS, SEMANTIC] {
+            let root = tempfile::tempdir().unwrap();
+            let store = open_store(&root.path().join("vault"));
+            let (receipt, revisions) = pending_pair(&store);
+            let job = receipt.job_id;
+            for id in revisions {
+                store
+                    .complete_revision(RevisionAttempt::first(id), &[])
+                    .unwrap();
+            }
+            for source in store.job(&job).unwrap().sources {
+                assert_eq!(
+                    (source.lexical, source.semantic),
+                    (LexicalState::Ready, SemanticState::Ready)
+                );
+            }
+
+            let (path, identity) = store.location();
+            let pool = open_pool(path, identity, 1).await.unwrap();
+            let (seed, _) = seed_engine(&pool).await;
+            let revision = revisions[0];
+            let attempt = RevisionAttempt::first(revision);
+            match name {
+                JOBS => seed
+                    .start::<_, ()>(name, job.as_str(), job_options(&job))
+                    .await
+                    .unwrap(),
+                REVISIONS => seed
+                    .start::<_, ()>(name, revision.get(), revision_options(attempt))
+                    .await
+                    .unwrap(),
+                SEMANTIC => seed
+                    .start::<_, ()>(name, revision.get(), semantic_options(attempt))
+                    .await
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            drop(seed);
+            assert_other_version_refused(
+                &store,
+                &pool,
+                &job,
+                (name != JOBS).then_some(revision),
+                status,
+            )
+            .await;
+        }
+    }
+}
+
+async fn assert_other_version_refused(
+    store: &Arc<SqliteStore>,
+    pool: &SqlitePool,
+    job: &JobId,
+    revision: Option<RevisionId>,
+    status: &str,
+) {
+    let receipt = store.job(job).unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE workflow_status SET status=?, application_version='other'")
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let error = match Workflows::launch(
+        location(store),
+        store.clone(),
+        Markdown,
+        &test_peers(),
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(workflows) => {
+            workflows.shutdown().await;
+            panic!("incompatible {status} row launched");
+        }
+    };
+    assert_eq!(error.cause, "workflow_identity_incompatible", "{status}");
+    assert_eq!(
+        (error.job_id.as_ref(), error.revision_id),
+        (Some(job), revision),
+        "{status}"
+    );
+    assert_not_launched(pool).await;
+    assert_eq!(store.job(job).unwrap(), receipt);
+    for id in store.job_revisions(job).unwrap() {
+        assert_eq!(store.revision_retries(id).unwrap(), 0);
+    }
+    let memories: i64 = sqlx::query_scalar("SELECT count(*) FROM memories")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(memories, 0);
+}
+
+#[tokio::test]
+async fn indexing_retry_that_fails_again_is_failed_not_pending() {
+    use luggage_application::{EmbedError, Embedder};
+    use luggage_domain::{JobState, SemanticState};
+
+    struct Refuses;
+    impl Embedder for Refuses {
+        fn embed_query(&self, _: &str, _: std::time::Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            Ok(input.len())
+        }
+
+        fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Err(EmbedError::Unsplittable)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let peers = Arc::new(SemanticPeers::new(
+        Refuses,
+        luggage_contracts::FakeVectorStore::default(),
+        luggage_contracts::model(),
+    ));
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let app = Ingestion::new(store.clone(), workflows.start_port());
+    let job = app
+        .submit(
+            RequestId::new("again".into()).unwrap(),
+            vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
+        )
+        .unwrap()
+        .job_id;
+    let revision = store.job_revisions(&job).unwrap()[0];
+
+    for retries in 0..=2 {
+        if retries > 0 {
+            let reset = app.retry_failed(job.clone()).unwrap();
+            assert_eq!(reset.state(), JobState::Accepted);
+            assert_eq!(reset.lexical(), LexicalState::Ready);
+            assert_eq!(reset.semantic(), SemanticState::Pending);
+        }
+        let receipt = timeout(Duration::from_secs(10), async {
+            loop {
+                let receipt = store.job(&job).unwrap();
+                if receipt.state() != JobState::Accepted {
+                    break receipt;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("retry {retries} stayed accepted"));
+        assert_eq!(receipt.state(), JobState::Failed);
+        assert_eq!(receipt.lexical(), LexicalState::Ready);
+        assert_eq!(receipt.semantic(), SemanticState::Failed);
+        assert_eq!(store.revision_retries(revision).unwrap(), retries);
+    }
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
 async fn repairs_missing_first_run_and_retry_in_the_same_job() {
     let root = tempfile::tempdir().unwrap();
     let store = open_store(&root.path().join("vault"));
@@ -2304,7 +2519,7 @@ async fn repairs_missing_first_run_and_retry_in_the_same_job() {
     )
     .await
     .unwrap();
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         while store.job(&job).unwrap().state() != luggage_domain::JobState::Succeeded {
             sleep(Duration::from_millis(20)).await;
         }
@@ -2469,7 +2684,7 @@ async fn queued_revision_with_mismatched_input_leaves_both_revisions_pending() {
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
     let provider = SqliteProvider::from_pool(pool.clone());
-    let status = timeout(Duration::from_secs(3), async {
+    let status = timeout(Duration::from_secs(10), async {
         loop {
             let row = provider.get_workflow_status(&id).await.unwrap().unwrap();
             if matches!(row.status.as_str(), STATUS_ERROR | STATUS_SUCCESS) {

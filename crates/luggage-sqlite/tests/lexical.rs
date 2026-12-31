@@ -190,6 +190,32 @@ fn pending_revision_without_original_is_corrupt() {
 }
 
 #[test]
+fn invalid_stored_job_id_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (_, revision) = submit_revision(&store, "valid", 1);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         UPDATE jobs SET id='bad id';
+         UPDATE job_revisions SET job_id='bad id';",
+    )
+    .unwrap();
+
+    let error = DomainError::from(store.revision_job(revision).unwrap_err());
+    assert_eq!(
+        (error.operation, error.cause),
+        ("extract", "storage_corrupt")
+    );
+}
+
+#[test]
 fn duplicate_memory_position_in_one_revision_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
