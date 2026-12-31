@@ -1246,6 +1246,7 @@ async fn seeded_recovery_at(
             .run(RevisionAttempt::first(revision))
             .unwrap();
     }
+    let receipt_before = store.job(&job).unwrap();
     let prelaunch_refusal = matches!(
         reject,
         Some(
@@ -1394,6 +1395,13 @@ async fn seeded_recovery_at(
                 "engine registered its version before refusing startup"
             );
             assert_workflow_rows_unchanged(&pool, "").await;
+            assert_eq!(store.job(&job).unwrap(), receipt_before);
+            assert_eq!(store.revision_retries(revision).unwrap(), 0);
+            let memories: i64 = sqlx::query_scalar("SELECT count(*) FROM memories")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(memories, i64::from(indexing_only));
             pool.close().await;
         }
         return;
@@ -2077,6 +2085,22 @@ async fn rejects_incompatible_workflow_name_or_version() {
         )
         .await;
     }
+    for (status, sql) in [
+        (STATUS_ENQUEUED, "UPDATE workflow_status SET name='other'"),
+        (STATUS_SUCCESS, "UPDATE workflow_status SET name='other'"),
+        (
+            STATUS_ENQUEUED,
+            "UPDATE workflow_status SET name='other', workflow_uuid='semantic-1'",
+        ),
+    ] {
+        seeded_recovery(
+            None,
+            Some(status),
+            Some(sql),
+            Some(("workflow_identity_incompatible", Some(true), None)),
+        )
+        .await;
+    }
     seeded_recovery(
         Some(STATUS_SUCCESS),
         None,
@@ -2099,8 +2123,13 @@ async fn rejects_incompatible_workflow_name_or_version() {
 }
 
 #[tokio::test]
-async fn rejects_parked_incompatible_workflows_with_pending_work() {
-    for status in [STATUS_CANCELLED, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED] {
+async fn rejects_terminal_incompatible_workflows_with_pending_work() {
+    for status in [
+        STATUS_SUCCESS,
+        STATUS_ERROR,
+        STATUS_CANCELLED,
+        STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED,
+    ] {
         for (indexing_only, sql) in [
             (
                 false,
@@ -2140,40 +2169,42 @@ async fn rejects_parked_incompatible_workflows_with_pending_work() {
 }
 
 #[tokio::test]
-async fn attributes_parked_workflow_read_failures_before_launch() {
+async fn attributes_terminal_workflow_read_failures_before_launch() {
     use ParkedRead::{JobRevisions, RevisionIsPending, RevisionRetries, SemanticIsPending};
 
-    let parked = Some(STATUS_CANCELLED);
-    for (row, read, operation, has_job, has_revision) in [
-        (REVISIONS, RevisionRetries, "extract", false, true),
-        (REVISIONS, RevisionIsPending, "extract", false, true),
-        (REVISIONS, SemanticIsPending, "semantic", false, true),
-        (SEMANTIC, SemanticIsPending, "semantic", false, true),
-        (JOBS, JobRevisions, "extract", true, false),
-        (JOBS, RevisionRetries, "extract", true, true),
-        (JOBS, RevisionIsPending, "extract", true, true),
-        (JOBS, SemanticIsPending, "semantic", true, true),
-    ] {
-        let sql = if row == SEMANTIC {
-            "UPDATE workflow_status SET application_version='other', name='semantic',
+    for status in [STATUS_SUCCESS, STATUS_ERROR, STATUS_CANCELLED] {
+        let parked = Some(status);
+        for (row, read, operation, has_job, has_revision) in [
+            (REVISIONS, RevisionRetries, "extract", false, true),
+            (REVISIONS, RevisionIsPending, "extract", false, true),
+            (REVISIONS, SemanticIsPending, "semantic", false, true),
+            (SEMANTIC, SemanticIsPending, "semantic", false, true),
+            (JOBS, JobRevisions, "extract", true, false),
+            (JOBS, RevisionRetries, "extract", true, true),
+            (JOBS, RevisionIsPending, "extract", true, true),
+            (JOBS, SemanticIsPending, "semantic", true, true),
+        ] {
+            let sql = if row == SEMANTIC {
+                "UPDATE workflow_status SET application_version='other', name='semantic',
                 workflow_uuid=replace(workflow_uuid, 'revision-', 'semantic-')"
-        } else {
-            "UPDATE workflow_status SET application_version='other'"
-        };
-        let indexing_only = matches!(read, SemanticIsPending);
-        seeded_recovery_at(
-            if row == JOBS { parked } else { None },
-            if row == JOBS { None } else { parked },
-            Some(sql),
-            Some(StartupRefusal::ParkedRead {
-                read,
-                operation,
-                has_job,
-                has_revision,
-            }),
-            indexing_only,
-        )
-        .await;
+            } else {
+                "UPDATE workflow_status SET application_version='other'"
+            };
+            let indexing_only = matches!(read, SemanticIsPending);
+            seeded_recovery_at(
+                if row == JOBS { parked } else { None },
+                if row == JOBS { None } else { parked },
+                Some(sql),
+                Some(StartupRefusal::ParkedRead {
+                    read,
+                    operation,
+                    has_job,
+                    has_revision,
+                }),
+                indexing_only,
+            )
+            .await;
+        }
     }
 }
 
@@ -2183,6 +2214,22 @@ async fn rejects_unknown_prefix_and_malformed_revision_retry_suffix() {
         ("UPDATE workflow_status SET workflow_uuid='other-1'", None),
         ("UPDATE workflow_status SET workflow_uuid=''", None),
         ("UPDATE workflow_status SET workflow_uuid=NULL", None),
+        (
+            "UPDATE workflow_status SET workflow_uuid='revision-01'",
+            None,
+        ),
+        (
+            "UPDATE workflow_status SET workflow_uuid='revision-+1'",
+            None,
+        ),
+        (
+            "UPDATE workflow_status SET workflow_uuid='revision-1-retry-0'",
+            Some(true),
+        ),
+        (
+            "UPDATE workflow_status SET workflow_uuid='revision-1-retry-01'",
+            Some(true),
+        ),
         (
             "UPDATE workflow_status SET workflow_uuid=workflow_uuid || '-retry-no'",
             Some(true),
@@ -2196,6 +2243,226 @@ async fn rejects_unknown_prefix_and_malformed_revision_retry_suffix() {
         )
         .await;
     }
+}
+
+fn pending_pair(store: &Arc<SqliteStore>) -> (luggage_domain::AcceptedJob, [RevisionId; 2]) {
+    let receipt = Ingestion::new(store.clone(), NoWorkflowStart)
+        .submit(
+            RequestId::new("two-attempts".into()).unwrap(),
+            ["first", "second"]
+                .map(|key| (SourceKey::new(key.into()).unwrap(), b"needle".to_vec()))
+                .into(),
+        )
+        .unwrap();
+    let revisions = store
+        .job_revisions(&receipt.job_id)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    (receipt, revisions)
+}
+
+#[tokio::test]
+async fn repairs_missing_first_run_and_retry_in_the_same_job() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let (receipt, [first, retry]) = pending_pair(&store);
+    let job = receipt.job_id;
+    store.fail_revision(RevisionAttempt::first(retry)).unwrap();
+    store.retry_failed(&job).unwrap();
+    assert_eq!(store.revision_retries(first).unwrap(), 0);
+    assert_eq!(store.revision_retries(retry).unwrap(), 1);
+    let peers = test_peers();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while store.job(&job).unwrap().state() != luggage_domain::JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first run and retry did not both finish");
+    workflows.shutdown().await;
+}
+
+async fn assert_not_launched(pool: &SqlitePool) {
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM application_versions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        versions, 0,
+        "engine registered a version before refusing startup"
+    );
+    assert_workflow_rows_unchanged(pool, "").await;
+}
+
+#[tokio::test]
+async fn identity_queries_refuse_before_launch_on_schema_damage() {
+    // Missing workflow_uuid breaks the NULL probe; missing name breaks only the page query.
+    for column in ["workflow_uuid", "name"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open_store(&root.path().join("vault"));
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        let (seed, _) = seed_engine(&pool).await;
+        let job = JobId::new("never-run".into()).unwrap();
+        seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+            .await
+            .unwrap();
+        drop(seed);
+        sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE workflow_status RENAME COLUMN {column} TO damaged"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &test_peers(),
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .err()
+        .expect("launched with damaged workflow history");
+        assert_eq!(error.cause, "workflow_reconciliation_failed", "{column}");
+        assert_eq!(error.operation, "serve");
+        assert_eq!(error.diagnostic_code, Some(1));
+        assert_eq!((error.job_id, error.revision_id), (None, None));
+        assert_not_launched(&pool).await;
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn corrupt_retry_count_refuses_with_vault_attribution() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let (receipt, [revision, _]) = pending_pair(&store);
+    let job = receipt.job_id;
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let invalid = "UPDATE revisions SET retries=-1 WHERE id=1";
+    assert_eq!(
+        sqlx::query(invalid)
+            .execute(&pool)
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("275"), // SQLITE_CONSTRAINT_CHECK
+    );
+    let mut db = pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query(invalid).execute(&mut *db).await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    drop(db);
+    let error = DomainError::from(store.revision_retries(revision).unwrap_err());
+    assert_eq!(error.cause, "storage_corrupt");
+
+    let (seed, _) = seed_engine(&pool).await;
+    seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_status SET status='SUCCESS', application_version='other'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(seed);
+    let error = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &test_peers(),
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .err()
+    .expect("corrupt retry count admitted");
+    assert_eq!(
+        (error.cause, error.operation),
+        ("storage_corrupt", "extract")
+    );
+    assert_eq!(
+        (error.job_id, error.revision_id),
+        (Some(job), Some(revision))
+    );
+    assert_not_launched(&pool).await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn queued_revision_with_mismatched_input_leaves_both_revisions_pending() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let peers = test_peers();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    // Submit after reconciliation so only this inconsistent run can act.
+    let (receipt, [first, second]) = pending_pair(&store);
+    let options = revision_options(RevisionAttempt::first(first));
+    let id = options.workflow_id.clone().unwrap();
+    workflows
+        .start
+        .0
+        .engine
+        .start::<_, ()>(REVISIONS, second.get(), options)
+        .await
+        .unwrap();
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let provider = SqliteProvider::from_pool(pool.clone());
+    let status = timeout(Duration::from_secs(3), async {
+        loop {
+            let row = provider.get_workflow_status(&id).await.unwrap().unwrap();
+            if matches!(row.status.as_str(), STATUS_ERROR | STATUS_SUCCESS) {
+                break row.status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.job(&receipt.job_id).unwrap(), receipt);
+    assert_eq!(status, STATUS_ERROR);
+    workflows.shutdown().await;
+    pool.close().await;
 }
 
 #[tokio::test]

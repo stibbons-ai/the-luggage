@@ -87,6 +87,20 @@ pub fn retry_contract(
             .job_id
     };
     let job = submit("retry-job", &["extraction", "indexing", "pending", "ready"]);
+    let missing = RevisionId::new(i64::MAX).unwrap();
+    let attempt = RevisionAttempt::first(missing);
+    let failures: [luggage_domain::DomainError; 7] = [
+        store.revision_retries(missing).unwrap_err().into(),
+        store.revision_is_pending(missing).unwrap_err().into(),
+        store.pending_original(attempt).unwrap_err().into(),
+        store.complete_revision(attempt, &[]).unwrap_err().into(),
+        store.fail_revision(attempt).unwrap_err().into(),
+        store.mark_semantic_ready(attempt).unwrap_err().into(),
+        store.mark_semantic_failed(attempt).unwrap_err().into(),
+    ];
+    for failure in failures {
+        assert_eq!(failure.cause, "storage_corrupt");
+    }
     let ids = store.job_revisions(&job).unwrap();
     let [extraction, indexing, _, ready] = ids[..] else {
         panic!("four revisions")
