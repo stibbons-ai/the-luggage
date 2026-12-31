@@ -61,6 +61,65 @@ struct Message<'a> {
     synthetic: Option<&'a RawValue>,
 }
 
+// Parse extraction-only metadata separately so malformed metadata cannot affect recognition.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Attachment<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    command_mode: Option<&'a RawValue>,
+    #[serde(borrow)]
+    origin: Option<&'a RawValue>,
+    #[serde(borrow)]
+    prompt: Option<&'a RawValue>,
+    #[serde(borrow)]
+    is_meta: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Origin<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+}
+
+fn has_origin(origin: Option<&RawValue>, kind: &str) -> bool {
+    origin
+        .and_then(|value| object::<Origin<'_>>(value.get()))
+        .is_some_and(|origin| origin.kind == kind)
+}
+
+fn task_notification(line: &str) -> bool {
+    #[derive(Deserialize)]
+    struct UserOrigin<'a> {
+        #[serde(borrow)]
+        origin: Option<&'a RawValue>,
+    }
+    has_origin(
+        object::<UserOrigin<'_>>(line).and_then(|record| record.origin),
+        "task-notification",
+    )
+}
+
+fn queued_prompt(line: &str) -> Option<&RawValue> {
+    #[derive(Deserialize)]
+    struct QueuedRecord<'a> {
+        #[serde(borrow)]
+        attachment: Option<&'a RawValue>,
+    }
+    let record: QueuedRecord<'_> = object(line)?;
+    let attachment: Attachment<'_> = object(record.attachment?.get())?;
+    if attachment.kind.and_then(string).as_deref() == Some("queued_command")
+        && attachment.command_mode.and_then(string).as_deref() == Some("prompt")
+        && has_origin(attachment.origin, "human")
+        && !enabled(attachment.is_meta)
+    {
+        attachment.prompt
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct Block<'a> {
     #[serde(rename = "type", borrow)]
@@ -222,7 +281,7 @@ impl<'de, F: FnMut(&'de RawValue) -> Option<()>> Visitor<'de> for TextBlocks<F> 
     }
 }
 
-fn text<'a>(message: &Message<'a>, extract: bool) -> Option<Option<Cow<'a, str>>> {
+fn text<'a>(content: Option<&'a RawValue>, extract: bool) -> Option<Option<Cow<'a, str>>> {
     let mut combined: Option<Cow<'_, str>> = None;
     let mut append = |value: &'a RawValue| {
         if !value.get().starts_with('"') {
@@ -240,7 +299,7 @@ fn text<'a>(message: &Message<'a>, extract: bool) -> Option<Option<Cow<'a, str>>
         }
         Some(())
     };
-    let content = message.content?;
+    let content = content?;
     match content.get().as_bytes().first()? {
         b'"' => append(content)?,
         b'[' => {
@@ -274,7 +333,7 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
                 return None;
             }
             if let Some(message) = message(&record, Format::Omp)? {
-                text(&message, false)?;
+                text(message.content, false)?;
             }
         }
         return Some(RecognizedSession { key, head_len });
@@ -306,7 +365,7 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
             {
                 return None;
             }
-            text(&message, false)?;
+            text(message.content, false)?;
         }
     }
     let session = session.filter(|id| !id.contains(':'))?;
@@ -340,28 +399,35 @@ impl MemoryExtractor for Session {
             .split_terminator('\n')
             .filter_map(|line| {
                 let record: Record<'_> = object(line).expect("recognized session record");
-                let message = message(&record, format).expect("recognized message shape")?;
-                if [
-                    record.is_meta,
-                    record.is_compact_summary,
-                    record.synthetic,
-                    message.is_meta,
-                    message.is_compact_summary,
-                    message.synthetic,
-                ]
-                .into_iter()
-                .any(enabled)
-                    || matches!(format, Format::Claude)
-                        && message.model.and_then(string).as_deref() == Some("<synthetic>")
+                if [record.is_meta, record.is_compact_summary, record.synthetic]
+                    .into_iter()
+                    .any(enabled)
                 {
                     return None;
                 }
-                text(&message, true)
-                    .expect("recognized message content")
-                    .map(|text| Memory {
-                        text,
-                        heading: None,
-                    })
+                let text = if matches!(format, Format::Claude) && record.kind == "attachment" {
+                    text(queued_prompt(line), true)?
+                } else {
+                    let message = message(&record, format).expect("recognized message shape")?;
+                    if [
+                        message.is_meta,
+                        message.is_compact_summary,
+                        message.synthetic,
+                    ]
+                    .into_iter()
+                    .any(enabled)
+                        || matches!(format, Format::Claude)
+                            && (message.model.and_then(string).as_deref() == Some("<synthetic>")
+                                || record.kind == "user" && task_notification(line))
+                    {
+                        return None;
+                    }
+                    text(message.content, true).expect("recognized message content")
+                }?;
+                Some(Memory {
+                    text,
+                    heading: None,
+                })
             })
             .collect()
     }

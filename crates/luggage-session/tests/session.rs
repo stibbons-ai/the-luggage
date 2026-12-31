@@ -62,6 +62,108 @@ fn recognizes_claude_identity_from_first_message_and_indexes_only_text() {
 }
 
 #[test]
+fn extracts_only_well_formed_human_queued_prompts_in_order() {
+    let user = "{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
+    let assistant = "{\"type\":\"assistant\",\"sessionId\":\"p\",\"message\":{\"role\":\"assistant\",\"content\":\"last\"}}\n";
+    let attachment = |body: &str, flags: &str| {
+        format!("{{\"type\":\"attachment\",\"sessionId\":\"p\",\"attachment\":{body}{flags}}}\n")
+    };
+    let queued = |prompt: &str| {
+        format!(
+            r#"{{"type":"queued_command","commandMode":"prompt","origin":{{"kind":"human"}},"prompt":{prompt}}}"#
+        )
+    };
+    let mut source = attachment(
+        &queued(r#""typed while working""#),
+        r#","isSidechain":true,"agentId":"a""#,
+    );
+    assert_eq!(
+        Session.recognize(&source),
+        Err(SessionRecognitionError::UnsupportedFormat)
+    );
+    source.push_str(user);
+    source.push_str(&attachment(&queued(r#""queued string""#), ""));
+    source.push_str(&attachment(
+        &queued(r#"[{"type":"text","text":"block \ud800"},{"type":"tool_result","content":"ignored"},{"type":"text","text":"text"}]"#),
+        "",
+    ));
+
+    let hidden = queued(r#""not a memory""#);
+    for origin in ["peer", "task-notification", "unclassified"] {
+        source.push_str(&attachment(&hidden.replace("human", origin), ""));
+    }
+    for body in [
+        hidden.replace(r#""origin":{"kind":"human"},"#, ""),
+        hidden.replace(r#""origin":{"kind":"human"}"#, r#""origin":"human""#),
+        hidden.replace(r#""kind":"human""#, r#""kind":7"#),
+        hidden.replace(r#""commandMode":"prompt","#, ""),
+        hidden.replace(r#""commandMode":"prompt""#, r#""commandMode":7"#),
+        hidden.replace(r#""commandMode":"prompt""#, r#""commandMode":"command""#),
+        hidden.replace(r#""type":"queued_command","#, ""),
+        hidden.replace(r#""type":"queued_command""#, r#""type":7"#),
+        hidden.replace(r#""type":"queued_command""#, r#""type":"other""#),
+        hidden.replace(r#","prompt":"not a memory""#, ""),
+        hidden.replacen('{', r#"{"isMeta":true,"#, 1),
+        queued("7"),
+        queued(r#"[{"type":"text"}]"#),
+        queued(r#"[{"type":"text","text":7}]"#),
+        queued(r#""  \t""#),
+        "null".into(),
+        "7".into(),
+        "[]".into(),
+        "{}".into(),
+    ] {
+        source.push_str(&attachment(&body, ""));
+    }
+    source.push_str("{\"type\":\"attachment\",\"sessionId\":\"p\"}\n");
+    source.push_str(&attachment(&hidden, r#","attachment":null"#));
+    for flag in ["isMeta", "isCompactSummary", "synthetic"] {
+        source.push_str(&attachment(&hidden, &format!(",\"{flag}\":true")));
+    }
+    source.push_str(assistant);
+
+    let recognized = Session.recognize(&source).unwrap();
+    assert_eq!(recognized.key.as_str(), "claude-code:p");
+    let memories = Session.extract(&source, SourceType::Session, &recognized.key);
+    assert_eq!(
+        memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+        [
+            "typed while working",
+            "first",
+            "queued string",
+            "block �\n\ntext",
+            "last"
+        ]
+    );
+    source.push_str(&attachment(&hidden, "").replace(r#""sessionId":"p""#, r#""sessionId":"q""#));
+    assert_eq!(
+        Session.recognize(&source),
+        Err(SessionRecognitionError::UnsupportedFormat)
+    );
+}
+
+#[test]
+fn skips_claude_user_task_notifications_but_keeps_other_origins() {
+    for (origin, expected) in [
+        (r#","origin":{"kind":"task-notification"}"#, &[][..]),
+        (r#","origin":{"kind":"human"}"#, &["prompt"][..]),
+        ("", &["prompt"][..]),
+        (r#","origin":"task-notification""#, &["prompt"][..]),
+    ] {
+        let source = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{{\"role\":\"user\",\"content\":\"prompt\"}}{origin}}}\n"
+        );
+        let recognized = Session.recognize(&source).unwrap();
+        let memories = Session.extract(&source, SourceType::Session, &recognized.key);
+        assert_eq!(
+            memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+            expected,
+            "{origin}"
+        );
+    }
+}
+
+#[test]
 fn ignored_property_names_and_tool_data_can_have_lone_surrogates() {
     let source = concat!(
         r#"{"type":"session","version":3,"id":"a","\ud800":{}}"#,
