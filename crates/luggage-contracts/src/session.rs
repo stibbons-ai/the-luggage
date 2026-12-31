@@ -95,7 +95,8 @@ pub fn session_search_contract(
     let (a, first) = submit("scope-first", 1, b"a\n");
     let (b, second) = submit("scope-second", 2, b"a\nb\n");
     let (c, third) = submit("scope-third", 3, b"a\nb\nc\n");
-    let [a, b, c] = [&a.sources[0], &b.sources[0], &c.sources[0]].map(|source| source.hash);
+    let (d, fourth) = submit("scope-fourth", 4, b"a\nb\nc\nd\n");
+    let [a, b, c, d] = [a, b, c, d].map(|receipt| receipt.sources[0].hash);
     let complete = |attempt, text: &'static str| {
         store
             .complete_revision(
@@ -107,13 +108,34 @@ pub fn session_search_contract(
             )
             .unwrap()
     };
-    complete(first, "needle first");
-    complete(third, "needle third");
+    let markdown_job = JobId::new("scope-markdown".into()).unwrap();
+    let markdown = store
+        .submit(
+            &RequestId::new("scope-markdown".into()).unwrap(),
+            &markdown_job,
+            &[PreparedSource {
+                key: SourceKey::new("scope-note".into()).unwrap(),
+                hash: ContentHash::new([5; 32]),
+                content: b"needle note".to_vec(),
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
+            }],
+        )
+        .unwrap()
+        .sources[0]
+        .hash;
+    complete(
+        RevisionAttempt::first(store.job_revisions(&markdown_job).unwrap()[0]),
+        "needle note",
+    );
+    complete(second, "needle second");
+    complete(fourth, "needle fourth");
     let filters =
         SearchFilters::new(Some(key.clone()), Some(SourceType::Session), None, None).unwrap();
     let deadline = || Instant::now() + Duration::from_secs(2);
     let query = SearchQuery::new("needle".into()).unwrap();
-    let chunks = [(a, 1), (b, 2), (c, 3)].map(|(hash, id)| VectorMatch {
+    let chunks = [(a, 1), (b, 2), (c, 3), (d, 4)].map(|(hash, id)| VectorMatch {
         id: PointId::parse(&format!("00000000-0000-4000-8000-00000000000{id}")).unwrap(),
         payload: Some(PointPayload {
             key: key.clone(),
@@ -129,18 +151,65 @@ pub fn session_search_contract(
             .unwrap()
             .len()
     };
-    assert_eq!(count(), 1);
-    assert_eq!(store.semantic_scope(&filters, deadline()).unwrap(), [a]);
-    let hidden = store.resolve_chunks(&chunks, &filters, deadline()).unwrap();
-    assert!(hidden[0].is_some());
-    assert_eq!(hidden[1..], [None, None]);
+    let only_markdown_is_visible = || {
+        for filters in [
+            SearchFilters::default(),
+            SearchFilters::new(None, Some(SourceType::Markdown), None, None).unwrap(),
+        ] {
+            let candidates = store
+                .lexical_candidates(&query, &filters, deadline())
+                .unwrap();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(
+                store.semantic_scope(&filters, deadline()).unwrap(),
+                [markdown]
+            );
+            assert_eq!(
+                store.resolve_chunks(&chunks, &filters, deadline()).unwrap(),
+                [None; 4]
+            );
+            let hits = store
+                .search_hits(
+                    &query,
+                    &filters,
+                    &[RankedMemory {
+                        id: candidates[0],
+                        lexical: true,
+                        semantic_start: None,
+                    }],
+                    SearchLimit::default(),
+                    deadline(),
+                )
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.hash).collect::<Vec<_>>(),
+                [markdown]
+            );
+        }
+    };
+    only_markdown_is_visible();
+    store.fail_revision(first).unwrap();
+    only_markdown_is_visible();
+    let (_, attempts) = store
+        .retry_failed(&JobId::new("scope-first".into()).unwrap())
+        .unwrap();
+    let [retry]: [_; 1] = attempts.try_into().unwrap();
+    complete(retry, "needle first");
 
-    complete(second, "needle second");
+    assert_eq!(count(), 2);
+    let mut scoped = store.semantic_scope(&filters, deadline()).unwrap();
+    scoped.sort_by_key(|hash| *hash.as_bytes());
+    assert_eq!(scoped, [a, b]);
+    let hidden = store.resolve_chunks(&chunks, &filters, deadline()).unwrap();
+    assert!(hidden[..2].iter().all(Option::is_some));
+    assert_eq!(hidden[2..], [None, None]);
+
+    complete(third, "needle third");
     submit("scope-stale", 1, b"a\n");
     let mut scoped = store.semantic_scope(&filters, deadline()).unwrap();
     scoped.sort_by_key(|hash| *hash.as_bytes());
-    assert_eq!(scoped, [a, b, c]);
-    assert_eq!(count(), 3);
+    assert_eq!(scoped, [a, b, c, d]);
+    assert_eq!(count(), 4);
     let ranked = store
         .resolve_chunks(&chunks, &filters, deadline())
         .unwrap()
@@ -167,7 +236,8 @@ pub fn session_search_contract(
         [
             (a, 0, "needle first"),
             (b, 0, "needle second"),
-            (c, 0, "needle third")
+            (c, 0, "needle third"),
+            (d, 0, "needle fourth")
         ]
     );
 }
@@ -276,6 +346,28 @@ pub fn session_readiness_contract(store: &(impl IngestionStore + ExtractionStore
             LexicalState::Ready,
             SemanticState::Ready,
             JobState::Succeeded
+        )
+    );
+
+    let (older, fourth) = submit("fourth", 4, b"a\nb\nc\nd\n");
+    let (newer, fifth) = submit("fifth", 5, b"a\nb\nc\nd\ne\n");
+    store.fail_revision(fourth).unwrap();
+    store.fail_revision(fifth).unwrap();
+    let (_, attempts) = store.retry_failed(&older).unwrap();
+    let retry = RevisionAttempt {
+        id: fourth.id,
+        retries: 1,
+    };
+    assert_eq!(attempts, [retry]);
+    complete(retry, "fourth");
+    store.mark_semantic_ready(retry).unwrap();
+    assert_eq!(states(&older).2, JobState::Succeeded);
+    assert_eq!(
+        states(&newer),
+        (
+            LexicalState::Failed,
+            SemanticState::Failed,
+            JobState::Failed
         )
     );
 }

@@ -7,7 +7,7 @@ use luggage_domain::{Memory, SourceKey, SourceType};
 use serde::{
     Deserialize, Deserializer,
     de::{
-        DeserializeSeed, MapAccess, Visitor,
+        DeserializeSeed, MapAccess, SeqAccess, Visitor,
         value::{BorrowedStrDeserializer, MapAccessDeserializer, StringDeserializer},
     },
 };
@@ -195,6 +195,33 @@ fn decoded_text(value: &RawValue) -> Cow<'_, str> {
     )
 }
 
+struct TextBlocks<F>(F);
+
+impl<'de, F: FnMut(&'de RawValue) -> Option<()>> Visitor<'de> for TextBlocks<F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of content blocks")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(item) = seq.next_element::<&RawValue>()? {
+            if !item.get().starts_with('{') {
+                continue;
+            }
+            let block = object::<Block<'_>>(item.get())
+                .ok_or_else(|| serde::de::Error::custom("invalid content block"))?;
+            if block.kind.as_deref() == Some("text") {
+                block
+                    .text
+                    .and_then(&mut self.0)
+                    .ok_or_else(|| serde::de::Error::custom("invalid text block"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn text<'a>(message: &Message<'a>, extract: bool) -> Option<Option<Cow<'a, str>>> {
     let mut combined: Option<Cow<'_, str>> = None;
     let mut append = |value: &'a RawValue| {
@@ -217,13 +244,9 @@ fn text<'a>(message: &Message<'a>, extract: bool) -> Option<Option<Cow<'a, str>>
     match content.get().as_bytes().first()? {
         b'"' => append(content)?,
         b'[' => {
-            for item in serde_json::from_str::<Vec<&RawValue>>(content.get()).ok()? {
-                if let Some(block) = object::<Block<'_>>(item.get())
-                    && block.kind.as_deref() == Some("text")
-                {
-                    append(block.text?)?;
-                }
-            }
+            let mut parser = serde_json::Deserializer::from_str(content.get());
+            parser.deserialize_seq(TextBlocks(append)).ok()?;
+            parser.end().ok()?;
         }
         _ => return None,
     }
@@ -286,7 +309,7 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
             text(&message, false)?;
         }
     }
-    let session = session?;
+    let session = session.filter(|id| !id.contains(':'))?;
     let key = match first_message? {
         Some(agent) => format!("claude-code:{session}:{agent}"),
         None => format!("claude-code:{session}"),

@@ -9,6 +9,7 @@ fn growing_sessions_reuse_points_and_search_both_parts() {
     let points = Arc::new(Points::default());
     let _qdrant = qdrant(index, points.clone());
     let server = fixture.start();
+    let cli = crate::search_cases::Cli::new(&fixture, &server);
     let ingest = |request, source| {
         let reply = server.tool(
             "luggage_ingest",
@@ -60,6 +61,14 @@ fn growing_sessions_reuse_points_and_search_both_parts() {
         let second = submit("grown", &next);
         assert_eq!(points.upserts.load(Relaxed), writes + 1);
         let grown = points.saved.lock().unwrap().clone();
+        {
+            let puts = points.put_ids.lock().unwrap();
+            let [id] = puts[writes].as_slice() else {
+                panic!("expected exactly one extension point: {:?}", puts[writes]);
+            };
+            assert!(!saved.contains_key(id));
+            assert!(grown.contains_key(id));
+        }
         assert_eq!(grown.len(), saved.len() + 1);
         assert!(saved.iter().all(|(id, point)| grown.get(id) == Some(point)));
         {
@@ -86,6 +95,12 @@ fn growing_sessions_reuse_points_and_search_both_parts() {
                 .clone()
         };
         assert_eq!(search("unindexedtool", "lexical")["hits"], json!([]));
+        let response = cli.search("needle", &["--mode", "lexical", "--source", key, "--json"]);
+        assert!(response.status.success(), "{response:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.stdout).unwrap()["hits"],
+            search("needle", "lexical")["hits"]
+        );
         for mode in ["lexical", "semantic"] {
             let data = search("needle", mode);
             let hits = data["hits"].as_array().unwrap_or_else(|| panic!("{data}"));

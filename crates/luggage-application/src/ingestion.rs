@@ -48,8 +48,8 @@ pub trait SessionRecognizer {
 /// Schedule durable work without blocking after acceptance or a retry reset.
 pub trait WorkflowStart {
     fn start_job(&self, job: &JobId);
-    /// Start only this revision attempt; `job` is for diagnostic attribution.
-    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt);
+    /// Start these revision attempts in order; `job` is for diagnostic attribution.
+    fn start_retries(&self, job: &JobId, attempts: Vec<RevisionAttempt>);
 }
 
 impl<W: WorkflowStart + ?Sized> WorkflowStart for Box<W> {
@@ -57,8 +57,8 @@ impl<W: WorkflowStart + ?Sized> WorkflowStart for Box<W> {
         (**self).start_job(job);
     }
 
-    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt) {
-        (**self).start_retry(job, attempt);
+    fn start_retries(&self, job: &JobId, attempts: Vec<RevisionAttempt>) {
+        (**self).start_retries(job, attempts);
     }
 }
 
@@ -177,8 +177,8 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
             error.job_id = Some(job_id);
             error
         })?;
-        for retry in reset {
-            self.workflows.start_retry(&receipt.job_id, retry);
+        if !reset.is_empty() {
+            self.workflows.start_retries(&receipt.job_id, reset);
         }
         Ok(receipt)
     }

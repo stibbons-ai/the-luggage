@@ -1413,6 +1413,88 @@ fn ingestion_kill_matrix() {
     }
 }
 
+fn submit_session(server: &Server, request: &str, content: &str) -> String {
+    let reply = server.tool(
+        "luggage_ingest",
+        json!({"request_id":request,"sources":[{"type":"session","content":content}]}),
+    );
+    let receipt = &reply["result"]["structuredContent"];
+    assert_eq!(receipt["state"], "accepted", "{reply}");
+    receipt["job_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn retrying_a_session_extension_repairs_the_failed_earlier_part() {
+    let (vault, server) = Vault::start();
+    let key = "omp:retry-session";
+    let original = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"retry-session\"}\n",
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"needle firstpart\"}}\n",
+    );
+    *vault.peer.refuse_embed.lock().unwrap() = Some("needle firstpart".into());
+    let first = submit_session(&server, "retry-first", original);
+    assert_eq!(super::terminal(&server, &first)["state"], "failed");
+    let next = format!(
+        "{original}{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"content\":\"needle laterpart\"}}}}\n"
+    );
+    let extension = submit_session(&server, "retry-extension", &next);
+    assert_eq!(super::terminal(&server, &extension)["state"], "failed");
+    let before = vault.peer.points_for(key);
+    assert_eq!(before.len(), 1);
+    let writes_before = vault.peer.calls.lock().unwrap().len();
+
+    *vault.peer.refuse_embed.lock().unwrap() = None;
+    let reply = server.tool(
+        "luggage_job",
+        json!({"job_id":extension,"retry_failed":true}),
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["state"], "accepted",
+        "{reply}"
+    );
+    succeeded(&server, &extension);
+    succeeded(&server, &first);
+
+    let after = vault.peer.points_for(key);
+    assert_eq!(after.len(), 2);
+    assert!(
+        before
+            .iter()
+            .all(|(id, point)| after.get(id) == Some(point))
+    );
+    {
+        let calls = vault.peer.calls.lock().unwrap();
+        let puts = calls[writes_before..]
+            .iter()
+            .filter_map(|call| match call {
+                Call::Upsert(ids) => Some(ids.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [[id]] = puts.as_slice() else {
+            panic!("{puts:?}")
+        };
+        assert!(!before.contains_key(id));
+        assert!(after.contains_key(id));
+    }
+    assert_eq!(count(&vault.db, "SELECT count(*) FROM memories"), 2);
+    let reply = server.tool(
+        "luggage_search",
+        json!({"query":"needle","mode":"lexical","source":key}),
+    );
+    let hits = reply["result"]["structuredContent"]["hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    for excerpt in ["needle firstpart", "needle laterpart"] {
+        assert_eq!(
+            hits.iter().filter(|hit| hit["excerpt"] == excerpt).count(),
+            1
+        );
+    }
+    server.stop_and_logs();
+}
+
 #[test]
 fn session_extension_survives_sigkill_after_the_point_was_written() {
     let (vault, mut server) = Vault::start();
@@ -1422,25 +1504,12 @@ fn session_extension_survives_sigkill_after_the_point_was_written() {
     let next =
         json!({"type":"message","message":{"role":"assistant","content":"needle after crash"}});
     let original = format!("{header}\n{first}\n");
-    let submit = |server: &Server, request, content| {
-        let reply = server.tool(
-            "luggage_ingest",
-            json!({
-                "request_id":request,
-                "sources":[{"type":"session","content":content}]
-            }),
-        );
-        reply["result"]["structuredContent"]["job_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{reply}"))
-            .to_owned()
-    };
-    let first_job = submit(&server, "crash-first", original.clone());
+    let first_job = submit_session(&server, "crash-first", &original);
     succeeded(&server, &first_job);
     let prefix = vault.peer.points_for(key);
     assert_eq!(prefix.len(), 1);
     let held = vault.peer.arm(key, LostReply);
-    let extension = submit(&server, "crash-extension", format!("{original}{next}\n"));
+    let extension = submit_session(&server, "crash-extension", &format!("{original}{next}\n"));
     let release = held.recv_timeout(DEADLINE).unwrap();
     let receipt = status(&server, &extension);
     assert_eq!(
@@ -1475,8 +1544,27 @@ fn session_extension_survives_sigkill_after_the_point_was_written() {
     succeeded(&server, &extension);
     assert_eq!(hits(&server), expected);
     assert_eq!(vault.peer.point_count(key), 2);
-    for (id, point) in prefix {
-        assert_eq!(vault.peer.points_for(key).get(&id), Some(&point));
+    let grown = vault.peer.points_for(key);
+    assert!(
+        prefix
+            .iter()
+            .all(|(id, point)| grown.get(id) == Some(point))
+    );
+    {
+        let calls = vault.peer.calls.lock().unwrap();
+        let puts = calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Upsert(ids) => Some(ids.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [[first], [next]] = puts.as_slice() else {
+            panic!("{puts:?}")
+        };
+        assert!(prefix.contains_key(first));
+        assert!(!prefix.contains_key(next));
+        assert!(grown.contains_key(next));
     }
     assert_calls(&vault.peer, key, 2, 3, 2);
     assert_eq!(count(&vault.db, "SELECT count(*) FROM memories"), 2);

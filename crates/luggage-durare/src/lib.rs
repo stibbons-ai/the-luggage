@@ -165,74 +165,100 @@ struct Scheduler {
 
 impl WorkflowStart for Start {
     fn start_job(&self, job: &JobId) {
-        self.schedule(job, None, job_options(job));
+        self.schedule(job, std::iter::once(None));
     }
 
-    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt) {
-        self.schedule(job, Some(attempt.id), revision_options(attempt));
+    fn start_retries(&self, job: &JobId, attempts: Vec<RevisionAttempt>) {
+        if !attempts.is_empty() {
+            self.schedule(job, attempts.into_iter().map(Some));
+        }
     }
 }
 
 impl Start {
-    fn schedule(&self, job: &JobId, revision: Option<RevisionId>, options: WorkflowOptions) {
+    fn schedule(
+        &self,
+        job: &JobId,
+        attempts: impl Iterator<Item = Option<RevisionAttempt>> + Send + 'static,
+    ) {
         let start = self.0.clone();
         let job = job.clone();
         let abandoned = start.abandoned.clone();
         let task = self.0.handle.spawn(async move {
-            let id = options.workflow_id.as_ref().unwrap();
-            if !start.starting.lock().unwrap().insert(id.clone()) {
-                return;
-            }
-            let mut delay = Duration::from_millis(50);
-            let mut seen = BTreeSet::new();
-            loop {
-                let attempt = async {
-                    if let Some(revision) = revision {
-                        start
-                            .engine
-                            .start::<_, ()>(REVISIONS, revision.get(), options.clone())
-                            .await
-                    } else {
-                        start
-                            .engine
-                            .start::<_, ()>(JOBS, job.as_str(), options.clone())
-                            .await
-                    }
-                };
-                let error = tokio::select! {
-                    biased;
-                    _ = start.stop.cancelled() => break,
-                    result = attempt => match result {
-                        Ok(_) => break,
-                        Err(error) => error,
-                    },
-                };
-                let code = sqlite_code(&error);
-                if seen.insert(code) {
-                    let mut failure = DomainError::new(
-                        ErrorCode::StorageFailed,
-                        "schedule",
-                        "workflow_start_failed",
-                        Retryability::Retryable,
-                        EffectStatus::Unknown,
-                    );
-                    failure.job_id = Some(job.clone());
-                    failure.revision_id = revision;
-                    failure.diagnostic_code = code;
-                    (start.log)(&failure);
+            for attempt in attempts {
+                if start.stop.is_cancelled() {
+                    break;
                 }
-                tokio::select! {
-                    _ = start.stop.cancelled() => break,
-                    _ = sleep(delay) => delay = next_delay(delay),
-                }
+                let options = attempt.map_or_else(|| job_options(&job), revision_options);
+                start
+                    .start_one(&job, attempt.map(|attempt| attempt.id), options)
+                    .await;
             }
-            start.starting.lock().unwrap().remove(id);
         });
         self.0.handle.spawn(async move {
             if task.await.is_err_and(|error| error.is_panic()) {
                 abandoned.cancel();
             }
         });
+    }
+}
+
+struct Starting<'a>(&'a Mutex<BTreeSet<String>>, &'a str);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
+    }
+}
+
+impl Scheduler {
+    async fn start_one(&self, job: &JobId, revision: Option<RevisionId>, options: WorkflowOptions) {
+        let id = options.workflow_id.as_ref().unwrap();
+        if !self.starting.lock().unwrap().insert(id.clone()) {
+            return;
+        }
+        let _starting = Starting(&self.starting, id);
+        let mut delay = Duration::from_millis(50);
+        let mut seen = BTreeSet::new();
+        loop {
+            let attempt = async {
+                if let Some(revision) = revision {
+                    self.engine
+                        .start::<_, ()>(REVISIONS, revision.get(), options.clone())
+                        .await
+                } else {
+                    self.engine
+                        .start::<_, ()>(JOBS, job.as_str(), options.clone())
+                        .await
+                }
+            };
+            let error = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => break,
+                result = attempt => match result {
+                    Ok(_) => break,
+                    Err(error) => error,
+                },
+            };
+            let code = sqlite_code(&error);
+            if seen.insert(code) {
+                let mut failure = DomainError::new(
+                    ErrorCode::StorageFailed,
+                    "schedule",
+                    "workflow_start_failed",
+                    Retryability::Retryable,
+                    EffectStatus::Unknown,
+                );
+                failure.job_id = Some(job.clone());
+                failure.revision_id = revision;
+                failure.diagnostic_code = code;
+                (self.log)(&failure);
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => break,
+                _ = sleep(delay) => delay = next_delay(delay),
+            }
+        }
     }
 }
 

@@ -329,6 +329,7 @@ impl IngestionStore for SqliteStore {
             tx.commit()
                 .map_err(|error| failure(error, StoreError::retry_commit))?;
         }
+        reset.sort_unstable_by_key(|attempt| attempt.id.get());
         Ok((receipt, reset))
     }
 }

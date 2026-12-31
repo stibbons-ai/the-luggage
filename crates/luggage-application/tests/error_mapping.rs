@@ -189,7 +189,7 @@ impl luggage_application::WorkflowStart for RejectStart {
         panic!("unaccepted job started");
     }
 
-    fn start_retry(&self, _: &JobId, _: luggage_application::RevisionAttempt) {
+    fn start_retries(&self, _: &JobId, _: Vec<luggage_application::RevisionAttempt>) {
         panic!("unconfirmed retry started");
     }
 }

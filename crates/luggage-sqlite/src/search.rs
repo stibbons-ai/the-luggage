@@ -15,10 +15,12 @@ const FILTERS: &str = "(:source IS NULL OR s.key=:source)
     AND (:type IS NULL OR s.type=:type)
     AND (:from IS NULL OR r.recorded_at_unix_ms>=:from)
     AND (:until IS NULL OR r.recorded_at_unix_ms<:until)";
-const ACTIVE_PART: &str = "(r.id=active.id OR (s.type='session' AND r.id<active.id))";
+const ACTIVE_PART: &str =
+    "(active.id IS NOT NULL AND (r.id=active.id OR (s.type='session' AND r.id<active.id)))";
 const BROKEN_MEMORY: &str =
     "(m.id IS NULL OR r.id IS NULL OR s.id IS NULL OR r.lexical IS NOT 'ready'
-    OR active.id IS NULL OR active.lexical IS NOT 'ready')";
+    OR (active.id IS NULL AND (s.type IS NOT 'session' OR s.active_revision_id IS NOT NULL))
+    OR (active.id IS NOT NULL AND active.lexical IS NOT 'ready'))";
 
 macro_rules! filter_params {
     ($filters:expr $(, $name:literal : $value:expr)* $(,)?) => {

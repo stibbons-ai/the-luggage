@@ -2125,7 +2125,7 @@ async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
     assert_eq!(calls.each_ref().map(|n| n.load(Relaxed)), [0, 0]);
     assert_eq!(store.job(&job).unwrap().state(), JobState::Accepted);
 
-    workflows.start_port().start_retry(&job, attempts[0]);
+    workflows.start_port().start_retries(&job, attempts);
     timeout(Duration::from_secs(5), async {
         while store.job(&job).unwrap().state() != JobState::Succeeded {
             sleep(Duration::from_millis(20)).await;
@@ -3292,6 +3292,157 @@ async fn permanent_failures_are_recorded_even_when_recording_fails_first() {
         ["invalid_original_utf8", "storage_full"]
     );
     assert!(!run.abandoned.is_cancelled());
+}
+
+#[tokio::test]
+async fn retries_start_in_order_and_unstarted_parts_recover_after_shutdown() {
+    for restart in [false, true] {
+        exercise_retry_backlog(restart).await;
+    }
+}
+
+async fn exercise_retry_backlog(restart: bool) {
+    use luggage_application::PreparedSource;
+    use luggage_domain::{ContentHash, JobState, SourceType};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let key = SourceKey::new("omp:backlog".into()).unwrap();
+    let mut body = Vec::new();
+    let mut jobs = Vec::new();
+    for part in 1..=40 {
+        body.extend_from_slice(b"needle\n");
+        let job = JobId::new(format!("part-{part}")).unwrap();
+        store
+            .submit(
+                &RequestId::new(job.as_str().into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: key.clone(),
+                    hash: ContentHash::new([part; 32]),
+                    content: body.clone(),
+                    kind: SourceType::Session,
+                    head_len: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let revision = store.job_revisions(&job).unwrap()[0];
+        store
+            .fail_revision(RevisionAttempt::first(revision))
+            .unwrap();
+        jobs.push(job);
+    }
+
+    let peers = test_peers();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            log.lock()
+                .unwrap()
+                .push((error.cause, error.job_id.clone(), error.revision_id))
+        },
+    )
+    .await
+    .unwrap();
+    let (path, identity) = location(&store);
+    let pool = open_pool(&path, identity, 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE refused_start (id TEXT NOT NULL);
+         CREATE TRIGGER reject_start BEFORE INSERT ON workflow_status
+         BEGIN
+             INSERT INTO refused_start VALUES (NEW.workflow_uuid);
+             SELECT RAISE(FAIL, 'start rejected');
+         END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = jobs.last().unwrap();
+    Ingestion::new(store.clone(), workflows.start_port())
+        .retry_failed(job.clone())
+        .unwrap();
+    let blocked_ids = timeout(Duration::from_secs(5), async {
+        loop {
+            let ids =
+                sqlx::query_scalar::<_, String>("SELECT id FROM refused_start ORDER BY rowid")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            if ids.len() >= 3 {
+                break ids;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let first = store.job_revisions(&jobs[0]).unwrap()[0];
+    let expected = attempt_id(
+        "revision",
+        RevisionAttempt {
+            id: first,
+            retries: 1,
+        },
+    );
+    assert!(
+        blocked_ids.iter().all(|id| id == &expected),
+        "{blocked_ids:?}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("workflow_start_failed", Some(job.clone()), Some(first))]
+    );
+    assert!(
+        jobs.iter()
+            .all(|job| store.job(job).unwrap().state() == JobState::Accepted)
+    );
+
+    let workflows = if restart {
+        workflows.shutdown().await;
+        sqlx::query("DROP TRIGGER reject_start")
+            .execute(&pool)
+            .await
+            .unwrap();
+        Workflows::launch(
+            location(&store),
+            store.clone(),
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap()
+    } else {
+        sqlx::query("DROP TRIGGER reject_start")
+            .execute(&pool)
+            .await
+            .unwrap();
+        workflows
+    };
+    let completed = timeout(Duration::from_secs(20), async {
+        while store.job(job).unwrap().state() != JobState::Succeeded {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        completed.is_ok(),
+        "retry backlog did not finish (restart={restart}): {:?}",
+        store.job(job).unwrap()
+    );
+    assert!(
+        jobs.iter()
+            .all(|job| store.job(job).unwrap().state() == JobState::Succeeded)
+    );
+    workflows.shutdown().await;
 }
 
 #[tokio::test]

@@ -135,6 +135,7 @@ fn ollama(listener: TcpListener, stall: Option<mpsc::Sender<Entered>>) -> (Peer,
 struct Points {
     saved: Mutex<BTreeMap<String, Value>>,
     upserts: AtomicUsize,
+    put_ids: Mutex<Vec<Vec<String>>>,
     writes: Option<mpsc::Sender<HeldWrite>>,
     ack_first: bool,
     lookup: Option<(mpsc::Sender<()>, Notify)>,
@@ -189,21 +190,25 @@ fn qdrant(listener: TcpListener, state: Arc<Points>) -> Peer {
                             assert_eq!(value.as_f64().unwrap() as f32, marker);
                         }
                     }
-                    if let Some(entered) = &state.writes {
+                    let ids: Vec<_> = points
+                        .iter()
+                        .map(|p| p["id"].as_str().unwrap().to_owned())
+                        .collect();
+                    let held = state.writes.as_ref().map(|entered| {
                         let (release, held) = oneshot::channel();
-                        let ids = points
-                            .iter()
-                            .map(|p| p["id"].as_str().unwrap().to_owned())
-                            .collect();
                         entered
                             .send(HeldWrite {
-                                entry: (Instant::now(), ids),
+                                entry: (Instant::now(), ids.clone()),
                                 release,
                             })
                             .unwrap();
-                        if held.await.is_err() {
-                            return Json(result(json!({"status":"wait_timeout"})));
-                        }
+                        held
+                    });
+                    state.put_ids.lock().unwrap().push(ids);
+                    if let Some(held) = held
+                        && held.await.is_err()
+                    {
+                        return Json(result(json!({"status":"wait_timeout"})));
                     }
                     let mut saved = state.saved.lock().unwrap();
                     for point in points {
@@ -552,7 +557,7 @@ fn retries_only_failed_sources_over_mcp_and_cli() {
          WHEN NEW.workflow_uuid LIKE 'revision-%-retry-1'
          BEGIN
              INSERT OR IGNORE INTO retry_starts VALUES (NEW.workflow_uuid);
-             SELECT RAISE(FAIL, 'hold start');
+             SELECT CASE WHEN changes()=1 THEN RAISE(FAIL, 'hold start') END;
          END;",
     )
     .unwrap();

@@ -25,7 +25,12 @@ pub struct NoWorkflowStart;
 impl luggage_application::WorkflowStart for NoWorkflowStart {
     fn start_job(&self, _: &luggage_domain::JobId) {}
 
-    fn start_retry(&self, _: &luggage_domain::JobId, _: luggage_application::RevisionAttempt) {}
+    fn start_retries(
+        &self,
+        _: &luggage_domain::JobId,
+        _: Vec<luggage_application::RevisionAttempt>,
+    ) {
+    }
 }
 
 pub fn revision_job_contract(

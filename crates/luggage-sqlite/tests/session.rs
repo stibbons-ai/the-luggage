@@ -1,8 +1,16 @@
-use luggage_application::{
-    ExtractionStore, Ingestion, IngestionStore, RecognizedSession, RevisionAttempt,
-    SessionRecognitionError, SessionRecognizer, SourceInput,
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use luggage_domain::{RequestId, SourceKey, VaultName};
+
+use luggage_application::{
+    ExtractionStore, Ingestion, IngestionStore, RankedMemory, RecognizedSession, RevisionAttempt,
+    SearchStore, SessionRecognitionError, SessionRecognizer, SourceInput,
+};
+use luggage_domain::{
+    AcceptedJob, DomainError, EffectStatus, Memory, MemoryId, RequestId, SearchFilters,
+    SearchLimit, SearchQuery, SourceKey, VaultName,
+};
 use luggage_sqlite::SqliteStore;
 use rusqlite::Connection;
 
@@ -142,12 +150,207 @@ fn sqlite_session_custody_stores_only_new_bytes_and_recovers_each_original() {
         assert_eq!(original.body, part.as_bytes(), "part {index}");
     }
     assert!(rows.next().unwrap().is_none());
+    drop(rows);
+    drop(statement);
+
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, memory_fts, instance)",
+    )
+    .unwrap();
+    let prefix_rows = || {
+        db.query_row(
+            "SELECT m.id, t.doc FROM memories m JOIN temp.tokens t ON t.doc=m.id AND t.term='first'
+             WHERE m.revision_id=?1 AND m.body='first'",
+            [attempt(&store, &jobs[0]).id.get()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    store
+        .complete_revision(attempt(&store, &jobs[0]), &[memory("first")])
+        .unwrap();
+    let prefix_ids = prefix_rows();
+    assert_eq!(prefix_ids.0, prefix_ids.1);
+    store
+        .complete_revision(attempt(&store, &jobs[1]), &[memory("next")])
+        .unwrap();
+    assert_eq!(prefix_rows(), prefix_ids);
 
     let error = submit("refused", format!("{TITLE}{HEADER}{NEXT}")).unwrap_err();
     assert_eq!(error.cause, "session_prefix_mismatch");
     let counts = db.query_row("SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM sources), (SELECT count(*) FROM originals)", [], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))).unwrap();
     assert_eq!(counts, (4, 1, 3));
     assert!(store.job(&jobs[2].job_id).is_ok());
+}
+
+fn attempt(store: &SqliteStore, job: &AcceptedJob) -> RevisionAttempt {
+    RevisionAttempt::first(store.job_revisions(&job.job_id).unwrap()[0])
+}
+
+fn memory(text: &str) -> Memory<'_> {
+    Memory {
+        text: text.into(),
+        heading: None,
+    }
+}
+
+type SessionSubmit<'a> = dyn Fn(&str, String) -> Result<AcceptedJob, DomainError> + 'a;
+
+fn with_session_vault(test: impl FnOnce(&SqliteStore, &Connection, &SessionSubmit<'_>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let store = Arc::new(
+        SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap()
+        .0,
+    );
+    let db = Connection::open(&path).unwrap();
+    let app = Ingestion::new(store.clone(), luggage_contracts::NoWorkflowStart);
+    let submit = |id: &str, content| {
+        app.submit_sources(
+            RequestId::new(id.into()).unwrap(),
+            vec![SourceInput::Session(content)],
+            &Recognizer,
+        )
+    };
+    test(&store, &db, &submit);
+}
+
+#[test]
+fn damaged_session_original_refuses_an_extension_atomically() {
+    for damage in [
+        "DELETE FROM originals WHERE revision_id=1",
+        "UPDATE originals SET start=1 WHERE revision_id=1",
+    ] {
+        with_session_vault(|_, db, submit| {
+            let prefix = format!("{HEADER}{FIRST}");
+            submit("first", prefix.clone()).unwrap();
+            submit("second", format!("{prefix}{NEXT}")).unwrap();
+            db.execute_batch(damage).unwrap();
+            let counts = || {
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM job_revisions),
+                        (SELECT count(*) FROM sources), (SELECT count(*) FROM revisions),
+                        (SELECT count(*) FROM originals)",
+                    [],
+                    |row| {
+                        Ok([
+                            row.get::<_, u64>(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    },
+                )
+                .unwrap()
+            };
+            let before = counts();
+            let error = submit("third", format!("{prefix}{NEXT}{FIRST}")).unwrap_err();
+            assert_eq!(
+                (error.cause, error.effect),
+                ("storage_corrupt", EffectStatus::NotApplied),
+                "{damage}"
+            );
+            assert_eq!(counts(), before, "{damage}");
+        });
+    }
+}
+
+#[test]
+fn extraction_refuses_invalid_session_source_metadata() {
+    for damage in [
+        "UPDATE sources SET key='' WHERE id=1",
+        "UPDATE sources SET type='invalid' WHERE id=1",
+    ] {
+        with_session_vault(|store, db, submit| {
+            let job = submit("first", format!("{HEADER}{FIRST}")).unwrap();
+            db.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            db.execute_batch(damage).unwrap();
+            let error = store.pending_original(attempt(store, &job)).unwrap_err();
+            assert_eq!(
+                DomainError::from(error).cause,
+                "storage_corrupt",
+                "{damage}"
+            );
+        });
+    }
+}
+
+#[test]
+fn search_excludes_ranked_session_memory_until_its_prefix_is_ready() {
+    with_session_vault(|store, db, submit| {
+        let first = submit("first", format!("{HEADER}{FIRST}")).unwrap();
+        let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
+        store
+            .complete_revision(attempt(store, &second), &[memory("needle second")])
+            .unwrap();
+        let id = db
+            .query_row("SELECT id FROM memories", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        let ranked = [RankedMemory {
+            id: MemoryId::new(id).unwrap(),
+            lexical: true,
+            semantic_start: None,
+        }];
+        let query = SearchQuery::new("needle".into()).unwrap();
+        let hits = || {
+            store
+                .search_hits(
+                    &query,
+                    &SearchFilters::default(),
+                    &ranked,
+                    SearchLimit::default(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap()
+        };
+        assert!(hits().is_empty());
+        store
+            .complete_revision(attempt(store, &first), &[memory("needle first")])
+            .unwrap();
+        assert_eq!(hits()[0].excerpt, "needle second");
+    });
+}
+
+#[test]
+fn search_reports_damaged_active_session_chains() {
+    for damage in [
+        "UPDATE revisions SET lexical='failed', semantic='failed' WHERE id=1",
+        "UPDATE sources SET active_revision_id=-1 WHERE id=1",
+    ] {
+        with_session_vault(|store, db, submit| {
+            let first = submit("first", format!("{HEADER}{FIRST}")).unwrap();
+            let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
+            for job in [&first, &second] {
+                store
+                    .complete_revision(attempt(store, job), &[memory("needle")])
+                    .unwrap();
+            }
+            db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            db.execute_batch(damage).unwrap();
+            let query = SearchQuery::new("needle".into()).unwrap();
+            let filters = SearchFilters::default();
+            let deadline = || Instant::now() + Duration::from_secs(2);
+            for error in [
+                store
+                    .lexical_candidates(&query, &filters, deadline())
+                    .unwrap_err(),
+                store.semantic_scope(&filters, deadline()).unwrap_err(),
+            ] {
+                assert_eq!(
+                    DomainError::from(error).cause,
+                    "storage_corrupt",
+                    "{damage}"
+                );
+            }
+        });
+    }
 }
 
 #[test]

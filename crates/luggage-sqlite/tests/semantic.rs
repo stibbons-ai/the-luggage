@@ -159,7 +159,7 @@ fn retry_rolls_back_both_revisions_on_precommit_failures() {
             panic!("unexpected job start");
         }
 
-        fn start_retry(&self, _: &JobId, _: RevisionAttempt) {
+        fn start_retries(&self, _: &JobId, _: Vec<RevisionAttempt>) {
             panic!("uncommitted retry scheduled");
         }
     }

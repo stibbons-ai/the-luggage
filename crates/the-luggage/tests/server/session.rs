@@ -27,6 +27,14 @@ fn session_refusals_are_not_applied_and_attribute_the_caller_index() {
         "{accepted}"
     );
     let note = || json!({"key":"a-private-note", "content":"private-text"});
+    let markdown = submit(
+        "markdown-seed",
+        vec![json!({"key":"omp:private-markdown","content":"private-text"})],
+    );
+    assert_eq!(
+        markdown["structuredContent"]["state"], "accepted",
+        "{markdown}"
+    );
     let errors = [
         ("unsupported", "invalid_request", "unsupported_session_format", 1, vec![note(), session("{\"type\":\"private-format\"}\n".into())]),
         ("incomplete", "invalid_request", "incomplete_session_record", 0, vec![session(initial.trim_end().into()), note()]),
@@ -34,6 +42,8 @@ fn session_refusals_are_not_applied_and_attribute_the_caller_index() {
         ("shorter", "source_conflict", "session_shorter_than_stored", 0, vec![session(format!("{OMP_TITLE}{OMP}")), note()]),
         ("type-mismatch", "source_conflict", "source_type_mismatch", 1, vec![json!({"key":"z-private-note","content":"private-text"}), json!({"key":"omp:private-session","content":initial})]),
         ("session-key", "invalid_request", "invalid_source_key", 0, vec![json!({"type":"session","key":null,"content":OMP})]),
+        ("session-string-key", "invalid_request", "invalid_source_key", 0, vec![json!({"type":"session","key":"private-key","content":OMP})]),
+        ("session-onto-markdown", "source_conflict", "source_type_mismatch", 1, vec![note(), session(OMP.replace("private-session", "private-markdown"))]),
         ("markdown-key", "invalid_request", "invalid_source_key", 0, vec![json!({"type":"markdown","content":"private-text"})]),
     ].map(|(id, code, cause, index, sources)| {
         let reply = submit(id, sources);
@@ -45,7 +55,7 @@ fn session_refusals_are_not_applied_and_attribute_the_caller_index() {
     });
     let db = rusqlite::Connection::open(&fixture.vault).unwrap();
     let count: u64 = db.query_row("SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM sources) + (SELECT count(*) FROM originals)", [], |row| row.get(0)).unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 6);
     let logs = server.stop_and_logs();
     assert_attributed(&logs, &errors);
     assert_eq!(

@@ -78,6 +78,46 @@ fn ignored_property_names_and_tool_data_can_have_lone_surrogates() {
 }
 
 #[test]
+fn refuses_duplicate_text_block_members() {
+    for block in [
+        r#"{"type":"text","text":"a","text":"b"}"#,
+        r#"{"type":"text","text":"a","type":"text"}"#,
+    ] {
+        let source = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"a\",\"message\":{{\"role\":\"user\",\"content\":[{block}]}}}}\n"
+        );
+        assert_eq!(
+            Session.recognize(&source),
+            Err(SessionRecognitionError::UnsupportedFormat),
+            "{block}"
+        );
+    }
+}
+
+#[test]
+fn ignores_non_object_and_unknown_blocks_beside_text() {
+    let source = concat!(
+        r#"{"type":"user","sessionId":"a","message":{"role":"user","content":[0,null,{"type":"future"},{"type":"text","text":"kept"}]}}"#,
+        "\n",
+    );
+    let session = Session.recognize(source).unwrap();
+    let memories = Session.extract(source, SourceType::Session, &session.key);
+    assert_eq!(
+        memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+        ["kept"]
+    );
+}
+
+#[test]
+fn refuses_a_colon_in_a_claude_session_id() {
+    let source = "{\"type\":\"user\",\"sessionId\":\"a:b\",\"message\":{\"role\":\"user\",\"content\":\"message\"}}\n";
+    assert_eq!(
+        Session.recognize(source),
+        Err(SessionRecognitionError::UnsupportedFormat)
+    );
+}
+
+#[test]
 fn refuses_incomplete_ambiguous_and_malformed_sessions() {
     use SessionRecognitionError::{IncompleteRecord, UnsupportedFormat};
     let omp = "{\"type\":\"session\",\"version\":3,\"id\":\"a\"}\n";
@@ -93,6 +133,18 @@ fn refuses_incomplete_ambiguous_and_malformed_sessions() {
         format!("{omp}\n"),
         omp.replace("3", "2"),
         omp.replace("\"a\"", "\"\""),
+        omp.replace("\"version\":3,", ""),
+        omp.replace(",\"id\":\"a\"", ""),
+        "{\"type\":\"title\",\"title\":\"only\"}\n".into(),
+        claude.replace("\"type\":\"user\"", "\"type\":42"),
+        claude.replace("\"content\":\"message\"", "\"content\":\"message\","),
+        claude.replace(
+            ",\"message\":{\"role\":\"user\",\"content\":\"message\"}",
+            "",
+        ),
+        claude.replace("{\"role\":\"user\",\"content\":\"message\"}", "42"),
+        claude.replace("\"role\":\"user\",", ""),
+        claude.replace(",\"content\":\"message\"", ""),
         claude.replace("\"role\":\"user\"", "\"role\":\"assistant\""),
         claude.replace("\"sessionId\":\"a\",", ""),
         format!("{claude}{{\"type\":\"anything\",\"sessionId\":\"b\"}}\n"),
@@ -105,6 +157,29 @@ fn refuses_incomplete_ambiguous_and_malformed_sessions() {
         format!(
             "{omp}{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"content\":4}}}}\n"
         ),
+        claude.replace(
+            "\"content\":\"message\"",
+            "\"content\":[{\"type\":\"text\"}]",
+        ),
+        claude.replace(
+            "\"sessionId\":\"a\",",
+            "\"sessionId\":\"a\",\"isSidechain\":true,",
+        ),
+        format!(
+            "{}{}",
+            claude.replace(
+                "\"sessionId\":\"a\",",
+                "\"sessionId\":\"a\",\"isSidechain\":true,\"agentId\":\"x\","
+            ),
+            claude.replace(
+                "\"sessionId\":\"a\",",
+                "\"sessionId\":\"a\",\"agentId\":\"y\","
+            )
+        ),
+        omp.replace("\"a\"", &format!("\"{}\"", "x".repeat(1021))),
+        claude.replace("\"a\"", &format!("\"{}\"", "x".repeat(1013))),
+        omp.replace("\"a\"", r#""a\u0001""#),
+        claude.replace("\"a\"", r#""a\u0001""#),
         format!(
             "{}{claude}",
             claude.replace(

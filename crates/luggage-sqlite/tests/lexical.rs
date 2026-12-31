@@ -738,7 +738,7 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
             (self.0)(job);
         }
 
-        fn start_retry(&self, _: &JobId, _: luggage_application::RevisionAttempt) {
+        fn start_retries(&self, _: &JobId, _: Vec<luggage_application::RevisionAttempt>) {
             panic!("unexpected retry");
         }
     }
