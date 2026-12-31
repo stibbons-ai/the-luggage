@@ -1176,14 +1176,50 @@ async fn seeded_recovery(
     mutate: Option<&str>,
     reject: Option<(&str, Option<bool>, Option<StoreFailure>)>,
 ) {
-    seeded_recovery_at(parent_state, revision_state, mutate, reject, false).await;
+    seeded_recovery_at(
+        parent_state,
+        revision_state,
+        mutate,
+        reject.map(|(cause, child, fault)| StartupRefusal::Workflow(cause, child, fault)),
+        false,
+    )
+    .await;
+}
+
+enum StartupRefusal<'a> {
+    Workflow(&'a str, Option<bool>, Option<StoreFailure>),
+    ParkedRead {
+        read: ParkedRead,
+        operation: &'static str,
+        has_job: bool,
+        has_revision: bool,
+    },
+}
+
+#[derive(Debug)]
+enum ParkedRead {
+    JobRevisions,
+    RevisionRetries,
+    RevisionIsPending,
+    SemanticIsPending,
+}
+
+impl ParkedRead {
+    fn script<'a>(&self, faulty: &'a Faulty) -> &'a Mutex<Vec<StoreFailure>> {
+        match self {
+            Self::JobRevisions => &faulty.revisions,
+            Self::RevisionRetries => &faulty.retry_reads,
+            Self::RevisionIsPending => &faulty.revision_pending_reads,
+            Self::SemanticIsPending => &faulty.semantic_pending_reads,
+        }
+    }
 }
 
 async fn seeded_recovery_at(
     parent_state: Option<&str>,
     revision_state: Option<&str>,
     mutate: Option<&str>,
-    reject: Option<(&str, Option<bool>, Option<StoreFailure>)>,
+    reject: Option<StartupRefusal<'_>>,
     indexing_only: bool,
 ) {
     let root = tempfile::tempdir().unwrap();
@@ -1205,8 +1241,13 @@ async fn seeded_recovery_at(
             .run(revision.into())
             .unwrap();
     }
-    let identity_refusal =
-        reject.is_some_and(|(cause, _, _)| cause == "workflow_identity_incompatible");
+    let prelaunch_refusal = matches!(
+        reject,
+        Some(
+            StartupRefusal::Workflow("workflow_identity_incompatible", _, _)
+                | StartupRefusal::ParkedRead { .. }
+        )
+    );
     if parent_state.is_some() || revision_state.is_some() {
         let (path, identity) = store.location();
         let pool = open_pool(path, identity, 1).await.unwrap();
@@ -1259,7 +1300,7 @@ async fn seeded_recovery_at(
                 1
             );
         }
-        if identity_refusal {
+        if prelaunch_refusal {
             sqlx::query("CREATE TABLE expected_workflows AS SELECT * FROM workflow_status")
                 .execute(&pool)
                 .await
@@ -1269,28 +1310,70 @@ async fn seeded_recovery_at(
     }
     let abandoned = CancellationToken::new();
     let peers = test_peers();
-    let membership_fault = reject.and_then(|(_, _, fault)| fault);
+    let faulty = Arc::new(Faulty::new(store.clone()));
+    match &reject {
+        Some(StartupRefusal::Workflow(_, _, Some(fault))) => {
+            faulty.revision_job_reads.lock().unwrap().push(*fault);
+        }
+        Some(StartupRefusal::ParkedRead { read, .. }) => {
+            read.script(&faulty)
+                .lock()
+                .unwrap()
+                .push(StoreFailure::Busy);
+        }
+        _ => {}
+    }
     let launch = Workflows::launch(
         location(&store),
-        Arc::new(Faulty {
-            revision_job_reads: Mutex::new(membership_fault.into_iter().collect()),
-            ..Faulty::new(store.clone())
-        }),
+        faulty.clone(),
         Markdown,
         &peers,
         abandoned.clone(),
         |e| panic!("{e}"),
     )
     .await;
-    if let Some((cause, child, _)) = reject {
-        let error = launch.err().expect("incompatible row launched");
-        assert_eq!(error.cause, cause);
-        assert_eq!(
-            error.job_id.as_ref(),
-            (membership_fault.is_none() && child.is_some()).then_some(&job)
-        );
-        assert_eq!(error.revision_id, (child == Some(true)).then_some(revision));
-        if identity_refusal {
+    if let Some(refusal) = reject {
+        let error = match launch {
+            Err(error) => error,
+            Ok(workflows) => {
+                workflows.shutdown().await;
+                panic!("incompatible row launched");
+            }
+        };
+        match refusal {
+            StartupRefusal::Workflow(cause, child, membership_fault) => {
+                assert_eq!(error.cause, cause);
+                assert_eq!(
+                    error.job_id.as_ref(),
+                    (membership_fault.is_none() && child.is_some()).then_some(&job)
+                );
+                assert_eq!(error.revision_id, (child == Some(true)).then_some(revision));
+            }
+            StartupRefusal::ParkedRead {
+                read,
+                operation,
+                has_job,
+                has_revision,
+            } => {
+                assert_eq!(error.cause, "storage_busy", "{read:?} cause");
+                assert_eq!(error.operation, operation, "{read:?} operation");
+                assert_eq!(
+                    error.job_id.as_ref(),
+                    has_job.then_some(&job),
+                    "{read:?} job_id"
+                );
+                assert_eq!(
+                    error.revision_id,
+                    has_revision.then_some(revision),
+                    "{read:?} revision_id"
+                );
+                assert!(
+                    read.script(&faulty).lock().unwrap().is_empty(),
+                    "{read:?} fault not consumed"
+                );
+            }
+        }
+        if prelaunch_refusal {
             let (path, identity) = store.location();
             let pool = open_pool(path, identity, 1).await.unwrap();
             let registered: i64 = sqlx::query_scalar("SELECT count(*) FROM application_versions")
@@ -2001,7 +2084,11 @@ async fn rejects_parked_incompatible_workflows_with_pending_work() {
                 None,
                 Some(status),
                 Some(sql),
-                Some(("workflow_identity_incompatible", Some(true), None)),
+                Some(StartupRefusal::Workflow(
+                    "workflow_identity_incompatible",
+                    Some(true),
+                    None,
+                )),
                 indexing_only,
             )
             .await;
@@ -2011,6 +2098,44 @@ async fn rejects_parked_incompatible_workflows_with_pending_work() {
             None,
             Some("UPDATE workflow_status SET application_version='other'"),
             Some(("workflow_identity_incompatible", Some(false), None)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn attributes_parked_workflow_read_failures_before_launch() {
+    use ParkedRead::{JobRevisions, RevisionIsPending, RevisionRetries, SemanticIsPending};
+
+    let parked = Some(STATUS_CANCELLED);
+    for (row, read, operation, has_job, has_revision) in [
+        (REVISIONS, RevisionRetries, "extract", false, true),
+        (REVISIONS, RevisionIsPending, "extract", false, true),
+        (REVISIONS, SemanticIsPending, "semantic", false, true),
+        (SEMANTIC, SemanticIsPending, "semantic", false, true),
+        (JOBS, JobRevisions, "extract", true, false),
+        (JOBS, RevisionRetries, "extract", true, true),
+        (JOBS, RevisionIsPending, "extract", true, true),
+        (JOBS, SemanticIsPending, "semantic", true, true),
+    ] {
+        let sql = if row == SEMANTIC {
+            "UPDATE workflow_status SET application_version='other', name='semantic',
+                workflow_uuid=replace(workflow_uuid, 'revision-', 'semantic-')"
+        } else {
+            "UPDATE workflow_status SET application_version='other'"
+        };
+        let indexing_only = matches!(read, SemanticIsPending);
+        seeded_recovery_at(
+            if row == JOBS { parked } else { None },
+            if row == JOBS { None } else { parked },
+            Some(sql),
+            Some(StartupRefusal::ParkedRead {
+                read,
+                operation,
+                has_job,
+                has_revision,
+            }),
+            indexing_only,
         )
         .await;
     }
@@ -2129,6 +2254,8 @@ struct Faulty {
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
     retry_reads: Mutex<Vec<StoreFailure>>,
     revision_job_reads: Mutex<Vec<StoreFailure>>,
+    revision_pending_reads: Mutex<Vec<StoreFailure>>,
+    semantic_pending_reads: Mutex<Vec<StoreFailure>>,
     ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
 }
@@ -2147,6 +2274,8 @@ impl Faulty {
             semantic_reads: Mutex::default(),
             retry_reads: Mutex::default(),
             revision_job_reads: Mutex::default(),
+            revision_pending_reads: Mutex::default(),
+            semantic_pending_reads: Mutex::default(),
             ready_memory_queries: Mutex::default(),
             semantic_marks: None,
         }
@@ -2281,6 +2410,7 @@ impl ExtractionStore for Faulty {
         self.inner.revision_job(id)
     }
     fn revision_is_pending(&self, id: RevisionId) -> Result<bool, StoreError> {
+        next(&self.revision_pending_reads)?;
         self.inner.revision_is_pending(id)
     }
     fn revision_retries(&self, id: RevisionId) -> Result<u64, StoreError> {
@@ -2332,6 +2462,7 @@ impl SemanticStore for Faulty {
     }
 
     fn semantic_is_pending(&self, id: RevisionId) -> Result<bool, SemanticStoreError> {
+        next(&self.semantic_pending_reads)?;
         self.inner.semantic_is_pending(id)
     }
 
