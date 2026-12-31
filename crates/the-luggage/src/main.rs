@@ -24,7 +24,7 @@ fn main() -> ExitCode {
                 Some("search") if !input.as_encoded_bytes().starts_with(b"--") => {
                     search(input, options)
                 }
-                Some("job") => match client_options(options, None) {
+                Some("job") if input != "--retry-failed" => match client_options(options, None) {
                     Some((json, path, retry)) => client::job(input, json, path, retry),
                     None => usage(),
                 },

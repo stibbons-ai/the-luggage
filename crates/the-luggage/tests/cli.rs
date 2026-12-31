@@ -105,6 +105,7 @@ fn invalid_invocations_report_usage() {
         &["--version", "extra"],
         &["job"],
         &["job", "--json"],
+        &["job", "--retry-failed"],
         &["job", "id", "--config"],
         &["job", "id", "--json", "--json"],
         &["serve", "--config"],
