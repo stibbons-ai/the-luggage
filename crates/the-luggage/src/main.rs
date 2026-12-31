@@ -19,12 +19,10 @@ fn main() -> ExitCode {
         [arg, separator, query, options @ ..] if arg == "search" && separator == "--" => {
             search(query, options)
         }
-        [arg, input, options @ ..] if input != "--json" && input != "--config" => {
+        [arg, input, options @ ..] if !input.as_encoded_bytes().starts_with(b"--") => {
             match arg.to_str() {
-                Some("search") if !input.as_encoded_bytes().starts_with(b"--") => {
-                    search(input, options)
-                }
-                Some("job") if input != "--retry-failed" => match client_options(options, None) {
+                Some("search") => search(input, options),
+                Some("job") => match client_options(options, None) {
                     Some((json, path, retry)) => client::job(input, json, path, retry),
                     None => usage(),
                 },
