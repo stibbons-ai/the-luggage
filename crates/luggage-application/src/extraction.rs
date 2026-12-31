@@ -37,7 +37,8 @@ pub trait ExtractionStore {
         &self,
         attempt: RevisionAttempt,
     ) -> Result<Option<OriginalPart>, StoreError>;
-    /// Atomically store memories and make a pending revision searchable.
+    /// Atomically store memories and mark extraction ready.
+    /// A session part is searchable only once it and all earlier parts are ready.
     /// An outdated attempt or a revision no longer pending extraction is unchanged and returns `Ok(())`.
     fn complete_revision(
         &self,

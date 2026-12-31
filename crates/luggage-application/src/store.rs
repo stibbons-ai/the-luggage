@@ -27,6 +27,7 @@ pub struct PreparedSource {
 
 /// Atomically retain every original and return its job. A repeated request ID
 /// replays the prior job only when the unordered set of keys and hashes matches.
+/// A source conflict refuses the whole request without writing anything.
 pub trait IngestionStore {
     fn submit(
         &self,

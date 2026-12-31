@@ -36,6 +36,7 @@ CREATE VIEW revision_parts AS
     FROM revisions r JOIN sources s ON s.id=r.source_id
     JOIN revisions p ON p.source_id=r.source_id
         AND p.id BETWEEN CASE s.type WHEN 'session' THEN 1 ELSE r.id END AND r.id;
+-- For sessions, original holds only the body bytes this revision added.
 CREATE TABLE originals (
     revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
     head BLOB NOT NULL,
