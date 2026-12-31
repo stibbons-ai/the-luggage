@@ -715,22 +715,23 @@ fn retry_validates_flags_and_missing_jobs_without_resetting_failures() {
     assert_eq!(failed["state"], "failed");
     let lookup = server.tool("luggage_job", json!({"job_id":id,"retry_failed":false}));
     assert_eq!(lookup["result"]["structuredContent"], failed);
-    for (args, cause) in [
+    for (args, cause, operation) in [
         (
             json!({"job_id":id,"retry_failed":"true"}),
             "invalid_tool_arguments",
+            "job",
         ),
         (
             json!({"job_id":format!("{id} "),"retry_failed":true}),
             "invalid_job_id",
+            "retry",
         ),
     ] {
         let reply = server.tool("luggage_job", args);
         assert_eq!(reply["result"]["isError"], true, "{reply}");
-        assert_eq!(
-            reply["result"]["structuredContent"]["error"]["cause"], cause,
-            "{reply}"
-        );
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["cause"], cause, "{reply}");
+        assert_eq!(error["operation"], operation, "{reply}");
     }
     let missing = server.tool(
         "luggage_job",
@@ -925,6 +926,15 @@ fn live_retry_start(alternating: bool) {
 
 #[test]
 fn incompatible_pending_work_blocks_the_process_until_version_matches() {
+    incompatible_workflow_blocks_process(false);
+}
+
+#[test]
+fn incompatible_error_with_pending_extraction_blocks_the_process_until_version_matches() {
+    incompatible_workflow_blocks_process(true);
+}
+
+fn incompatible_workflow_blocks_process(finished_with_pending_work: bool) {
     use sha2::{Digest, Sha256};
 
     let (fixture, embeddings, index) = local_pair();
@@ -934,17 +944,48 @@ fn incompatible_pending_work_blocks_the_process_until_version_matches() {
     let points = Arc::new(Points::default());
     let index_addr = index.local_addr().unwrap();
     let _qdrant = qdrant(index, points.clone());
-    let server = fixture.start();
-    let id = submit(&server, "version", &[("note", "still pending")]);
-    calls.recv_timeout(WAIT).unwrap();
-    server.kill_and_logs();
-    drop(stalled);
+    let mut server = fixture.start();
     let db = Connection::open(&fixture.vault).unwrap();
-    assert_eq!(db.execute("UPDATE workflow_status SET application_version='other' WHERE name='semantic' AND status='PENDING'", []).unwrap(), 1);
+    db.busy_timeout(WAIT).unwrap();
+    if finished_with_pending_work {
+        db.execute_batch(
+            "CREATE TRIGGER refuse_memories BEFORE INSERT ON memories
+             BEGIN SELECT RAISE(ABORT, 'cannot insert memory'); END;
+             CREATE TRIGGER refuse_failure BEFORE UPDATE OF lexical ON revisions
+             BEGIN SELECT RAISE(ABORT, 'cannot record failure'); END;",
+        )
+        .unwrap();
+    }
+    let id = submit(&server, "version", &[("note", "still pending")]);
+    let (name, status) = if finished_with_pending_work {
+        assert_eq!(run::wait(&mut server.child, WAIT).code(), Some(1));
+        db.execute_batch("DROP TRIGGER refuse_memories; DROP TRIGGER refuse_failure")
+            .unwrap();
+        ("extraction", "ERROR")
+    } else {
+        calls.recv_timeout(WAIT).unwrap();
+        server.kill_and_logs();
+        ("semantic", "PENDING")
+    };
+    drop(stalled);
+    assert_eq!(
+        db.execute(
+            "UPDATE workflow_status SET application_version='other' WHERE name=?1 AND status=?2",
+            [name, status],
+        )
+        .unwrap(),
+        1
+    );
     let snapshot = || {
         [
             "workflow_status ORDER BY workflow_uuid",
             "operation_outputs ORDER BY workflow_uuid, function_id",
+            "jobs ORDER BY id",
+            "job_revisions ORDER BY job_id, source_id",
+            "sources ORDER BY id",
+            "originals ORDER BY revision_id",
+            "revisions ORDER BY id",
+            "memories ORDER BY id",
         ]
         .map(|table| {
             let mut query = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
@@ -992,14 +1033,35 @@ fn incompatible_pending_work_blocks_the_process_until_version_matches() {
         failures[0]["fields"]["job_id_sha256"],
         luggage_domain::ContentHash::new(Sha256::digest(id.as_bytes()).into()).to_string()
     );
-    assert!(!stderr.contains(&id));
     assert_eq!(
-        db.query_row("SELECT semantic FROM revisions", [], |row| row
-            .get::<_, String>(0))
-            .unwrap(),
-        "pending"
+        failures[0]["fields"]["revision_id_sha256"],
+        luggage_domain::ContentHash::new(Sha256::digest(b"1").into()).to_string()
     );
-    assert_eq!(db.execute("UPDATE workflow_status SET application_version='luggage-v1' WHERE name='semantic' AND status='PENDING' AND application_version='other'", []).unwrap(), 1);
+    assert!(!stderr.contains(&id));
+    let states: (String, String) = db
+        .query_row("SELECT lexical, semantic FROM revisions", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (&*states.0, &*states.1),
+        (
+            if finished_with_pending_work {
+                "pending"
+            } else {
+                "ready"
+            },
+            "pending"
+        )
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE workflow_status SET application_version='luggage-v1' WHERE name=?1 AND status=?2 AND application_version='other'",
+            [name, status],
+        )
+        .unwrap(),
+        1
+    );
     let (_ollama, embeds) = ollama(bind(embedding_addr), None);
     let mut server = fixture.start();
     succeeded(&server, &id);

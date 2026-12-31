@@ -165,16 +165,20 @@ fn retry_cli_distinguishes_undecoded_replies_from_refusals() {
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (send, received) = std::sync::mpsc::channel();
     let dropped = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        read_call(&mut BufReader::new(stream))
+        send.send(read_call(&mut BufReader::new(stream))).unwrap();
     });
     let disconnected = retry_job(port, "missing");
     assert_eq!(disconnected.status.code(), Some(1));
     assert_eq!(
-        dropped.join().unwrap()["params"]["arguments"],
+        received
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()["params"]["arguments"],
         json!({"job_id":"missing","retry_failed":true})
     );
+    dropped.join().unwrap();
     let error = &serde_json::from_slice::<Value>(&disconnected.stdout).unwrap()["error"];
     assert_eq!(error["operation"], "retry");
     assert_eq!(error["cause"], "mcp_transport_failed");

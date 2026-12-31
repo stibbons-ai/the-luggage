@@ -185,6 +185,12 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
             "invalid_tool_arguments",
             None,
         ),
+        (
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"luggage_job","arguments":{"job_id":"missing","retry_failed":true},"requestState":false}}"#,
+            json!(42),
+            "invalid_tool_arguments",
+            None,
+        ),
     ] {
         let mut request = server
             .request(Method::POST, "/mcp")
@@ -219,6 +225,14 @@ fn protocol_errors_have_one_matching_event_and_never_echo_input() {
         assert_eq!(error["code"], "invalid_request", "{text}");
         assert_eq!(error["retryability"], "permanent", "{text}");
         assert_eq!(error["effect"], "not_applied", "{text}");
+        if cause == "invalid_tool_arguments" {
+            let operation = if body.contains("retry_failed") {
+                "retry"
+            } else {
+                "job"
+            };
+            assert_eq!(error["operation"], operation, "{text}");
+        }
         errors.push(error);
         causes.push(cause);
     }

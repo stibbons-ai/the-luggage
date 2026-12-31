@@ -16,7 +16,52 @@ use super::*;
 
 const PAGES: usize = 18;
 const DEADLINE: Duration = Duration::from_secs(12);
-const REPEATED: usize = WINDOWS.len() + 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    Acceptance = 1,
+    Accepted,
+    Parent,
+    Fanout,
+    ExtractionOpen,
+    ExtractionCommitted,
+    StartSemantic,
+    Embedding,
+    BeforeUpsert,
+    AfterUpsert,
+    SecondBatch,
+    ReadinessOpen,
+    ReadinessCommitted,
+    IndexCheckpointed,
+    ExtractionFailed,
+    ExtractionRetryReset,
+    ExtractionRetryRuns,
+    IndexFailed,
+    IndexRetryReset,
+    IndexRetryRuns,
+    ReplacementOpen,
+    ReplacementCommitted,
+    Repeated,
+}
+
+impl Window {
+    fn retry(self) -> bool {
+        matches!(
+            self,
+            Self::ExtractionRetryReset
+                | Self::ExtractionRetryRuns
+                | Self::IndexRetryReset
+                | Self::IndexRetryRuns
+        )
+    }
+
+    fn index_retry(self) -> bool {
+        matches!(self, Self::IndexRetryReset | Self::IndexRetryRuns)
+    }
+
+    fn replacement(self) -> bool {
+        matches!(self, Self::ReplacementOpen | Self::ReplacementCommitted)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
@@ -28,12 +73,14 @@ enum Hold {
 use Hold::*;
 
 // SQL predicates refer to the first revision of the current submission ($r).
-const WINDOWS: [(&str, Hold); 17] = [
+const WINDOWS: [(Window, &str, Hold); 22] = [
     (
+        Window::Acceptance,
         "acceptance open",
         Sql("AFTER INSERT ON job_revisions", "NEW.revision_id=$next"),
     ),
     (
+        Window::Accepted,
         "accepted, parent absent",
         Sql(
             "BEFORE INSERT ON workflow_status",
@@ -41,6 +88,7 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
+        Window::Parent,
         "parent stored, first child absent",
         Sql(
             "BEFORE INSERT ON workflow_status",
@@ -48,13 +96,15 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
-        "first child checkpointed, second checkpoint absent",
+        Window::Fanout,
+        "first child checkpointed, second checkpoint and third child absent",
         Sql(
             "BEFORE INSERT ON operation_outputs",
             "NEW.child_workflow_id='revision-$next'",
         ),
     ),
     (
+        Window::ExtractionOpen,
         "extraction open",
         Sql(
             "AFTER UPDATE OF lexical ON revisions",
@@ -62,6 +112,7 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
+        Window::ExtractionCommitted,
         "extraction committed, step absent",
         Sql(
             "BEFORE INSERT ON operation_outputs",
@@ -69,17 +120,31 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
+        Window::StartSemantic,
         "extraction checkpointed, semantic child absent",
         Sql(
             "BEFORE INSERT ON workflow_status",
             "NEW.workflow_uuid='semantic-$r'",
         ),
     ),
-    ("embedding in flight", Embed),
-    ("upsert in flight before persistence", Upsert(1)),
-    ("upsert persisted, reply lost", LostReply),
-    ("first batch confirmed, final upsert in flight", Upsert(2)),
+    (Window::Embedding, "embedding in flight", Embed),
     (
+        Window::BeforeUpsert,
+        "upsert in flight before persistence",
+        Upsert(1),
+    ),
+    (
+        Window::AfterUpsert,
+        "upsert persisted, reply lost",
+        LostReply,
+    ),
+    (
+        Window::SecondBatch,
+        "first batch confirmed, final upsert in flight",
+        Upsert(2),
+    ),
+    (
+        Window::ReadinessOpen,
         "readiness open",
         Sql(
             "AFTER UPDATE OF semantic ON revisions",
@@ -87,6 +152,7 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
+        Window::ReadinessCommitted,
         "readiness committed, step absent",
         Sql(
             "BEFORE INSERT ON operation_outputs",
@@ -94,6 +160,7 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
+        Window::IndexCheckpointed,
         "index step checkpointed, workflow unfinished",
         Sql(
             "BEFORE UPDATE OF status ON workflow_status",
@@ -101,20 +168,63 @@ const WINDOWS: [(&str, Hold); 17] = [
         ),
     ),
     (
-        "failure committed, step absent",
+        Window::ExtractionFailed,
+        "extraction failure committed, step absent",
         Sql(
             "BEFORE INSERT ON operation_outputs",
             "NEW.workflow_uuid='revision-$r' AND NEW.function_name='extract-revision'",
         ),
     ),
     (
+        Window::ExtractionRetryReset,
         "retry committed, run absent",
         Sql(
             "BEFORE INSERT ON workflow_status",
             "NEW.workflow_uuid='revision-$r-retry-1'",
         ),
     ),
-    ("retry embedding in flight", Embed),
+    (
+        Window::ExtractionRetryRuns,
+        "retry embedding in flight",
+        Embed,
+    ),
+    (
+        Window::IndexFailed,
+        "indexing failure committed, step absent",
+        Sql(
+            "BEFORE INSERT ON operation_outputs",
+            "NEW.workflow_uuid='semantic-$r' AND NEW.function_name='index-revision'",
+        ),
+    ),
+    (
+        Window::IndexRetryReset,
+        "indexing retry committed, run absent",
+        Sql(
+            "BEFORE INSERT ON workflow_status",
+            "NEW.workflow_uuid='revision-$r-retry-1'",
+        ),
+    ),
+    (
+        Window::IndexRetryRuns,
+        "indexing retry embedding in flight",
+        Embed,
+    ),
+    (
+        Window::ReplacementOpen,
+        "replacement extraction open",
+        Sql(
+            "AFTER UPDATE OF lexical ON revisions",
+            "NEW.id=$r AND NEW.lexical='ready'",
+        ),
+    ),
+    (
+        Window::ReplacementCommitted,
+        "replacement extraction committed, step absent",
+        Sql(
+            "BEFORE INSERT ON operation_outputs",
+            "NEW.workflow_uuid='revision-$r' AND NEW.function_name='extract-revision'",
+        ),
+    ),
 ];
 
 #[derive(Default)]
@@ -122,6 +232,7 @@ struct PeerState {
     points: Mutex<BTreeMap<String, Value>>,
     calls: Mutex<Vec<Call>>,
     gate: Mutex<Option<Gate>>,
+    refuse_embed: Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -135,6 +246,14 @@ struct Gate {
     key: String,
     hold: Hold,
     entered: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+impl Gate {
+    async fn pause(self) -> bool {
+        let (release, held) = oneshot::channel();
+        self.entered.send(release).unwrap();
+        held.await.is_ok()
+    }
 }
 
 impl PeerState {
@@ -154,20 +273,15 @@ impl PeerState {
         receive
     }
 
-    async fn pause(&self, hold: Hold, matches_target: impl FnOnce(&str) -> bool) -> Option<bool> {
-        let gate = {
-            let mut gate = self.gate.lock().unwrap();
-            if !gate
-                .as_ref()
-                .is_some_and(|g| g.hold == hold && matches_target(&g.key))
-            {
-                return None;
-            }
-            gate.take().unwrap()
-        };
-        let (release, held) = oneshot::channel();
-        gate.entered.send(release).unwrap();
-        Some(held.await.is_ok())
+    fn take_gate(&self, hold: Hold, matches_target: impl FnOnce(&str) -> bool) -> Option<Gate> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate
+            .as_ref()
+            .is_some_and(|g| g.hold == hold && matches_target(&g.key))
+        {
+            return gate.take();
+        }
+        None
     }
 
     fn point_count(&self, key: &str) -> usize {
@@ -215,83 +329,96 @@ fn serve_peers(ollama: TcpListener, qdrant: TcpListener, peer: Arc<PeerState>) -
                     let inputs: Vec<String> =
                         serde_json::from_value(body["input"].clone()).unwrap();
                     let count = inputs.len();
-                    let permitted = peer
-                        .pause(Embed, |key| inputs.iter().any(|text| text.contains(key)))
-                        .await;
+                    let gate =
+                        peer.take_gate(Embed, |key| inputs.iter().any(|text| text.contains(key)));
+                    let refused = peer
+                        .refuse_embed
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|text| inputs.iter().any(|input| input.contains(text)));
+                    // Count the request before notifying the killer: disconnect can drop this handler.
                     peer.calls.lock().unwrap().push(Call::Embed(inputs));
-                    if permitted == Some(false) {
+                    if let Some(gate) = gate
+                        && !gate.pause().await
+                    {
                         return Response::new(Body::new(LostBody));
+                    }
+                    if refused {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({"error":"input refused"})),
+                        )
+                            .into_response();
                     }
                     Json(json!({"embeddings":vec![vector(); count]})).into_response()
                 },
             ),
         )
         .with_state(peer.clone());
-    let index = Router::new()
-        .route(
-            "/collections/{collection}",
-            get(|| async {
-                Json(result(
-                    json!({"config":{"params":{"vectors":{"size":2560,"distance":"Cosine"}}}}),
-                ))
-            }),
-        )
-        .route(
-            "/collections/{collection}/points",
-            post(
-                |State(peer): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
-                    let ids: Vec<String> = serde_json::from_value(body["ids"].clone()).unwrap();
-                    let found: Vec<_> = {
-                        let points = peer.points.lock().unwrap();
-                        ids.iter()
-                            .filter(|id| points.contains_key(*id))
-                            .map(|id| json!({"id":id}))
-                            .collect()
-                    };
-                    peer.calls.lock().unwrap().push(Call::Lookup(ids));
-                    Json(result(json!(found)))
-                },
+    let index =
+        Router::new()
+            .route(
+                "/collections/{collection}",
+                get(|| async {
+                    Json(result(
+                        json!({"config":{"params":{"vectors":{"size":2560,"distance":"Cosine"}}}}),
+                    ))
+                }),
             )
-            .put(
-                |State(peer): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
-                    let batch = body["points"].as_array().unwrap();
-                    let key = batch[0]["payload"]["source_key"].as_str().unwrap();
-                    assert!(batch.iter().all(|p| p["payload"]["source_key"] == key));
-                    assert!(batch.iter().all(|p| {
-                        p["vector"].as_array().is_some_and(|v| {
-                            v.len() == luggage_ollama::model().dimensions() as usize
-                                && v.iter().all(Value::is_number)
-                        })
-                    }));
-                    let ids: Vec<_> = batch
-                        .iter()
-                        .map(|p| p["id"].as_str().unwrap().to_owned())
-                        .collect();
-                    peer.calls.lock().unwrap().push(Call::Upsert(ids));
-                    let batch_no = usize::from(peer.point_count(key) != 0) + 1;
-                    if peer.pause(Upsert(batch_no), |target| target == key).await == Some(false) {
-                        return Response::new(Body::new(LostBody));
-                    }
-                    {
-                        let mut points = peer.points.lock().unwrap();
-                        points.extend(
-                            batch.iter().map(|p| {
+            .route(
+                "/collections/{collection}/points",
+                post(
+                    |State(peer): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                        let ids: Vec<String> = serde_json::from_value(body["ids"].clone()).unwrap();
+                        let found: Vec<_> = {
+                            let points = peer.points.lock().unwrap();
+                            ids.iter()
+                                .filter(|id| points.contains_key(*id))
+                                .map(|id| json!({"id":id}))
+                                .collect()
+                        };
+                        peer.calls.lock().unwrap().push(Call::Lookup(ids));
+                        Json(result(json!(found)))
+                    },
+                )
+                .put(
+                    |State(peer): State<Arc<PeerState>>, Json(body): Json<Value>| async move {
+                        let batch = body["points"].as_array().unwrap();
+                        let key = batch[0]["payload"]["source_key"].as_str().unwrap();
+                        assert!(batch.iter().all(|p| p["payload"]["source_key"] == key));
+                        assert!(batch.iter().all(|p| {
+                            p["vector"].as_array().is_some_and(|v| {
+                                v.len() == luggage_ollama::model().dimensions() as usize
+                                    && v.iter().all(Value::is_number)
+                            })
+                        }));
+                        let ids: Vec<_> = batch
+                            .iter()
+                            .map(|p| p["id"].as_str().unwrap().to_owned())
+                            .collect();
+                        peer.calls.lock().unwrap().push(Call::Upsert(ids));
+                        let batch_no = usize::from(peer.point_count(key) != 0) + 1;
+                        if let Some(gate) = peer.take_gate(Upsert(batch_no), |target| target == key)
+                            && !gate.pause().await
+                        {
+                            return Response::new(Body::new(LostBody));
+                        }
+                        {
+                            let mut points = peer.points.lock().unwrap();
+                            points.extend(batch.iter().map(|p| {
                                 (p["id"].as_str().unwrap().to_owned(), p["payload"].clone())
-                            }),
-                        );
-                    }
-                    if peer
-                        .pause(LostReply, |target| target == key)
-                        .await
-                        .is_some()
-                    {
-                        return Response::new(Body::new(LostBody));
-                    }
-                    Json(result(json!({"status":"completed"}))).into_response()
-                },
-            ),
-        )
-        .with_state(peer);
+                            }));
+                        }
+                        if let Some(gate) = peer.take_gate(LostReply, |target| target == key) {
+                            gate.pause().await;
+                            return Response::new(Body::new(LostBody));
+                        }
+                        Json(result(json!({"status":"completed"}))).into_response()
+                    },
+                ),
+            )
+            .with_state(peer);
     [Peer::serve(ollama, embedding), Peer::serve(qdrant, index)]
 }
 
@@ -363,7 +490,7 @@ struct Snapshot {
 }
 
 struct Case {
-    n: usize,
+    window: Window,
     revision: i64,
     key: String,
     good: String,
@@ -372,15 +499,20 @@ struct Case {
 }
 
 impl Case {
-    fn new(db: &Connection, n: usize) -> Self {
+    fn new(db: &Connection, window: Window) -> Self {
+        let n = window as usize;
         let key = format!("target-{n:02}");
         let good = format!("witness-{n:02}");
-        let body = (0..PAGES)
+        let mut body: String = (0..PAGES)
             .map(|p| format!("# Section {p}\n\n{key} note {p}\n\n"))
             .collect();
+        if window.replacement() {
+            body.push_str(&format!("currentedition{n}\n"));
+        }
         Self {
-            n,
-            revision: count(db, "SELECT coalesce(max(id),0)+1 FROM revisions"),
+            window,
+            revision: count(db, "SELECT coalesce(max(id),0)+1 FROM revisions")
+                + i64::from(window.replacement()),
             key,
             good,
             body,
@@ -388,8 +520,19 @@ impl Case {
         }
     }
 
+    fn third(&self) -> Option<String> {
+        (self.window == Window::Fanout).then(|| format!("z-{}", self.good))
+    }
+
     fn input(&self) -> Value {
-        json!({"request_id":self.request,"sources":[{"key":self.key,"content":self.body},{"key":self.good,"content":self.good}]})
+        let mut sources = vec![
+            json!({"key":self.key,"content":self.body}),
+            json!({"key":self.good,"content":self.good}),
+        ];
+        if let Some(key) = self.third() {
+            sources.push(json!({"key":key,"content":key}));
+        }
+        json!({"request_id":self.request,"sources":sources})
     }
 
     fn submit(&self, server: &Server) -> String {
@@ -477,38 +620,92 @@ impl Case {
         .unwrap();
     }
 
-    fn snapshot(&self, vault: &Vault, server: &Server, id: &str) -> Snapshot {
+    fn old_content(&self) -> String {
+        format!("oldedition{}", self.window as usize)
+    }
+
+    fn assert_replacement_search(&self, server: &Server, committed: bool) {
+        let old = self.old_content();
+        if committed {
+            let reply = server.tool("luggage_search", json!({"mode":"lexical","query":old}));
+            assert_eq!(
+                reply["result"]["structuredContent"]["hits"],
+                json!([]),
+                "{reply}"
+            );
+            let current = format!("currentedition{}", self.window as usize);
+            let reply = server.tool("luggage_search", json!({"mode":"lexical","query":current}));
+            let hits = reply["result"]["structuredContent"]["hits"]
+                .as_array()
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{reply}");
+            assert!(
+                hits[0]["excerpt"].as_str().unwrap().contains(&current),
+                "{reply}"
+            );
+        } else {
+            assert_lexical(server, &old, &old);
+        }
+    }
+
+    fn snapshot(&self, vault: &Vault, server: &Server, id: &str, killed: bool) -> Snapshot {
         let Vault { db, peer, .. } = vault;
-        let terminal = terminal(server, id);
+        let receipt = terminal(server, id);
+        let extraction_failed = self.window == Window::ExtractionFailed;
+        let indexing_failed = self.window == Window::IndexFailed;
         assert_eq!(
-            terminal["state"],
-            if self.n == 15 {
+            receipt["state"],
+            if extraction_failed || indexing_failed {
                 "partially_succeeded"
             } else {
                 "succeeded"
             }
         );
-        self.finished(db, id, (16..=17).contains(&self.n));
-        assert_eq!(self.members(db), [self.revision, self.revision + 1]);
+        if indexing_failed {
+            assert_eq!(receipt["sources"][0]["lexical"], "ready");
+            assert_eq!(receipt["sources"][0]["semantic"], "failed");
+            assert_eq!(receipt["sources"][1]["semantic"], "ready");
+        }
+        let third = self.third();
+        let retries: &[&str] = if !self.window.retry() {
+            &[]
+        } else if killed && self.window == Window::IndexRetryReset {
+            // Startup repairs the pending semantic child directly; extraction is already ready.
+            &["semantic"]
+        } else {
+            &["revision", "semantic"]
+        };
+        self.finished(db, id, retries);
+        if killed && self.window == Window::IndexRetryReset {
+            assert!(Self::workflow(db, &format!("revision-{}-retry-1", self.revision)).is_none());
+        }
+        let end = self.revision + 1 + i64::from(third.is_some());
+        assert_eq!(self.members(db), (self.revision..=end).collect::<Vec<_>>());
+        let start = self.revision - i64::from(self.window.replacement());
+        let old = self.old_content();
+        let mut expected_originals = vec![self.body.as_bytes(), self.good.as_bytes()];
+        if self.window.replacement() {
+            expected_originals.insert(0, old.as_bytes());
+        }
+        if let Some(key) = &third {
+            expected_originals.push(key.as_bytes());
+        }
         let originals = rows(
             db,
             &format!(
                 "SELECT o.original FROM originals o WHERE revision_id BETWEEN {} AND {} ORDER BY revision_id",
-                self.revision,
-                self.revision + 1
+                start, end
             ),
             |r| r.get::<_, Vec<u8>>(0),
         );
-        assert_eq!(originals, [self.body.as_bytes(), self.good.as_bytes()]);
-        let filter = format!(
-            "m.revision_id BETWEEN {} AND {}",
-            self.revision,
-            self.revision + 1
-        );
+        assert_eq!(originals, expected_originals);
+        let filter = format!("m.revision_id BETWEEN {start} AND {end}");
+        // Normalize to the target revision so isolated and rolling lanes compare directly.
+        let relative = format!("m.revision_id-{}", self.revision);
         let memories = rows(
             db,
             &format!(
-                "SELECT m.revision_id,m.position,m.heading,m.body FROM memories m WHERE {filter} ORDER BY 1,2"
+                "SELECT {relative},m.position,m.heading,m.body FROM memories m WHERE {filter} ORDER BY 1,2"
             ),
             |r| {
                 Ok((
@@ -522,7 +719,7 @@ impl Case {
         let tokens = rows(
             db,
             &format!(
-                "SELECT m.revision_id,m.position,t.term,t.offset FROM tokens t JOIN memories m ON m.id=t.doc WHERE {filter} ORDER BY 1,2,4,3"
+                "SELECT {relative},m.position,t.term,t.offset FROM tokens t JOIN memories m ON m.id=t.doc WHERE {filter} ORDER BY 1,2,4,3"
             ),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         );
@@ -530,11 +727,36 @@ impl Case {
             .unwrap();
         let target = peer.points_for(&self.key);
         let good = peer.points_for(&self.good);
+        let third_points = third
+            .as_ref()
+            .map_or_else(BTreeMap::new, |key| peer.points_for(key));
         assert_eq!(good.len(), 1);
-        assert_eq!(target.len(), if self.n == 15 { 0 } else { PAGES });
-        assert_eq!(memories.len(), target.len() + good.len());
+        assert_eq!(third_points.len(), usize::from(third.is_some()));
+        let target_points = if extraction_failed {
+            0
+        } else if indexing_failed {
+            16
+        } else {
+            PAGES
+        };
+        assert_eq!(
+            target.len(),
+            target_points + usize::from(self.window.replacement())
+        );
+        let target_memory_count = if extraction_failed { 0 } else { PAGES };
+        assert_eq!(
+            memories.len(),
+            target_memory_count
+                + 1
+                + usize::from(third.is_some())
+                + usize::from(self.window.replacement())
+        );
         assert_eq!(memories.last().unwrap().2, None);
-        for (position, (_, _, heading, _)) in memories[..target.len()].iter().enumerate() {
+        if self.window.replacement() {
+            assert_eq!(memories[0], (-1, 0, None, old));
+            self.assert_replacement_search(server, true);
+        }
+        for (position, (_, _, heading, _)) in memories.iter().filter(|row| row.0 == 0).enumerate() {
             assert_eq!(
                 heading.as_deref(),
                 Some(format!("Section {position}").as_str())
@@ -545,27 +767,32 @@ impl Case {
                 db,
                 "SELECT count(*) FROM sources WHERE active_revision_id=$r"
             ),
-            i64::from(self.n != 15)
+            i64::from(!extraction_failed)
         );
         Snapshot {
             memories,
             tokens,
-            points: target.into_iter().chain(good).collect(),
-            sources: terminal["sources"].clone(),
+            points: target.into_iter().chain(good).chain(third_points).collect(),
+            sources: receipt["sources"].clone(),
         }
     }
 
-    fn finished(&self, db: &Connection, job: &str, retried: bool) {
+    fn finished(&self, db: &Connection, job: &str, retries: &[&str]) {
         let mut ids = vec![format!("job-{job}")];
         for prefix in ["revision", "semantic"] {
             ids.extend([
                 format!("{prefix}-{}", self.revision),
                 format!("{prefix}-{}", self.revision + 1),
             ]);
-            if retried {
-                ids.push(format!("{prefix}-{}-retry-1", self.revision));
+            if self.third().is_some() {
+                ids.push(format!("{prefix}-{}", self.revision + 2));
             }
         }
+        ids.extend(
+            retries
+                .iter()
+                .map(|prefix| format!("{prefix}-{}-retry-1", self.revision)),
+        );
         until(&format!("workflows did not finish: {ids:?}"), || {
             ids.iter()
                 .all(|id| Self::workflow(db, id).as_deref() == Some("SUCCESS"))
@@ -577,12 +804,18 @@ impl Case {
         let receipt = terminal(server, id);
         assert_eq!(receipt["state"], "partially_succeeded");
         assert_eq!(receipt["sources"][0]["key"], self.key);
-        assert_eq!(receipt["sources"][0]["lexical"], "failed");
+        assert_eq!(
+            receipt["sources"][0]["lexical"],
+            if self.window.index_retry() {
+                "ready"
+            } else {
+                "failed"
+            }
+        );
         assert_eq!(receipt["sources"][0]["semantic"], "failed");
         assert_eq!(receipt["sources"][1]["key"], self.good);
         assert_eq!(receipt["sources"][1]["semantic"], "ready");
-        self.finished(db, id, false);
-        db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
+        self.finished(db, id, &[]);
     }
 
     fn retry(&self, server: &Server, id: &str) {
@@ -594,18 +827,18 @@ impl Case {
     }
 
     // Same predicates on both sides of SIGKILL: an uncommitted successor is not visible.
-    fn at_boundary(&self, vault: &Vault, window: usize) -> bool {
+    fn at_boundary(&self, vault: &Vault, window: Window) -> bool {
         let Vault { db, peer, .. } = vault;
         let job = self.job(db);
         let r = self.revision;
         let revision = format!("revision-{r}");
         let semantic = format!("semantic-{r}");
-        let semantic_attempt = if self.n == 17 {
+        let semantic_attempt = if self.window.retry() {
             format!("{semantic}-retry-1")
         } else {
             semantic.clone()
         };
-        if window == 1 {
+        if window == Window::Acceptance {
             return job.is_none()
                 && ["originals", "job_revisions"].iter().all(|table| {
                     self.target_rows(
@@ -654,21 +887,22 @@ impl Case {
         };
         let retries = || self.target_rows(db, "SELECT retries FROM revisions WHERE id=$r");
         match window {
-            2 => {
+            Window::Accepted => {
                 self.members(db) == [r, r + 1]
                     && lexical("pending")
                     && Self::workflow(db, &parent).is_none()
             }
-            3 => {
+            Window::Parent => {
                 Self::workflow(db, &parent).as_deref() == Some("PENDING")
                     && checkpoints() == 0
                     && Self::workflow(db, &revision).is_none()
             }
-            4 => {
+            Window::Fanout => {
                 Self::workflow(db, &parent).as_deref() == Some("PENDING")
                     && checkpoints() == 1
                     && Self::workflow(db, &revision).is_some()
                     && Self::workflow(db, &format!("revision-{}", r + 1)).is_some()
+                    && Self::workflow(db, &format!("revision-{}", r + 2)).is_none()
                     && count(
                         db,
                         &format!(
@@ -676,55 +910,75 @@ impl Case {
                         ),
                     ) == 1
             }
-            5 => {
+            Window::ExtractionOpen | Window::ReplacementOpen => {
                 Self::workflow(db, &revision).as_deref() == Some("PENDING")
                     && lexical("pending")
                     && indexed("pending")
                     && mems() == 0
                     && active() == 0
                     && !Self::has_step(db, &revision, "extract-revision")
+                    && (window != Window::ReplacementOpen
+                        || self.target_rows(
+                            db,
+                            "SELECT count(*) FROM sources WHERE active_revision_id=$r-1",
+                        ) == 1)
             }
-            6 => {
+            Window::ExtractionCommitted | Window::ReplacementCommitted => {
                 extracted()
                     && indexed("pending")
                     && !Self::has_step(db, &revision, "extract-revision")
             }
-            7 => {
+            Window::StartSemantic => {
                 extracted()
                     && Self::has_step(db, &revision, "extract-revision")
                     && Self::workflow(db, &semantic).is_none()
             }
-            8 | 9 => indexing() && points() == 0,
-            10 | 11 => indexing() && points() == 16,
-            12 => indexing() && points() == PAGES,
-            13 | 14 => {
+            Window::Embedding | Window::BeforeUpsert => indexing() && points() == 0,
+            Window::AfterUpsert | Window::SecondBatch => indexing() && points() == 16,
+            Window::ReadinessOpen => indexing() && points() == PAGES,
+            Window::ReadinessCommitted | Window::IndexCheckpointed => {
                 extracted()
                     && indexed("ready")
                     && points() == PAGES
                     && Self::workflow(db, &semantic).as_deref() == Some("PENDING")
-                    && Self::has_step(db, &semantic, "index-revision") == (self.n == 14)
+                    && Self::has_step(db, &semantic, "index-revision")
+                        == (window == Window::IndexCheckpointed)
             }
-            15 => {
+            Window::ExtractionFailed => {
                 lexical("failed")
                     && indexed("failed")
                     && mems() == 0
                     && points() == 0
                     && !Self::has_step(db, &revision, "extract-revision")
             }
-            16 => {
+            Window::IndexFailed => {
+                extracted()
+                    && indexed("failed")
+                    && points() == 16
+                    && Self::workflow(db, &semantic).as_deref() == Some("PENDING")
+                    && !Self::has_step(db, &semantic, "index-revision")
+                    && self.target_rows(
+                        db,
+                        "SELECT count(*) FROM revisions WHERE id=$r+1 AND semantic='ready'",
+                    ) == 1
+            }
+            Window::ExtractionRetryReset | Window::IndexRetryReset => {
                 retries() == 1
-                    && lexical("pending")
                     && indexed("pending")
-                    && mems() == 0
+                    && (if window.index_retry() {
+                        extracted() && points() == 16
+                    } else {
+                        lexical("pending") && mems() == 0
+                    })
                     && Self::workflow(db, &format!("{revision}-retry-1")).is_none()
             }
-            17 => {
+            Window::ExtractionRetryRuns | Window::IndexRetryRuns => {
                 retries() == 1
                     && indexing()
-                    && points() == 0
+                    && points() == (if window.index_retry() { 16 } else { 0 })
                     && Self::has_step(db, &format!("{revision}-retry-1"), "extract-revision")
             }
-            _ => unreachable!(),
+            Window::Acceptance | Window::Repeated => unreachable!(),
         }
     }
 }
@@ -738,14 +992,54 @@ fn recovery(
     let Vault {
         db, peer, fixture, ..
     } = vault;
-    let retry = (16..=17).contains(&case.n);
-    if (15..=17).contains(&case.n) {
+    let window = case.window;
+    let old_points = window.replacement().then(|| {
+        let id = submit(
+            &server,
+            &format!("old-{}", case.request),
+            &[(&case.key, &case.old_content())],
+        );
+        succeeded(&server, &id);
+        case.assert_replacement_search(&server, false);
+        let points = peer.points_for(&case.key);
+        assert_eq!(points.len(), 1);
+        points
+    });
+    let extraction_refusal = matches!(
+        window,
+        Window::ExtractionFailed | Window::ExtractionRetryReset | Window::ExtractionRetryRuns
+    );
+    if extraction_refusal {
         case.refuse(db);
     }
-    let prior = retry.then(|| {
+    if window == Window::IndexFailed || window.index_retry() {
+        *peer.refuse_embed.lock().unwrap() = Some(format!("{} note 16", case.key));
+    }
+    let prior = window.retry().then(|| {
         let id = case.submit(&server);
         case.partial(db, &server, &id);
+        if extraction_refusal {
+            db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
+        }
         (id, peer.points_for(&case.good))
+    });
+    let memory_ids = || {
+        rows(
+            db,
+            &format!(
+                "SELECT id FROM memories WHERE revision_id={} ORDER BY position",
+                case.revision
+            ),
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let index_retry = window.index_retry().then(|| {
+        *peer.refuse_embed.lock().unwrap() = None;
+        let points = peer.points_for(&case.key);
+        assert_eq!(points.len(), 16);
+        let memories = memory_ids();
+        assert_eq!(memories.len(), PAGES);
+        (points, memories, peer.calls.lock().unwrap().len())
     });
     let mut entered = None;
     if let Some(hold) = hold {
@@ -758,7 +1052,7 @@ fn recovery(
     let id = if let Some((id, _)) = &prior {
         case.retry(&server, id);
         Some(id.clone())
-    } else if case.n == 1 && hold.is_some() {
+    } else if window == Window::Acceptance && hold.is_some() {
         let request = server
             .request(reqwest::Method::POST, "/mcp")
             .json(&tool_request("luggage_ingest", case.input()));
@@ -768,7 +1062,11 @@ fn recovery(
         Some(case.submit(&server))
     };
     let id = if let Some(hold) = hold {
-        let mut window = if case.n == REPEATED { 2 } else { case.n };
+        let mut boundary = if window == Window::Repeated {
+            Window::Accepted
+        } else {
+            window
+        };
         let mut hold = hold;
         let mut kills = 0;
         loop {
@@ -790,17 +1088,24 @@ fn recovery(
                                     })
                             })
                         });
-                        (found && case.at_boundary(vault, window)).then_some(())
+                        (found && case.at_boundary(vault, boundary)).then_some(())
                     });
                     None
                 }
                 _ => Some(entered.take().unwrap().recv_timeout(DEADLINE).unwrap()),
             };
-            assert!(case.at_boundary(vault, window), "wrong pre-kill state");
+            assert!(case.at_boundary(vault, boundary), "wrong pre-kill state");
+            if window.replacement() {
+                case.assert_replacement_search(&server, window == Window::ReplacementCommitted);
+                assert_eq!(Some(peer.points_for(&case.key)), old_points);
+            }
             server.child.kill().unwrap();
             let killed: ExitStatus = run::wait(&mut server.child, Duration::from_secs(3));
             assert_eq!(killed.signal(), Some(9));
-            assert!(case.at_boundary(vault, window), "wrong post-kill state");
+            assert!(case.at_boundary(vault, boundary), "wrong post-kill state");
+            if window.replacement() {
+                assert_eq!(Some(peer.points_for(&case.key)), old_points);
+            }
             if matches!(hold, Sql(..)) {
                 db.execute_batch("DROP TRIGGER matrix_hold; DROP TABLE matrix_signal")
                     .unwrap();
@@ -808,19 +1113,19 @@ fn recovery(
             // Dropping the release cancels pre-write/embedding requests, not a persisted PUT.
             drop(release);
             kills += 1;
-            if case.n != REPEATED || window == 10 {
+            if window != Window::Repeated || boundary == Window::AfterUpsert {
                 break;
             }
-            (window, hold) = if window == 2 {
-                (8, Embed)
+            (boundary, hold) = if boundary == Window::Accepted {
+                (Window::Embedding, Embed)
             } else {
-                (10, LostReply)
+                (Window::AfterUpsert, LostReply)
             };
             entered = Some(peer.arm(&case.key, hold));
             server = fixture.start();
         }
-        assert_eq!(kills, if case.n == REPEATED { 3 } else { 1 });
-        if case.n == 15 {
+        assert_eq!(kills, if window == Window::Repeated { 3 } else { 1 });
+        if window == Window::ExtractionFailed {
             db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
         }
         db.execute_batch("INSERT INTO memory_fts(memory_fts,rank) VALUES('integrity-check',1)")
@@ -836,12 +1141,42 @@ fn recovery(
     } else {
         id.unwrap()
     };
-    let snapshot = case.snapshot(vault, &server, &id);
-    if case.n == 15 && hold.is_none() {
+    let snapshot = case.snapshot(vault, &server, &id, hold.is_some());
+    if window == Window::ExtractionFailed && hold.is_none() {
         db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
     }
-    if (15..=17).contains(&case.n) {
+    if window == Window::IndexFailed {
+        *peer.refuse_embed.lock().unwrap() = None;
         assert_calls(peer, &case.good, 1, 1, 1);
+    }
+    if window == Window::ExtractionFailed {
+        // The witness may have stored its point but not its vault readiness at SIGKILL.
+        let [embed, lookup, upsert] = call_counts(peer, &case.good);
+        assert_eq!((embed, upsert), (1, 1));
+        assert!((1..=1 + usize::from(hold.is_some())).contains(&lookup));
+    }
+    if window.retry() {
+        assert_calls(peer, &case.good, 1, 1, 1);
+    }
+    if let Some((points, memories, from)) = index_retry {
+        assert_eq!(memory_ids(), memories);
+        assert_retry_reused_batch(peer, &case.key, &points, from, hold == Some(Embed));
+    }
+    if let Some(old) = old_points {
+        for (id, payload) in old {
+            assert_eq!(snapshot.points.get(&id), Some(&payload));
+        }
+        assert_calls(peer, &case.key, 3, 3, 3);
+    }
+    if window == Window::Repeated && hold.is_some() {
+        // The first kill preceded fan-out. The second interrupted the first embed;
+        // the third stored its point batch before recovery confirmed it by lookup.
+        assert_calls(peer, &case.key, 3, 4, 2);
+        // The independently scheduled witness can be interrupted by either later kill.
+        let [embed, lookup, upsert] = call_counts(peer, &case.good);
+        assert!((1..=3).contains(&lookup), "witness lookups: {lookup}");
+        assert!((1..=lookup).contains(&embed), "witness embeds: {embed}");
+        assert!((1..=embed).contains(&upsert), "witness upserts: {upsert}");
     }
     if let Some((_, points)) = prior {
         assert_eq!(peer.points_for(&case.good), points);
@@ -852,7 +1187,7 @@ fn recovery(
     (server, snapshot)
 }
 
-fn assert_calls(peer: &PeerState, key: &str, embed: usize, lookup: usize, upsert: usize) {
+fn call_counts(peer: &PeerState, key: &str) -> [usize; 3] {
     let points = peer.points.lock().unwrap();
     let calls = peer.calls.lock().unwrap();
     let mut counts = [0; 3];
@@ -871,11 +1206,63 @@ fn assert_calls(peer: &PeerState, key: &str, embed: usize, lookup: usize, upsert
                 .any(|id| points.get(id).is_some_and(|p| p["source_key"] == key)),
         );
     }
+    counts
+}
+
+fn assert_calls(peer: &PeerState, key: &str, embed: usize, lookup: usize, upsert: usize) {
     assert_eq!(
-        counts,
+        call_counts(peer, key),
         [embed, lookup, upsert],
         "{key}: embed/lookup/upsert"
     );
+}
+
+fn assert_retry_reused_batch(
+    peer: &PeerState,
+    key: &str,
+    confirmed: &BTreeMap<String, Value>,
+    from: usize,
+    interrupted: bool,
+) {
+    let points = peer.points_for(key);
+    for (id, payload) in confirmed {
+        assert_eq!(points.get(id), Some(payload));
+    }
+    let calls = peer.calls.lock().unwrap();
+    let mut lookups = [0; 2];
+    let mut embeds = 0;
+    let mut upserts = 0;
+    for call in &calls[from..] {
+        match call {
+            Call::Lookup(ids) if ids.iter().any(|id| points.contains_key(id)) => {
+                let first = ids.iter().all(|id| confirmed.contains_key(id));
+                assert_eq!(ids.len(), if first { 16 } else { PAGES - 16 });
+                assert!(first || ids.iter().all(|id| !confirmed.contains_key(id)));
+                lookups[usize::from(!first)] += 1;
+            }
+            Call::Embed(inputs) if inputs.iter().any(|input| input.contains(key)) => {
+                assert_eq!(inputs.len(), PAGES - 16, "retry embedded a confirmed batch");
+                assert!(
+                    inputs.iter().all(|input| {
+                        (16..PAGES).any(|n| input.contains(&format!("{key} note {n}")))
+                    }),
+                    "retry embedded a confirmed input: {inputs:?}"
+                );
+                embeds += 1;
+            }
+            Call::Upsert(ids) if ids.iter().any(|id| points.contains_key(id)) => {
+                assert_eq!(ids.len(), PAGES - 16);
+                assert!(
+                    ids.iter().all(|id| !confirmed.contains_key(id)),
+                    "retry rewrote a confirmed point"
+                );
+                upserts += 1;
+            }
+            _ => {}
+        }
+    }
+    let attempts = 1 + usize::from(interrupted);
+    assert_eq!((lookups, embeds, upserts), ([attempts; 2], attempts, 1));
 }
 
 fn assert_reconciled(peer: &PeerState, key: &str) {
@@ -945,20 +1332,22 @@ fn assert_no_unexpected_rows(vault: &Vault, snapshots: &[Snapshot]) {
 fn ordered_lane(kill: bool) -> Vec<Snapshot> {
     let (vault, mut server) = Vault::start();
     let mut cases = Vec::new();
-    for (i, (name, hold)) in WINDOWS
-        .into_iter()
-        .chain([("same job interrupted three times", WINDOWS[1].1)])
-        .enumerate()
-    {
-        let n = i + 1;
+    let mut jobs = 0;
+    for (window, name, hold) in WINDOWS.into_iter().chain([(
+        Window::Repeated,
+        "same job interrupted three times",
+        WINDOWS[1].2,
+    )]) {
+        let n = window as usize;
         eprintln!(
             "{} window {n}: {name}",
             if kill { "rolling" } else { "control" }
         );
-        let case = Case::new(&vault.db, n);
+        let case = Case::new(&vault.db, window);
         let (resumed, observed) = recovery(&vault, server, &case, kill.then_some(hold));
         server = resumed;
-        assert_eq!(count(&vault.db, "SELECT count(*) FROM jobs"), n as i64);
+        jobs += 1 + i64::from(window.replacement());
+        assert_eq!(count(&vault.db, "SELECT count(*) FROM jobs"), jobs);
         cases.push((case, observed));
     }
     let final_state: Vec<_> = cases
@@ -966,7 +1355,7 @@ fn ordered_lane(kill: bool) -> Vec<Snapshot> {
         .map(|(case, observed)| {
             let id = case.job(&vault.db).unwrap();
             assert_eq!(
-                case.snapshot(&vault, &server, &id),
+                case.snapshot(&vault, &server, &id, kill),
                 observed,
                 "later work changed {}",
                 case.request
@@ -982,14 +1371,16 @@ fn ordered_lane(kill: bool) -> Vec<Snapshot> {
 fn isolated_lane() -> Vec<Snapshot> {
     WINDOWS
         .into_iter()
-        .enumerate()
-        .map(|(i, (name, hold))| {
-            let n = i + 1;
+        .map(|(window, name, hold)| {
+            let n = window as usize;
             eprintln!("isolated window {n}: {name}");
             let (isolated, server) = Vault::start();
-            let case = Case::new(&isolated.db, n);
+            let case = Case::new(&isolated.db, window);
             let (mut resumed, actual) = recovery(&isolated, server, &case, Some(hold));
-            assert_eq!(count(&isolated.db, "SELECT count(*) FROM jobs"), 1);
+            assert_eq!(
+                count(&isolated.db, "SELECT count(*) FROM jobs"),
+                1 + i64::from(window.replacement())
+            );
             assert_no_unexpected_rows(&isolated, std::slice::from_ref(&actual));
             resumed.terminate();
             actual
@@ -1013,33 +1404,34 @@ fn ingestion_kill_matrix() {
         expected.pop().unwrap(),
         "same job interrupted three times"
     );
-    for (i, ((mut expected, rolling), isolated)) in
+    for (i, ((expected, rolling), isolated)) in
         expected.into_iter().zip(rolling).zip(isolated).enumerate()
     {
         let n = i + 1;
         assert_eq!(rolling, expected, "window {n} in sequence");
-        // Fresh vaults start at revision 1; the control retains all earlier jobs.
-        let shift = (2 * i) as i64;
-        for (r, ..) in &mut expected.memories {
-            *r -= shift;
-        }
-        for (r, ..) in &mut expected.tokens {
-            *r -= shift;
-        }
         assert_eq!(isolated, expected, "window {n} isolated");
     }
 }
 
 #[test]
+fn indexing_retry_reuses_confirmed_batch() {
+    let (vault, server) = Vault::start();
+    let case = Case::new(&vault.db, Window::IndexRetryReset);
+    let (mut server, snapshot) = recovery(&vault, server, &case, None);
+    assert_no_unexpected_rows(&vault, &[snapshot]);
+    server.terminate();
+}
+
+#[test]
 fn lost_vector_reply_is_reconciled_without_restart() {
     let (vault, server) = Vault::start();
-    let case = Case::new(&vault.db, 10);
+    let case = Case::new(&vault.db, Window::AfterUpsert);
     let receive = vault.peer.arm(&case.key, LostReply);
     let id = case.submit(&server);
     let release = receive.recv_timeout(DEADLINE).unwrap();
-    assert!(case.at_boundary(&vault, 10));
+    assert!(case.at_boundary(&vault, Window::AfterUpsert));
     release.send(()).unwrap();
-    case.snapshot(&vault, &server, &id);
+    case.snapshot(&vault, &server, &id, false);
     assert_reconciled(&vault.peer, &case.key);
     let logs = server.stop_and_logs();
     let failures = logs
