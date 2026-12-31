@@ -109,14 +109,12 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         ),
     ] {
         let request = RequestId::new("request-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
-            panic!("unaccepted job started")
-        })
-        .submit(
-            request.clone(),
-            vec![(SourceKey::new("s".into()).unwrap(), "é".as_bytes().to_vec())],
-        )
-        .unwrap_err();
+        let error = Ingestion::new(FailingStore(failure), RejectStart)
+            .submit(
+                request.clone(),
+                vec![(SourceKey::new("s".into()).unwrap(), "é".as_bytes().to_vec())],
+            )
+            .unwrap_err();
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation, "ingest");
         assert_eq!(error.cause, cause);
@@ -125,11 +123,9 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.request_id, Some(request));
         assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
         let job = JobId::new("job-1".into()).unwrap();
-        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
-            panic!("unaccepted job started")
-        })
-        .job(job.clone())
-        .unwrap_err();
+        let error = Ingestion::new(FailingStore(failure), RejectStart)
+            .job(job.clone())
+            .unwrap_err();
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation, "job");
         assert_eq!(error.cause, cause);
@@ -137,11 +133,9 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
         assert_eq!(error.effect, NotApplied);
         assert_eq!(error.job_id.as_ref(), Some(&job));
         assert_eq!(error.diagnostic_code, Some(ADAPTER_DIAGNOSTIC));
-        let error = Ingestion::new(FailingStore(failure), |_: &JobId, _| {
-            panic!("unconfirmed retry started")
-        })
-        .retry_failed(job.clone())
-        .unwrap_err();
+        let error = Ingestion::new(FailingStore(failure), RejectStart)
+            .retry_failed(job.clone())
+            .unwrap_err();
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation, "retry");
         assert_eq!(error.cause, cause);
@@ -157,11 +151,20 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
     }
 }
 
+struct RejectStart;
+impl luggage_application::WorkflowStart for RejectStart {
+    fn start_job(&self, _: &JobId) {
+        panic!("unaccepted job started");
+    }
+
+    fn start_retry(&self, _: &JobId, _: luggage_application::RevisionAttempt) {
+        panic!("unconfirmed retry started");
+    }
+}
+
 #[test]
 fn invalid_source_sets_never_reach_the_store() {
-    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), |_: &JobId, _| {
-        panic!("invalid job started")
-    });
+    let ingestion = Ingestion::new(FailingStore(StoreFailure::Other), RejectStart);
     let key = SourceKey::new("same".into()).unwrap();
     for (sources, cause) in [
         (vec![], "empty_sources"),

@@ -74,8 +74,12 @@ where
                 .map_err(|_| Error::app("job revisions read failed"))?;
             drop(slot);
             for id in revisions {
-                ctx.start_workflow::<_, ()>(REVISIONS, id.get(), revision_options(id.into()))
-                    .await?;
+                ctx.start_workflow::<_, ()>(
+                    REVISIONS,
+                    id.get(),
+                    revision_options(RevisionAttempt::first(id)),
+                )
+                .await?;
             }
             Ok(())
         }

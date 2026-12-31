@@ -78,7 +78,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
     let body = format!("needle {} {word}", "a ".repeat(33));
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: &body,
                 heading: None,
@@ -124,7 +124,7 @@ fn expired_search_leaves_the_connection_usable() {
     let (_, revision) = submit_revision(&store, "expired", 1);
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: "needle",
                 heading: None,
@@ -178,8 +178,11 @@ fn pending_revision_without_original_is_corrupt() {
         [revision.get()],
     )
     .unwrap();
-    let error =
-        luggage_domain::DomainError::from(store.pending_original(revision.into()).unwrap_err());
+    let error = luggage_domain::DomainError::from(
+        store
+            .pending_original(luggage_application::RevisionAttempt::first(revision))
+            .unwrap_err(),
+    );
     assert_eq!(
         (error.operation, error.cause),
         ("extract", "storage_corrupt")
@@ -199,7 +202,7 @@ fn duplicate_memory_position_in_one_revision_is_refused() {
     let (_, revision) = submit_revision(&store, "duplicate", 1);
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: "first",
                 heading: None,
@@ -233,7 +236,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
         let path = dir.path().join("vault");
         let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap(), luggage_contracts::model()).unwrap();
         let (_, old) = submit_revision(&store, "old", 1);
-        store.complete_revision(old.into(), &[Memory {text: "needle old", heading: None}]).unwrap();
+        store.complete_revision(luggage_application::RevisionAttempt::first(old), &[Memory {text: "needle old", heading: None}]).unwrap();
         let (job, next) = submit_revision(&store, "new", 2);
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, memory_fts, instance);").unwrap();
@@ -242,7 +245,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
             Memory {text: "needle alpha", heading: None},
             Memory {text: "needle beta", heading: Some("beta".into())},
         ];
-        let error = DomainError::from(store.complete_revision(next.into(), &memories).unwrap_err());
+        let error = DomainError::from(store.complete_revision(luggage_application::RevisionAttempt::first(next), &memories).unwrap_err());
         assert_eq!(
             (error.operation, error.cause, error.effect, error.retryability),
             ("extract", "storage_constraint", effect, Retryability::Permanent)
@@ -262,7 +265,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
         ).unwrap();
         assert_eq!((rows, indexed), (0, 0), "{setup}");
         db.execute_batch("DROP TRIGGER fault").unwrap();
-        store.complete_revision(next.into(), &memories).unwrap();
+        store.complete_revision(luggage_application::RevisionAttempt::first(next), &memories).unwrap();
         assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Ready);
         let mut hits = store.search(&query, deadline()).unwrap().hits;
         hits.sort_unstable_by_key(|hit| hit.position);
@@ -296,7 +299,12 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
         .collect::<Vec<_>>();
     memories[10].text = "needle needle needle";
     memories[11].text = "needle with plenty of filler to rank behind every other result";
-    store.complete_revision(revision.into(), &memories).unwrap();
+    store
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(revision),
+            &memories,
+        )
+        .unwrap();
     let query = SearchQuery::new("needle".into()).unwrap();
     let positions = |store: &SqliteStore| {
         store
@@ -345,7 +353,12 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
         text,
         heading: None,
     });
-    store.complete_revision(revision.into(), &memories).unwrap();
+    store
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(revision),
+            &memories,
+        )
+        .unwrap();
     let search = |query: &str| {
         store
             .search(&SearchQuery::new(query.into()).unwrap(), deadline())
@@ -415,7 +428,7 @@ fn active_revision_follows_latest_ready_submission_not_completion_order() {
     let complete = |revision: luggage_domain::RevisionId, text| {
         store
             .complete_revision(
-                revision.into(),
+                luggage_application::RevisionAttempt::first(revision),
                 &[Memory {
                     text,
                     heading: None,
@@ -443,7 +456,9 @@ fn active_revision_follows_latest_ready_submission_not_completion_order() {
     complete(third, "needle third");
     complete(second, "needle second");
     complete(third, "needle third");
-    store.fail_revision(third.into()).unwrap();
+    store
+        .fail_revision(luggage_application::RevisionAttempt::first(third))
+        .unwrap();
     let hits = search("needle needle --");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].excerpt, "needle third");
@@ -472,7 +487,7 @@ fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
     let sparse = format!("{} late needle tail", "🧳".repeat(2 * 1024 * 1024));
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
                     text: &dense,
@@ -526,7 +541,7 @@ fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
     );
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: &text,
                 heading: None,
@@ -582,7 +597,7 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
     let huge_match = format!("a{}", "\u{308}".repeat(2048));
     store
         .complete_revision(
-            revision.into(),
+            luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
                     text: "foo bar NEAR col:x",
@@ -682,10 +697,23 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
     )
     .unwrap();
     let started = std::cell::RefCell::new(Vec::new());
-    let app = Ingestion::new(store, |id: &JobId, _| {
-        assert_eq!(observer.job(id).unwrap().lexical(), LexicalState::Pending);
-        started.borrow_mut().push(id.clone());
-    });
+    struct ObserveStart<F>(F);
+    impl<F: Fn(&JobId)> luggage_application::WorkflowStart for ObserveStart<F> {
+        fn start_job(&self, job: &JobId) {
+            (self.0)(job);
+        }
+
+        fn start_retry(&self, _: &JobId, _: luggage_application::RevisionAttempt) {
+            panic!("unexpected retry");
+        }
+    }
+    let app = Ingestion::new(
+        store,
+        ObserveStart(|id: &JobId| {
+            assert_eq!(observer.job(id).unwrap().lexical(), LexicalState::Pending);
+            started.borrow_mut().push(id.clone());
+        }),
+    );
     let submit = |id: &str, data: &[(&str, &[u8])]| {
         app.submit(
             RequestId::new(id.into()).unwrap(),
@@ -711,19 +739,27 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
         (revisions[1], "invalid_original_utf8"),
         (revisions[2], "extractor_panicked"),
     ] {
-        let error = extraction.run(revision.into()).unwrap_err();
+        let error = extraction
+            .run(luggage_application::RevisionAttempt::first(revision))
+            .unwrap_err();
         assert_eq!(
             (error.cause, error.retryability),
             (cause, luggage_domain::Retryability::Permanent)
         );
-        observer.fail_revision(revision.into()).unwrap();
-        extraction.run(revision.into()).unwrap();
+        observer
+            .fail_revision(luggage_application::RevisionAttempt::first(revision))
+            .unwrap();
+        extraction
+            .run(luggage_application::RevisionAttempt::first(revision))
+            .unwrap();
     }
     assert_eq!(
         observer.job(&mixed.job_id).unwrap().lexical(),
         LexicalState::Pending
     );
-    extraction.run(revisions[0].into()).unwrap();
+    extraction
+        .run(luggage_application::RevisionAttempt::first(revisions[0]))
+        .unwrap();
     let replay = submit("z", &[("a", b"valid"), ("b", &[0xff]), ("c", b"panic")]);
     assert_eq!(replay.lexical(), LexicalState::Failed);
     assert_eq!(
@@ -767,7 +803,7 @@ fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
     let heading = format!("x{}", "é".repeat(300));
     store
         .complete_revision(
-            store.job_revisions(&job).unwrap()[0].into(),
+            luggage_application::RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]),
             &[Memory {
                 text: "needle",
                 heading: Some(heading.clone()),

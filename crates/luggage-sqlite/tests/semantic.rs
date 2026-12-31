@@ -1,5 +1,7 @@
-use luggage_application::{ExtractionStore, Ingestion, IngestionStore, SemanticStore};
-use luggage_contracts::{CONTRACT_TEXT, model, semantic_store_contract};
+use luggage_application::{
+    ExtractionStore, Ingestion, IngestionStore, RevisionAttempt, SemanticStore, WorkflowStart,
+};
+use luggage_contracts::{CONTRACT_TEXT, NoWorkflowStart, model, semantic_store_contract};
 use luggage_domain::{
     DomainError, EffectStatus, EmbeddingModel, JobId, JobState, LexicalState, Memory, RequestId,
     RevisionId, SemanticState, SourceKey, VaultName,
@@ -12,7 +14,7 @@ fn vault() -> VaultName {
 }
 
 fn submit_note(store: &std::sync::Arc<SqliteStore>, key: &str) -> (JobId, RevisionId) {
-    let job = Ingestion::new(store.clone(), |_: &JobId, _| {})
+    let job = Ingestion::new(store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new(key.into()).unwrap(),
             vec![(
@@ -48,7 +50,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     ] {
         store
             .complete_revision(
-                id.into(),
+                RevisionAttempt::first(id),
                 &[Memory {
                     text: CONTRACT_TEXT,
                     heading: Some(heading),
@@ -58,8 +60,12 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         let memory = store.pending_memory(id, 0, 0, 8192).unwrap().unwrap();
         assert_eq!(memory.heading.as_deref(), expected);
     }
-    store.fail_revision(c_revision.into()).unwrap();
-    store.complete_revision(empty_revision.into(), &[]).unwrap();
+    store
+        .fail_revision(RevisionAttempt::first(c_revision))
+        .unwrap();
+    store
+        .complete_revision(RevisionAttempt::first(empty_revision), &[])
+        .unwrap();
     assert_eq!(store.unfinished_jobs().unwrap(), [a.clone(), b.clone()]);
     assert_eq!(store.job(&a).unwrap().state(), JobState::Accepted);
     assert_eq!(store.job(&empty).unwrap().state(), JobState::Succeeded);
@@ -100,7 +106,7 @@ fn retry_rolls_back_both_revisions_on_precommit_failures() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
     let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
-    let id = Ingestion::new(store.clone(), |_: &JobId, _| {})
+    let id = Ingestion::new(store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new("retry-rollback".into()).unwrap(),
             ["one", "two"]
@@ -111,11 +117,21 @@ fn retry_rolls_back_both_revisions_on_precommit_failures() {
         .job_id;
     let revisions = store.job_revisions(&id).unwrap();
     for &revision in &revisions {
-        store.fail_revision(revision.into()).unwrap();
+        store
+            .fail_revision(RevisionAttempt::first(revision))
+            .unwrap();
     }
-    let retry = Ingestion::new(store.clone(), |_: &JobId, _| {
-        panic!("uncommitted retry scheduled")
-    });
+    struct RejectRetry;
+    impl WorkflowStart for RejectRetry {
+        fn start_job(&self, _: &JobId) {
+            panic!("unexpected job start");
+        }
+
+        fn start_retry(&self, _: &JobId, _: RevisionAttempt) {
+            panic!("uncommitted retry scheduled");
+        }
+    }
+    let retry = Ingestion::new(store.clone(), RejectRetry);
     let db = Connection::open(&path).unwrap();
     for (trigger, cause) in [
         (
@@ -189,7 +205,7 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
         let (job, revision) = submit_note(&store, key);
         store
             .complete_revision(
-                revision.into(),
+                RevisionAttempt::first(revision),
                 &[Memory {
                     text: "note",
                     heading: None,
@@ -204,9 +220,9 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
 
         let mark = || {
             if state == SemanticState::Ready {
-                store.mark_semantic_ready(revision.into())
+                store.mark_semantic_ready(RevisionAttempt::first(revision))
             } else {
-                store.mark_semantic_failed(revision.into())
+                store.mark_semantic_failed(RevisionAttempt::first(revision))
             }
         };
         let error = DomainError::from(mark().unwrap_err());
@@ -231,7 +247,7 @@ fn broken_source_reference_is_not_a_completed_revision() {
     let (job, revision) = submit_note(&store, "note");
     store
         .complete_revision(
-            revision.into(),
+            RevisionAttempt::first(revision),
             &[Memory {
                 text: "note",
                 heading: None,
@@ -247,7 +263,9 @@ fn broken_source_reference_is_not_a_completed_revision() {
         luggage_domain::DomainError::from(error).cause,
         "storage_corrupt"
     );
-    let error = store.mark_semantic_ready(revision.into()).unwrap_err();
+    let error = store
+        .mark_semantic_ready(RevisionAttempt::first(revision))
+        .unwrap_err();
     assert_eq!(
         luggage_domain::DomainError::from(error).cause,
         "storage_corrupt"
@@ -322,7 +340,10 @@ fn a_hole_in_memory_positions_is_corruption_not_the_end() {
         heading: None,
     };
     store
-        .complete_revision(revision.into(), &[memory("one"), memory("two")])
+        .complete_revision(
+            RevisionAttempt::first(revision),
+            &[memory("one"), memory("two")],
+        )
         .unwrap();
     let db = Connection::open(path).unwrap();
     db.execute("DELETE FROM memories WHERE position=0", [])

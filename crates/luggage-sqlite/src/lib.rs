@@ -505,7 +505,7 @@ mod tests {
                     db.execute_batch(&limit).unwrap();
                 }
             }
-            let error = Ingestion::new(store, |_: &JobId, _| {})
+            let error = Ingestion::new(store, luggage_contracts::NoWorkflowStart)
                 .submit(
                     RequestId::new("test".into()).unwrap(),
                     vec![(SourceKey::new("source".into()).unwrap(), content)],

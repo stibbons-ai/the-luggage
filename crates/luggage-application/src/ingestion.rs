@@ -9,14 +9,19 @@ use crate::{IngestionStore, PreparedSource, RevisionAttempt};
 pub const MAX_JOB_SOURCES: usize = 16;
 
 /// Schedule durable work without blocking after acceptance or a retry reset.
-/// With `Some`, start only that revision attempt; `job_id` is for attribution.
 pub trait WorkflowStart {
-    fn start(&self, job_id: &JobId, retry: Option<RevisionAttempt>);
+    fn start_job(&self, job: &JobId);
+    /// Start only this revision attempt; `job` is for diagnostic attribution.
+    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt);
 }
 
-impl<F: Fn(&JobId, Option<RevisionAttempt>)> WorkflowStart for F {
-    fn start(&self, job_id: &JobId, retry: Option<RevisionAttempt>) {
-        self(job_id, retry);
+impl<W: WorkflowStart + ?Sized> WorkflowStart for Box<W> {
+    fn start_job(&self, job: &JobId) {
+        (**self).start_job(job);
+    }
+
+    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt) {
+        (**self).start_retry(job, attempt);
     }
 }
 
@@ -75,7 +80,7 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
                 error
             })?;
         if accepted.lexical() == LexicalState::Pending {
-            self.workflows.start(&accepted.job_id, None);
+            self.workflows.start_job(&accepted.job_id);
         }
         Ok(accepted)
     }
@@ -87,7 +92,7 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
             error
         })?;
         for retry in reset {
-            self.workflows.start(&receipt.job_id, Some(retry));
+            self.workflows.start_retry(&receipt.job_id, retry);
         }
         Ok(receipt)
     }

@@ -26,12 +26,13 @@ pub trait ExtractionStore {
     /// Terminal or superseded attempts return None; a missing revision is an error.
     fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError>;
     /// Atomically store memories and make a pending revision searchable.
+    /// An outdated attempt or a revision no longer pending extraction is unchanged and returns `Ok(())`.
     fn complete_revision(
         &self,
         attempt: RevisionAttempt,
         memories: &[Memory<'_>],
     ) -> Result<(), StoreError>;
-    /// Mark a pending revision failed; never overwrite a ready revision.
+    /// Mark extraction failed. An outdated attempt or a revision no longer pending extraction is unchanged and returns `Ok(())`.
     fn fail_revision(&self, attempt: RevisionAttempt) -> Result<(), StoreError>;
 }
 

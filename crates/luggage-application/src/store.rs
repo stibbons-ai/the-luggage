@@ -9,8 +9,8 @@ pub struct RevisionAttempt {
     pub retries: u64,
 }
 
-impl From<RevisionId> for RevisionAttempt {
-    fn from(id: RevisionId) -> Self {
+impl RevisionAttempt {
+    pub fn first(id: RevisionId) -> Self {
         Self { id, retries: 0 }
     }
 }

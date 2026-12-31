@@ -15,7 +15,7 @@ use axum::{
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use luggage_application::{
-    ExtractionStore, IngestionStore, SearchStore, SemanticPeers, SemanticStore, WorkflowStart,
+    ExtractionStore, IngestionStore, SearchStore, SemanticPeers, SemanticStore,
 };
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
 use luggage_sqlite::SqliteStore;
@@ -177,9 +177,7 @@ async fn run<
     };
     let stop = CancellationToken::new();
     let scheduler = workflows.start_port();
-    let tools = Tools::new(store, Arc::downgrade(peers), move |job, retry| {
-        scheduler.start(job, retry)
-    });
+    let tools = Tools::new(store, Arc::downgrade(peers), scheduler);
     let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
@@ -838,7 +836,11 @@ mod tests {
             luggage_ollama::model(),
         )
         .unwrap();
-        let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {});
+        let tools = Tools::new(
+            Arc::new(store),
+            std::sync::Weak::new(),
+            luggage_contracts::NoWorkflowStart,
+        );
         let token = "upload-timeout";
         let app = router(http(
             Sha256::digest(token).into(),
@@ -914,7 +916,11 @@ mod tests {
         let stop = CancellationToken::new();
         let state = http(
             Sha256::digest("token").into(),
-            &Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {}),
+            &Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            ),
             stop.clone(),
             None,
             Duration::from_millis(10),
@@ -1016,7 +1022,11 @@ mod tests {
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 
-            let tools = Tools::new(Arc::new(store), std::sync::Weak::new(), |_, _| {});
+            let tools = Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            );
             let token = "stalled-receipt-test";
             let state = http(
                 Sha256::digest(token).into(),

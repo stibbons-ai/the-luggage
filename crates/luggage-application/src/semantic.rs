@@ -98,7 +98,9 @@ pub trait SemanticStore {
         offset: usize,
         max_bytes: usize,
     ) -> Result<Option<SemanticMemory>, SemanticStoreError>;
+    /// Mark indexing ready. An outdated attempt or a finished semantic stage is unchanged and returns `Ok(())`.
     fn mark_semantic_ready(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError>;
+    /// Mark indexing failed. An outdated attempt or a finished semantic stage is unchanged and returns `Ok(())`.
     fn mark_semantic_failed(&self, attempt: RevisionAttempt) -> Result<(), SemanticStoreError>;
     fn semantic_is_pending(&self, revision: RevisionId) -> Result<bool, SemanticStoreError>;
     fn has_ready_memories(&self) -> Result<bool, SemanticStoreError>;

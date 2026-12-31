@@ -102,16 +102,19 @@ enum InvalidAttempt {
 }
 
 fn parse_revision_attempt(workflow_id: &str) -> Result<RevisionAttempt, InvalidAttempt> {
-    let identity = workflow_id
-        .strip_prefix("revision-")
-        .or_else(|| workflow_id.strip_prefix("semantic-"))
+    let (prefix, identity) = workflow_id
+        .split_once('-')
         .ok_or(InvalidAttempt::Revision)?;
+    if !matches!(prefix, "revision" | "semantic") {
+        return Err(InvalidAttempt::Revision);
+    }
     let (id, suffix) = identity
         .split_once('-')
         .map_or((identity, None), |(id, suffix)| (id, Some(suffix)));
     let id = id
         .parse()
         .ok()
+        .filter(|_| matches!(id.as_bytes().first(), Some(b'1'..=b'9')))
         .and_then(RevisionId::new)
         .ok_or(InvalidAttempt::Revision)?;
     let retries = match suffix {
@@ -121,7 +124,11 @@ fn parse_revision_attempt(workflow_id: &str) -> Result<RevisionAttempt, InvalidA
             .and_then(|k| k.parse().ok())
             .ok_or(InvalidAttempt::Retries(id))?,
     };
-    Ok(RevisionAttempt { id, retries })
+    let attempt = RevisionAttempt { id, retries };
+    if attempt_id(prefix, attempt) != workflow_id {
+        return Err(InvalidAttempt::Retries(id));
+    }
+    Ok(attempt)
 }
 
 struct EngineRuntime(Option<Runtime>, CancellationToken);
@@ -155,13 +162,22 @@ struct Scheduler {
 }
 
 impl WorkflowStart for Start {
-    fn start(&self, job: &JobId, retry: Option<RevisionAttempt>) {
+    fn start_job(&self, job: &JobId) {
+        self.schedule(job, None, job_options(job));
+    }
+
+    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt) {
+        self.schedule(job, Some(attempt.id), revision_options(attempt));
+    }
+}
+
+impl Start {
+    fn schedule(&self, job: &JobId, revision: Option<RevisionId>, options: WorkflowOptions) {
         let start = self.0.clone();
         let job = job.clone();
         let abandoned = start.abandoned.clone();
         let task = self.0.handle.spawn(async move {
-            let options = || retry.map_or_else(|| job_options(&job), revision_options);
-            let id = options().workflow_id.unwrap();
+            let id = options.workflow_id.as_ref().unwrap();
             if !start.starting.lock().unwrap().insert(id.clone()) {
                 return;
             }
@@ -169,15 +185,15 @@ impl WorkflowStart for Start {
             let mut seen = BTreeSet::new();
             loop {
                 let attempt = async {
-                    if let Some(retry) = retry {
+                    if let Some(revision) = revision {
                         start
                             .engine
-                            .start::<_, ()>(REVISIONS, retry.id.get(), options())
+                            .start::<_, ()>(REVISIONS, revision.get(), options.clone())
                             .await
                     } else {
                         start
                             .engine
-                            .start::<_, ()>(JOBS, job.as_str(), options())
+                            .start::<_, ()>(JOBS, job.as_str(), options.clone())
                             .await
                     }
                 };
@@ -199,7 +215,7 @@ impl WorkflowStart for Start {
                         EffectStatus::Unknown,
                     );
                     failure.job_id = Some(job.clone());
-                    failure.revision_id = retry.map(|attempt| attempt.id);
+                    failure.revision_id = revision;
                     failure.diagnostic_code = code;
                     (start.log)(&failure);
                 }
@@ -208,7 +224,7 @@ impl WorkflowStart for Start {
                     _ = sleep(delay) => delay = next_delay(delay),
                 }
             }
-            start.starting.lock().unwrap().remove(&id);
+            start.starting.lock().unwrap().remove(id);
         });
         self.0.handle.spawn(async move {
             if task.await.is_err_and(|error| error.is_panic()) {
@@ -413,10 +429,22 @@ async fn check_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'stat
         .await
         .map_err(sql_error)?;
         let last_page = (rows.len() as i64) < PAGE;
-        for (id, name, status, same_version) in rows {
-            check_workflow_identity(store, &id, name.as_deref(), status.as_deref(), same_version)
-                .await?;
-            after = Some(id);
+        if !rows.is_empty() {
+            after = read(store, move |store| {
+                let mut last = None;
+                for (id, name, status, same_version) in rows {
+                    check_workflow_identity(
+                        store,
+                        &id,
+                        name.as_deref(),
+                        status.as_deref(),
+                        same_version,
+                    )?;
+                    last = Some(id);
+                }
+                Ok::<_, DomainError>(last)
+            })
+            .await?;
         }
         if last_page {
             return Ok(());
@@ -424,17 +452,21 @@ async fn check_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'stat
     }
 }
 
-async fn check_workflow_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
-    store: &Arc<S>,
+fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
+    store: &S,
     id: &str,
     name: Option<&str>,
     status: Option<&str>,
     same_version: bool,
 ) -> Result<(), DomainError> {
-    let compatible_version = same_version || matches!(status, Some(STATUS_SUCCESS | STATUS_ERROR));
-    let parked = matches!(
+    let terminal = matches!(
         status,
-        Some(STATUS_CANCELLED | STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED)
+        Some(
+            STATUS_SUCCESS
+                | STATUS_ERROR
+                | STATUS_CANCELLED
+                | STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED
+        )
     );
     let mut error = failed("workflow_identity_incompatible");
     if let Some(job) = id.strip_prefix("job-") {
@@ -442,25 +474,22 @@ async fn check_workflow_identity<S: ExtractionStore + SemanticStore + Send + Syn
             return Err(error);
         };
         if name == Some(JOBS) {
-            if compatible_version {
+            if same_version {
                 return Ok(());
             }
-            if parked {
-                let member = job.clone();
-                let pending = read(store, move |store| -> Result<_, DomainError> {
-                    for id in store.job_revisions(&member)? {
-                        if attempt_has_pending_work(store, id.into())? {
+            if terminal {
+                let pending = || -> Result<_, DomainError> {
+                    for id in store.job_revisions(&job)? {
+                        if attempt_has_pending_work(store, RevisionAttempt::first(id))? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
-                })
-                .await
-                .map_err(|mut error| {
+                };
+                if !pending().map_err(|mut error| {
                     error.job_id = Some(job.clone());
                     error
-                })?;
-                if !pending {
+                })? {
                     return Ok(());
                 }
             }
@@ -475,14 +504,7 @@ async fn check_workflow_identity<S: ExtractionStore + SemanticStore + Send + Syn
         let revision = match parse_revision_attempt(id) {
             Ok(attempt) => {
                 if name == Some(expected)
-                    && (compatible_version
-                        || (parked
-                            && !read(store, move |store| attempt_has_pending_work(store, attempt))
-                                .await
-                                .map_err(|mut error| {
-                                    error.revision_id = Some(attempt.id);
-                                    error
-                                })?))
+                    && (same_version || (terminal && !attempt_has_pending_work(store, attempt)?))
                 {
                     return Ok(());
                 }
@@ -492,12 +514,11 @@ async fn check_workflow_identity<S: ExtractionStore + SemanticStore + Send + Syn
             Err(InvalidAttempt::Revision) => return Err(error),
         };
         error.revision_id = Some(revision);
-        error.job_id = read(store, move |store| store.revision_job(revision))
-            .await
-            .map_err(|mut error| {
-                error.revision_id = Some(revision);
-                error
-            })?;
+        error.job_id = store.revision_job(revision).map_err(|failure| {
+            let mut error: DomainError = failure.into();
+            error.revision_id = Some(revision);
+            error
+        })?;
     }
     Err(error)
 }

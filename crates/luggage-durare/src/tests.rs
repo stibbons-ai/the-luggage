@@ -7,6 +7,7 @@ use luggage_application::{
     Ingestion, IngestionStore, ReciprocalRankFusion, Search, SearchStrategy, SemanticMemory,
     SemanticStoreError, StoreError, StoreFailure, VectorStore,
 };
+use luggage_contracts::NoWorkflowStart;
 use luggage_domain::{
     LexicalState, Memory, RequestId, SearchFilters, SearchLimit, SearchQuery, SourceKey, VaultName,
 };
@@ -602,7 +603,7 @@ async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
     for extracted in [0, 1] {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(&dir.path().join("vault"));
-        let job = Ingestion::new(store.clone(), |_: &JobId, _| {})
+        let job = Ingestion::new(store.clone(), NoWorkflowStart)
             .submit(
                 RequestId::new("mixed".into()).unwrap(),
                 vec![
@@ -620,7 +621,7 @@ async fn reconciliation_recovers_a_missing_parent_with_mixed_pending_sources() {
             .job_id;
         let revisions = store.job_revisions(&job).unwrap();
         Extraction::new(store.as_ref(), &Markdown)
-            .run(revisions[extracted].into())
+            .run(RevisionAttempt::first(revisions[extracted]))
             .unwrap();
         let peers = test_peers();
         let workflows = Workflows::launch(
@@ -1014,7 +1015,7 @@ async fn panicked_start_signals_abandonment() {
     .unwrap();
     workflows
         .start_port()
-        .start(&JobId::new("panic".into()).unwrap(), None);
+        .start_job(&JobId::new("panic".into()).unwrap());
     timeout(Duration::from_secs(2), abandoned.cancelled())
         .await
         .unwrap();
@@ -1109,7 +1110,7 @@ async fn reconciles_semantic_only_work_without_scheduling_extraction() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("vault");
         let store = open_store(&path);
-        let id = Ingestion::new(store.clone(), |_: &JobId, _| ())
+        let id = Ingestion::new(store.clone(), NoWorkflowStart)
             .submit(
                 RequestId::new("reconcile-semantic".into()).unwrap(),
                 vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
@@ -1118,14 +1119,18 @@ async fn reconciles_semantic_only_work_without_scheduling_extraction() {
             .job_id;
         let revision = store.job_revisions(&id).unwrap()[0];
         luggage_application::Extraction::new(store.as_ref(), &Markdown)
-            .run(revision.into())
+            .run(RevisionAttempt::first(revision))
             .unwrap();
         let (path, identity) = store.location();
         let pool = open_pool(path, identity, 1).await.unwrap();
         if let Some(state) = state {
             let (engine, _) = seed_engine(&pool).await;
             engine
-                .start::<_, ()>(SEMANTIC, revision.get(), semantic_options(revision.into()))
+                .start::<_, ()>(
+                    SEMANTIC,
+                    revision.get(),
+                    semantic_options(RevisionAttempt::first(revision)),
+                )
                 .await
                 .unwrap();
             sqlx::query("UPDATE workflow_status SET status=?, executor_id='', queue_name=NULL")
@@ -1225,7 +1230,7 @@ async fn seeded_recovery_at(
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
     let store = open_store(&path);
-    let job = Ingestion::new(store.clone(), |_: &JobId, _| ())
+    let job = Ingestion::new(store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new("request".into()).unwrap(),
             vec![(
@@ -1238,7 +1243,7 @@ async fn seeded_recovery_at(
     let revision = store.job_revisions(&job).unwrap()[0];
     if indexing_only {
         luggage_application::Extraction::new(store.as_ref(), &Markdown)
-            .run(revision.into())
+            .run(RevisionAttempt::first(revision))
             .unwrap();
     }
     let prelaunch_refusal = matches!(
@@ -1254,7 +1259,11 @@ async fn seeded_recovery_at(
         let (seed, provider) = seed_engine(&pool).await;
         for (state, queue, options) in [
             (parent_state, JOBS, job_options(&job)),
-            (revision_state, REVISIONS, revision_options(revision.into())),
+            (
+                revision_state,
+                REVISIONS,
+                revision_options(RevisionAttempt::first(revision)),
+            ),
         ] {
             if let Some(state) = state {
                 let id = options.workflow_id.clone().unwrap();
@@ -1406,7 +1415,9 @@ async fn seeded_recovery_at(
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
     let parent = job_options(&job).workflow_id.unwrap();
-    let child = revision_options(revision.into()).workflow_id.unwrap();
+    let child = revision_options(RevisionAttempt::first(revision))
+        .workflow_id
+        .unwrap();
     timeout(Duration::from_secs(3), async {
         loop {
             let checkpoints: i64 = sqlx::query_scalar(
@@ -1565,29 +1576,31 @@ async fn resumes_revision_between_native_resume_and_enqueue() {
 
 #[tokio::test]
 async fn repairs_retry_alongside_finished_workflows_of_another_version() {
-    retry_with_incompatible_history(None, false).await;
+    for status in [STATUS_SUCCESS, STATUS_ERROR] {
+        retry_with_incompatible_history(status, false).await;
+    }
 }
 
 #[tokio::test]
 async fn repairs_retry_alongside_parked_workflows_of_another_version() {
     for status in [STATUS_CANCELLED, STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED] {
-        retry_with_incompatible_history(Some(status), false).await;
+        retry_with_incompatible_history(status, false).await;
     }
 }
 
 #[tokio::test]
-async fn rejects_later_incompatible_workflow_after_skipping_parked_history() {
-    retry_with_incompatible_history(Some(STATUS_CANCELLED), true).await;
+async fn rejects_later_incompatible_workflow_after_skipping_terminal_history() {
+    retry_with_incompatible_history(STATUS_CANCELLED, true).await;
 }
 
-async fn retry_with_incompatible_history(parked: Option<&str>, reject_current: bool) {
+async fn retry_with_incompatible_history(status: &str, reject_current: bool) {
     use luggage_application::{IndexBatch, IndexCursor, Indexing};
     use luggage_contracts::{FakeEmbedder, FakeVectorStore, model};
     use luggage_domain::JobState;
 
     let root = tempfile::tempdir().unwrap();
     let store = open_store(&root.path().join("vault"));
-    let job = Ingestion::new(store.clone(), |_: &JobId, _| ())
+    let job = Ingestion::new(store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new("mixed-history".into()).unwrap(),
             vec![
@@ -1605,7 +1618,7 @@ async fn retry_with_incompatible_history(parked: Option<&str>, reject_current: b
         .job_id;
     let [ready, failed]: [RevisionId; 2] = store.job_revisions(&job).unwrap().try_into().unwrap();
     let extraction = luggage_application::Extraction::new(store.as_ref(), &Markdown);
-    extraction.run(ready.into()).unwrap();
+    extraction.run(RevisionAttempt::first(ready)).unwrap();
     // The collection predates this peer, so startup should observe no absences.
     let peers = Arc::new(SemanticPeers::new(
         FakeEmbedder::default(),
@@ -1622,9 +1635,13 @@ async fn retry_with_incompatible_history(parked: Option<&str>, reject_current: b
     while let IndexBatch::More(next) = indexing.index_batch(ready, cursor, |_| Ok(())).unwrap() {
         cursor = next;
     }
-    store.mark_semantic_ready(ready.into()).unwrap();
-    extraction.run(failed.into()).unwrap();
-    store.mark_semantic_failed(failed.into()).unwrap();
+    store
+        .mark_semantic_ready(RevisionAttempt::first(ready))
+        .unwrap();
+    extraction.run(RevisionAttempt::first(failed)).unwrap();
+    store
+        .mark_semantic_failed(RevisionAttempt::first(failed))
+        .unwrap();
     assert_eq!(
         store.job(&job).unwrap().state(),
         JobState::PartiallySucceeded
@@ -1637,34 +1654,53 @@ async fn retry_with_incompatible_history(parked: Option<&str>, reject_current: b
         .await
         .unwrap();
     for revision in [ready, failed] {
-        seed.start::<_, ()>(REVISIONS, revision.get(), revision_options(revision.into()))
-            .await
-            .unwrap();
-        seed.start::<_, ()>(SEMANTIC, revision.get(), semantic_options(revision.into()))
-            .await
-            .unwrap();
+        seed.start::<_, ()>(
+            REVISIONS,
+            revision.get(),
+            revision_options(RevisionAttempt::first(revision)),
+        )
+        .await
+        .unwrap();
+        seed.start::<_, ()>(
+            SEMANTIC,
+            revision.get(),
+            semantic_options(RevisionAttempt::first(revision)),
+        )
+        .await
+        .unwrap();
     }
     sqlx::query(
-        "UPDATE workflow_status SET status=coalesce(?2, CASE WHEN workflow_uuid=?1 THEN 'ERROR' ELSE 'SUCCESS' END),
-         application_version='old-version', executor_id='local'",
+        "UPDATE workflow_status SET status=?, application_version='old-version', executor_id='local'",
     )
-    .bind(attempt_id("semantic", failed.into()))
-    .bind(parked)
+    .bind(status)
     .execute(&pool)
     .await
     .unwrap();
     if reject_current {
-        // The pending attempt sorts after skipped rows and a full page of finished history.
-        sqlx::query(
-            "WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<128)
-             INSERT INTO workflow_status (workflow_uuid, name, status, application_version, created_at, updated_at)
-             SELECT 'job-history-' || n, 'jobs', 'SUCCESS', 'old-version', 0, 0 FROM history",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        // The pending attempt sorts after a full page of finished jobs sharing a ready revision.
+        let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+        for n in 1..=128 {
+            let history = ingestion
+                .submit(
+                    RequestId::new(format!("history-{n}")).unwrap(),
+                    vec![(
+                        SourceKey::new("a".into()).unwrap(),
+                        b"ready needle".to_vec(),
+                    )],
+                )
+                .unwrap();
+            assert_eq!(history.state(), JobState::Succeeded);
+            sqlx::query(
+                "INSERT INTO workflow_status (workflow_uuid, name, status, application_version, created_at, updated_at)
+                 VALUES (?, 'jobs', 'SUCCESS', 'old-version', 0, 0)",
+            )
+            .bind(job_options(&history.job_id).workflow_id.unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         sqlx::query("UPDATE workflow_status SET workflow_uuid=workflow_uuid || '-retry-1' WHERE workflow_uuid=?")
-            .bind(attempt_id("semantic", failed.into()))
+            .bind(attempt_id("semantic", RevisionAttempt::first(failed)))
             .execute(&pool)
             .await
             .unwrap();
@@ -1734,7 +1770,7 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = open_store(&root.path().join("vault"));
-        let app = Ingestion::new(store.clone(), |_: &JobId, _| ());
+        let app = Ingestion::new(store.clone(), NoWorkflowStart);
         let submit = |request: &str| {
             app.submit(
                 RequestId::new(request.into()).unwrap(),
@@ -1745,7 +1781,7 @@ async fn repairs_committed_retry_without_its_parent_or_first_start() {
         };
         let job = submit("first");
         let revision = store.job_revisions(&job).unwrap()[0];
-        let first = revision.into();
+        let first = RevisionAttempt::first(revision);
         if extraction_failed {
             store.fail_revision(first).unwrap();
         } else {
@@ -1943,7 +1979,7 @@ async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
     )
     .await
     .unwrap();
-    let job = Ingestion::new(store.clone(), |_: &JobId, _| ())
+    let job = Ingestion::new(store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new("replay".into()).unwrap(),
             vec![(SourceKey::new("note".into()).unwrap(), b"needle".to_vec())],
@@ -1951,7 +1987,7 @@ async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
         .unwrap()
         .job_id;
     let revision = store.job_revisions(&job).unwrap()[0];
-    let old = revision.into();
+    let old = RevisionAttempt::first(revision);
     luggage_application::Extraction::new(store.as_ref(), &Markdown)
         .run(old)
         .unwrap();
@@ -1998,7 +2034,7 @@ async fn replayed_semantic_attempt_does_not_index_a_newer_retry() {
     assert_eq!(calls.each_ref().map(|n| n.load(Relaxed)), [0, 0]);
     assert_eq!(store.job(&job).unwrap().state(), JobState::Accepted);
 
-    workflows.start_port().start(&job, Some(attempts[0]));
+    workflows.start_port().start_retry(&job, attempts[0]);
     timeout(Duration::from_secs(5), async {
         while store.job(&job).unwrap().state() != JobState::Succeeded {
             sleep(Duration::from_millis(20)).await;
@@ -2316,7 +2352,7 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     assert_eq!(blocked.scans(), 1);
     assert_eq!(error.cause, "workflow_startup_deadline");
     assert!(started.elapsed() < Duration::from_secs(1));
-    let ingestion = Ingestion::new(store.clone(), |_: &JobId, _| ());
+    let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
     let jobs = (0..5)
         .map(|i| {
             ingestion
@@ -2606,7 +2642,7 @@ async fn transient_failures_retry_and_log_each_cause_once() {
     use StoreFailure::{Busy, Full};
     let run = scripted(b"text", vec![Busy], vec![Full, Busy, Full], vec![]).await;
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
-    let unsignalled = Ingestion::new(run.store.clone(), |_: &JobId, _| ())
+    let unsignalled = Ingestion::new(run.store.clone(), NoWorkflowStart)
         .submit(
             RequestId::new("unsignalled".into()).unwrap(),
             vec![(SourceKey::new("second".into()).unwrap(), b"second".to_vec())],
@@ -2724,7 +2760,7 @@ async fn background_failures_are_attributed_once_to_their_jobs() {
     .await
     .unwrap();
     let other = JobId::new("other".into()).unwrap();
-    workflows.start_port().start(&other, None);
+    workflows.start_port().start_job(&other);
     // RAISE(FAIL) preserves the counter even though the workflow insert fails.
     timeout(Duration::from_secs(5), async {
         while sqlx::query_scalar::<_, i64>("SELECT n FROM test_attempts")

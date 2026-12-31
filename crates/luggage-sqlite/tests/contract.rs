@@ -8,7 +8,7 @@ use luggage_sqlite::SqliteStore;
 use rusqlite::Connection;
 
 fn ingestion(store: SqliteStore) -> Ingestion<SqliteStore, impl WorkflowStart> {
-    Ingestion::new(store, |_: &JobId, _| {})
+    Ingestion::new(store, luggage_contracts::NoWorkflowStart)
 }
 
 fn open(path: &Path) -> SqliteStore {

@@ -18,6 +18,14 @@ pub mod http;
 mod search;
 pub use search::search_store_contract;
 
+pub struct NoWorkflowStart;
+
+impl luggage_application::WorkflowStart for NoWorkflowStart {
+    fn start_job(&self, _: &luggage_domain::JobId) {}
+
+    fn start_retry(&self, _: &luggage_domain::JobId, _: luggage_application::RevisionAttempt) {}
+}
+
 pub fn revision_job_contract(
     store: &dyn luggage_application::ExtractionStore,
     ingestion: &dyn luggage_application::IngestionStore,
@@ -84,18 +92,24 @@ pub fn retry_contract(
         panic!("four revisions")
     };
     let shared = submit("shared-job", &["extraction", "indexing"]);
-    store.fail_revision(extraction.into()).unwrap();
+    store
+        .fail_revision(RevisionAttempt::first(extraction))
+        .unwrap();
     store
         .complete_revision(
-            indexing.into(),
+            RevisionAttempt::first(indexing),
             &[Memory {
                 text: "original",
                 heading: None,
             }],
         )
         .unwrap();
-    store.mark_semantic_failed(indexing.into()).unwrap();
-    store.complete_revision(ready.into(), &[]).unwrap();
+    store
+        .mark_semantic_failed(RevisionAttempt::first(indexing))
+        .unwrap();
+    store
+        .complete_revision(luggage_application::RevisionAttempt::first(ready), &[])
+        .unwrap();
 
     assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Failed);
     assert_eq!(ingestion.job(&job).unwrap().state(), JobState::Accepted);
@@ -141,10 +155,21 @@ pub fn retry_contract(
     );
 
     // The failed attempt can still be replaying its checkpoint when the reset commits.
-    assert!(store.pending_original(extraction.into()).unwrap().is_none());
-    store.complete_revision(extraction.into(), &[]).unwrap();
-    store.fail_revision(extraction.into()).unwrap();
-    store.mark_semantic_failed(indexing.into()).unwrap();
+    assert!(
+        store
+            .pending_original(RevisionAttempt::first(extraction))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .complete_revision(RevisionAttempt::first(extraction), &[])
+        .unwrap();
+    store
+        .fail_revision(RevisionAttempt::first(extraction))
+        .unwrap();
+    store
+        .mark_semantic_failed(RevisionAttempt::first(indexing))
+        .unwrap();
     assert_eq!(ingestion.retry_failed(&job).unwrap(), (receipt, Vec::new()));
     assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Accepted);
     assert_eq!(store.revision_retries(ready).unwrap(), 0);
@@ -379,8 +404,12 @@ pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, fai
         .unwrap();
     assert!(store.semantic_is_pending(ready).unwrap());
     assert!(!store.has_ready_memories().unwrap());
-    store.mark_semantic_ready(ready.into()).unwrap();
-    store.mark_semantic_ready(ready.into()).unwrap();
+    store
+        .mark_semantic_ready(luggage_application::RevisionAttempt::first(ready))
+        .unwrap();
+    store
+        .mark_semantic_ready(luggage_application::RevisionAttempt::first(ready))
+        .unwrap();
     assert!(store.has_ready_memories().unwrap());
     assert!(!store.semantic_is_pending(ready).unwrap());
     assert!(store.pending_memory(ready, 0, 0, 1024).unwrap().is_none());
@@ -392,7 +421,9 @@ pub fn semantic_store_contract(store: &dyn SemanticStore, ready: RevisionId, fai
         })
         .unwrap();
     assert!(store.semantic_is_pending(failed).unwrap());
-    store.mark_semantic_failed(failed.into()).unwrap();
+    store
+        .mark_semantic_failed(luggage_application::RevisionAttempt::first(failed))
+        .unwrap();
     assert!(!store.semantic_is_pending(failed).unwrap());
 }
 

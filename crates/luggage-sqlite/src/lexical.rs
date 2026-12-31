@@ -150,7 +150,8 @@ impl ExtractionStore for SqliteStore {
     }
 
     fn revision_retries(&self, revision: RevisionId) -> Result<u64, StoreError> {
-        self.extraction
+        let retries: i64 = self
+            .extraction
             .lock()
             .map_err(|_| StoreError::extract(StoreFailure::Other))?
             .query_row(
@@ -160,7 +161,8 @@ impl ExtractionStore for SqliteStore {
             )
             .optional()
             .map_err(extraction_error)?
-            .ok_or_else(corrupt_extraction)
+            .ok_or_else(corrupt_extraction)?;
+        u64::try_from(retries).map_err(|_| corrupt_extraction())
     }
 
     fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError> {
