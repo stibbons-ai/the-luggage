@@ -8,6 +8,7 @@ pub use events::EngineEvents;
 use std::{
     collections::BTreeSet,
     os::unix::fs::MetadataExt,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -452,6 +453,14 @@ async fn check_identity<S: ExtractionStore + SemanticStore + Send + Sync + 'stat
     }
 }
 
+fn identity_read<T, E: Into<DomainError>>(
+    query: impl FnOnce() -> Result<T, E>,
+) -> Result<T, DomainError> {
+    catch_unwind(AssertUnwindSafe(query))
+        .map_err(|_| failed("workflow_reconciliation_task_failed"))?
+        .map_err(Into::into)
+}
+
 fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
     store: &S,
     id: &str,
@@ -486,7 +495,7 @@ fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
                     }
                     Ok(false)
                 };
-                if !pending().map_err(|mut error| {
+                if !identity_read(pending).map_err(|mut error| {
                     error.job_id = Some(job.clone());
                     error
                 })? {
@@ -514,8 +523,7 @@ fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
             Err(InvalidAttempt::Revision) => return Err(error),
         };
         error.revision_id = Some(revision);
-        error.job_id = store.revision_job(revision).map_err(|failure| {
-            let mut error: DomainError = failure.into();
+        error.job_id = identity_read(|| store.revision_job(revision)).map_err(|mut error| {
             error.revision_id = Some(revision);
             error
         })?;
@@ -528,11 +536,11 @@ fn attempt_has_pending_work<S: ExtractionStore + SemanticStore>(
     attempt: RevisionAttempt,
 ) -> Result<bool, DomainError> {
     let id = attempt.id;
-    (|| {
+    identity_read(|| -> Result<_, DomainError> {
         Ok(store.revision_retries(id)? <= attempt.retries
             && (store.revision_is_pending(id)? || store.semantic_is_pending(id)?))
-    })()
-    .map_err(|mut error: DomainError| {
+    })
+    .map_err(|mut error| {
         error.revision_id = Some(id);
         error
     })
