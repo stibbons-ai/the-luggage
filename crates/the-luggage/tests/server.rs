@@ -539,6 +539,9 @@ fn unknown_tool_arguments_are_refused_without_writes() {
         ("luggage_ingest", json!({
             "request_id": "extra-in-source", "sources": [{"key":"note","content":"original","extra": true}],
         })),
+        ("luggage_ingest", json!({
+            "request_id": "unknown-source-type", "sources": [{"type":"sesion","key":"note","content":"original"}],
+        })),
         ("luggage_job", json!({"job_id": "missing", "extra": true})),
     ].map(|(tool, args)| {
         let reply = server.tool(tool, args);

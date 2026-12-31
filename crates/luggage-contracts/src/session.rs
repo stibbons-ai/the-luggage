@@ -47,6 +47,16 @@ pub fn session_custody_contract(store: &impl IngestionStore) {
             "session_shorter_than_stored",
             session(4, b"record\n"),
         ),
+        (
+            "edited-second-part",
+            "session_prefix_mismatch",
+            session(6, b"record\nmore\nneat\nmore\n"),
+        ),
+        (
+            "shorter-second-part",
+            "session_shorter_than_stored",
+            session(7, b"record\nmore\nne"),
+        ),
         ("repurposed", "source_type_mismatch", conflicting_type()),
     ] {
         let witness = |kind| prepare(name, 5, b"witness\n", kind, 1);

@@ -62,6 +62,15 @@ fn recognizes_claude_identity_from_first_message_and_indexes_only_text() {
 }
 
 #[test]
+fn claude_main_key_survives_a_later_sidechain_marker() {
+    let first = "{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
+    let next = "{\"type\":\"assistant\",\"sessionId\":\"p\",\"isSidechain\":true,\"agentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"next\"}}\n";
+    let recognized = Session.recognize(first).unwrap();
+    assert_eq!(recognized.key.as_str(), "claude-code:p");
+    assert_eq!(Session.recognize(&format!("{first}{next}")), Ok(recognized));
+}
+
+#[test]
 fn extracts_only_well_formed_human_queued_prompts_in_order() {
     let user = "{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
     let assistant = "{\"type\":\"assistant\",\"sessionId\":\"p\",\"message\":{\"role\":\"assistant\",\"content\":\"last\"}}\n";
@@ -180,6 +189,20 @@ fn ignored_property_names_and_tool_data_can_have_lone_surrogates() {
 }
 
 #[test]
+fn repairs_a_lone_low_surrogate_without_interpreting_an_escaped_backslash() {
+    let source = concat!(
+        r#"{"type":"user","sessionId":"a","message":{"role":"user","content":"\udc00 \\ud83d"}}"#,
+        "\n",
+    );
+    let session = Session.recognize(source).unwrap();
+    let memories = Session.extract(source, SourceType::Session, &session.key);
+    assert_eq!(
+        memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
+        [r"� \ud83d"]
+    );
+}
+
+#[test]
 fn refuses_duplicate_text_block_members() {
     for block in [
         r#"{"type":"text","text":"a","text":"b"}"#,
@@ -249,6 +272,11 @@ fn refuses_incomplete_ambiguous_and_malformed_sessions() {
         claude.replace(",\"content\":\"message\"", ""),
         claude.replace("\"role\":\"user\"", "\"role\":\"assistant\""),
         claude.replace("\"sessionId\":\"a\",", ""),
+        format!("{claude}{}", claude.replace("\"sessionId\":\"a\",", "")),
+        claude.replace("\"sessionId\":\"a\"", "\"sessionId\":\"\""),
+        // Positional Record fields: kind, id, version, session ID, agent ID,
+        // sidechain, message, meta, compact summary, synthetic.
+        format!("{omp}[\"other\",null,null,null,null,null,null,null,null,null]\n"),
         format!("{claude}{{\"type\":\"anything\",\"sessionId\":\"b\"}}\n"),
         format!("{claude}{{\"type\":\"anything\",\"sessionId\":null}}\n"),
         claude.replace("\"message\"}}", "[]}}").replace("[]", "{}"),

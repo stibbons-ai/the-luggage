@@ -4,8 +4,9 @@ use std::{
 };
 
 use luggage_application::{
-    ExtractionStore, Ingestion, IngestionStore, RankedMemory, RecognizedSession, RevisionAttempt,
-    SearchStore, SessionRecognitionError, SessionRecognizer, SourceInput,
+    ExtractionStore, Ingestion, IngestionStore, PointId, PointPayload, RankedMemory,
+    RecognizedSession, RevisionAttempt, SearchStore, SemanticStore, SessionRecognitionError,
+    SessionRecognizer, SourceInput, VectorMatch,
 };
 use luggage_domain::{
     AcceptedJob, DomainError, EffectStatus, Memory, MemoryId, RequestId, SearchFilters,
@@ -315,6 +316,88 @@ fn search_excludes_ranked_session_memory_until_its_prefix_is_ready() {
             .complete_revision(attempt(store, &first), &[memory("needle first")])
             .unwrap();
         assert_eq!(hits()[0].excerpt, "needle second");
+    });
+}
+
+#[test]
+fn session_search_filters_on_each_parts_recording_time() {
+    with_session_vault(|store, db, submit| {
+        let jobs = [
+            submit("first", format!("{HEADER}{FIRST}")).unwrap(),
+            submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap(),
+        ];
+        for (job, time) in jobs.iter().zip([100, 200]) {
+            let revision = attempt(store, job);
+            store
+                .complete_revision(revision, &[memory("needle")])
+                .unwrap();
+            store.mark_semantic_ready(revision).unwrap();
+            db.execute(
+                "UPDATE revisions SET recorded_at_unix_ms=?1 WHERE id=?2",
+                (time, revision.id.get()),
+            )
+            .unwrap();
+        }
+        let hashes = jobs.each_ref().map(|job| job.sources[0].hash);
+        let chunks = [0, 1].map(|i| VectorMatch {
+            id: PointId::parse(&format!("00000000-0000-4000-8000-00000000000{i}")).unwrap(),
+            payload: Some(PointPayload {
+                key: jobs[i].sources[0].key.clone(),
+                hash: hashes[i],
+                position: 0,
+                start: 0,
+                end: 6,
+            }),
+        });
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        let ids = store
+            .resolve_chunks(&chunks, &SearchFilters::default(), deadline())
+            .unwrap();
+        let [first, second]: [_; 2] = ids.try_into().unwrap();
+        let ids = [first.unwrap(), second.unwrap()];
+        let ranked = ids.map(|id| RankedMemory {
+            id,
+            lexical: true,
+            semantic_start: None,
+        });
+        let query = SearchQuery::new("needle".into()).unwrap();
+        for (from, until, keep) in [(Some(150), None, 1), (None, Some(150), 0)] {
+            let filters = SearchFilters::new(None, None, from, until).unwrap();
+            let lexical = store
+                .lexical_candidates(&query, &filters, deadline())
+                .unwrap();
+            let semantic = store.semantic_scope(&filters, deadline()).unwrap();
+            let resolved = store.resolve_chunks(&chunks, &filters, deadline()).unwrap();
+            let hits = store
+                .search_hits(
+                    &query,
+                    &filters,
+                    &ranked,
+                    SearchLimit::default(),
+                    deadline(),
+                )
+                .unwrap();
+            let mut expected = [None; 2];
+            expected[keep] = Some(ids[keep]);
+            assert_eq!(
+                (
+                    lexical.as_slice(),
+                    semantic.as_slice(),
+                    resolved.as_slice(),
+                    hits.iter()
+                        .map(|hit| hit.hash)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                ),
+                (
+                    &[ids[keep]][..],
+                    &[hashes[keep]][..],
+                    &expected[..],
+                    &[hashes[keep]][..]
+                ),
+                "from={from:?}, until={until:?}; lexical, semantic scope, resolved chunks, hits",
+            );
+        }
     });
 }
 
