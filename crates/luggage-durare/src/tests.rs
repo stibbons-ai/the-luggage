@@ -1187,7 +1187,7 @@ async fn seeded_recovery(
         mutate,
         reject.map(|(cause, child)| StartupRefusal::Workflow(cause, child)),
         false,
-        None,
+        RecoveryProof::ParentAndChild,
     )
     .await;
 }
@@ -1224,13 +1224,19 @@ impl ParkedRead {
     }
 }
 
+enum RecoveryProof {
+    ParentAndChild,
+    ChildOnly,
+    NativeAttempts(i64),
+}
+
 async fn seeded_recovery_at(
     parent_state: Option<&str>,
     revision_state: Option<&str>,
     mutate: Option<&str>,
     reject: Option<StartupRefusal<'_>>,
     indexing_only: bool,
-    recovery_attempts: Option<i64>,
+    proof: RecoveryProof,
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -1417,7 +1423,7 @@ async fn seeded_recovery_at(
     let child = revision_options(RevisionAttempt::first(revision))
         .workflow_id
         .unwrap();
-    if let Some(attempts) = recovery_attempts {
+    if let RecoveryProof::NativeAttempts(attempts) = proof {
         let row: (String, i64) = timeout(Duration::from_secs(5), async {
             loop {
                 let row: (String, i64) = sqlx::query_as(
@@ -1468,28 +1474,34 @@ async fn seeded_recovery_at(
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].excerpt, "# Title\nDurable needle\n");
     let parent = job_options(&job).workflow_id.unwrap();
+    // Native recovery can finish extraction before reconciliation needs a parent.
+    let require_parent = matches!(proof, RecoveryProof::ParentAndChild);
     timeout(Duration::from_secs(10), async {
         loop {
-            let checkpoints: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM operation_outputs o
+            let (fan_out, extraction): (i64, i64) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE o.workflow_uuid=?1 AND o.child_workflow_id=?2),
+                        count(*) FILTER (WHERE o.workflow_uuid=?2 AND o.function_name='extract-revision')
+                 FROM operation_outputs o
                  JOIN workflow_status w ON w.workflow_uuid=o.workflow_uuid AND w.status='SUCCESS'
-                 WHERE (o.workflow_uuid=? AND o.child_workflow_id=?) OR
-                       (o.workflow_uuid=? AND o.function_name='extract-revision')",
+                 WHERE o.workflow_uuid IN (?1, ?2)",
             )
             .bind(&parent)
-            .bind(&child)
             .bind(&child)
             .fetch_one(&pool)
             .await
             .unwrap();
-            if checkpoints == 2 {
+            if extraction == 1 && (!require_parent || fan_out == 1) {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("parent fan-out and extraction did not reach native SUCCESS with checkpoints");
+    .expect(if require_parent {
+        "parent fan-out and extraction did not reach native SUCCESS with checkpoints"
+    } else {
+        "extraction did not reach native SUCCESS with its checkpoint"
+    });
     pool.close().await;
     workflows.shutdown().await;
     assert!(!abandoned.is_cancelled());
@@ -1547,7 +1559,7 @@ async fn work_recovered_past_the_engine_default_limit_still_finishes() {
             Some(sql),
             None,
             false,
-            Some(101),
+            RecoveryProof::NativeAttempts(101),
         )
         .await;
     }
@@ -1634,11 +1646,17 @@ async fn resumes_cancelled_revision() {
 
 #[tokio::test]
 async fn resumes_revision_between_native_resume_and_enqueue() {
-    for sql in [
-        "UPDATE workflow_status SET executor_id='', queue_name=NULL WHERE name='extraction'",
-        "UPDATE workflow_status SET executor_id='local', queue_name=NULL WHERE name='extraction'",
+    for (sql, proof) in [
+        (
+            "UPDATE workflow_status SET executor_id='', queue_name=NULL WHERE name='extraction'",
+            RecoveryProof::ParentAndChild,
+        ),
+        (
+            "UPDATE workflow_status SET executor_id='local', queue_name=NULL WHERE name='extraction'",
+            RecoveryProof::ChildOnly,
+        ),
     ] {
-        seeded_recovery(None, Some(STATUS_PENDING), Some(sql), None).await;
+        seeded_recovery_at(None, Some(STATUS_PENDING), Some(sql), None, false, proof).await;
     }
 }
 
@@ -2189,7 +2207,7 @@ async fn attributes_incompatible_child_membership_read_failures_before_launch() 
                     has_revision: true,
                 }),
                 false,
-                None,
+                RecoveryProof::ParentAndChild,
             )
             .await;
         }
@@ -2228,7 +2246,7 @@ async fn rejects_terminal_incompatible_workflows_with_pending_work() {
                     Some(true),
                 )),
                 indexing_only,
-                None,
+                RecoveryProof::ParentAndChild,
             )
             .await;
         }
@@ -2282,7 +2300,7 @@ async fn attributes_terminal_workflow_read_failures_before_launch() {
                     has_revision,
                 }),
                 indexing_only,
-                None,
+                RecoveryProof::ParentAndChild,
             )
             .await;
         }
