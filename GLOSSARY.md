@@ -44,10 +44,10 @@ The origin of remembered information, such as a session, a document or a directl
 An immutable version of a source's content. A retry of the same revision is not a new revision.
 
 **Active revision**:
-The lexically ready revision named by the source's newest accepted job among the jobs whose revision of that source is ready. This is the revision shown in default search results.
+The version of a source used by default search. For a snapshot, it is the lexically ready revision named by the newest accepted job with a ready revision of that source. For an append-only source, it is the newest revision whose entire history is lexically ready; search includes that history.
 
 **Append-only source**:
-A source that grows by adding content after an unchanged prefix, such as a continuing session.
+A source that grows by adding content after an unchanged body, such as a continuing session. A separately identified mutable header is not part of that body.
 
 **Snapshot source**:
 A source whose latest complete revision replaces the previously active content without erasing its history.

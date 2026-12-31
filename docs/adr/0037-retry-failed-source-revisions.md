@@ -2,6 +2,8 @@
 
 Status: Accepted; amends [ADR 0034](0034-adopt-durare-after-vault-acceptance.md), [ADR 0035](0035-confirm-semantic-indexing-before-success.md) and [ADR 0036](0036-implement-scoped-hybrid-search.md).
 
+Amended by [ADR 0038](0038-ingest-append-only-sessions.md) for retrying session parts.
+
 A source fails if either readiness stage fails and succeeds only when both are ready. A job stays `accepted` while any source is pending. With none pending, the job is `succeeded` if all sources succeeded, `failed` if all failed, or `partially_succeeded` otherwise. Keep the receipt at schema version 1 and identify each failure using the source's stage values. Lookup succeeds even for a failed job.
 
 Expose an opt-in `retry_failed` boolean on `luggage_job` and `--retry-failed` on `luggage job`. Use the retained originals; another ingestion submission never resets failure. In one vault transaction, reset only failed stages of revisions in the job and increment their retry counts. Failed extraction resets both stages; failed indexing preserves lexical readiness, memories and the active revision. Return the post-reset receipt. The same revision is shared across jobs. A repeated retry leaves pending and ready revisions untouched and writes nothing if no revision failed.
