@@ -75,6 +75,12 @@ _Avoid_: Acceptance
 **Partial success**:
 An ingestion outcome in which some sources succeeded and others failed. The failed sources remain individually identifiable for retry.
 
+**Ingestion failure**:
+An ingestion outcome in which every source failed. The failed sources remain individually identifiable for retry.
+
+**Revision attempt**:
+The first effort to extract and index a source revision, or a later one started by an explicit retry of its failed stages. Recovery after a restart continues the same attempt.
+
 **Memory**:
 An independently retrievable, verbatim unit of information from a source. A memory may belong to several projects or none.
 _Avoid_: Drawer, chunk
