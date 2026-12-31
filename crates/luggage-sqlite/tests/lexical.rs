@@ -6,7 +6,7 @@ use luggage_application::{
 };
 use luggage_domain::{
     ContentHash, DomainError, JobId, LexicalState, Memory, RequestId, SearchFilters, SearchLimit,
-    SearchQuery, SourceKey, VaultName,
+    SearchQuery, SourceKey, SourceType, VaultName,
 };
 use luggage_sqlite::SqliteStore;
 
@@ -53,6 +53,9 @@ fn submit_revision(store: &SqliteStore, id: &str, hash: u8) -> (JobId, luggage_d
                 key: SourceKey::new("sample".into()).unwrap(),
                 hash: ContentHash::new([hash; 32]),
                 content: vec![],
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
             }],
         )
         .unwrap();
@@ -80,7 +83,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
         .complete_revision(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
-                text: &body,
+                text: body.as_str().into(),
                 heading: None,
             }],
         )
@@ -126,7 +129,7 @@ fn expired_search_leaves_the_connection_usable() {
         .complete_revision(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
-                text: "needle",
+                text: "needle".into(),
                 heading: None,
             }],
         )
@@ -230,7 +233,7 @@ fn duplicate_memory_position_in_one_revision_is_refused() {
         .complete_revision(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
-                text: "first",
+                text: "first".into(),
                 heading: None,
             }],
         )
@@ -262,14 +265,14 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
         let path = dir.path().join("vault");
         let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap(), luggage_contracts::model()).unwrap();
         let (_, old) = submit_revision(&store, "old", 1);
-        store.complete_revision(luggage_application::RevisionAttempt::first(old), &[Memory {text: "needle old", heading: None}]).unwrap();
+        store.complete_revision(luggage_application::RevisionAttempt::first(old), &[Memory {text: "needle old".into(), heading: None}]).unwrap();
         let (job, next) = submit_revision(&store, "new", 2);
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, memory_fts, instance);").unwrap();
         db.execute_batch(setup).unwrap();
         let memories = [
-            Memory {text: "needle alpha", heading: None},
-            Memory {text: "needle beta", heading: Some("beta".into())},
+            Memory {text: "needle alpha".into(), heading: None},
+            Memory {text: "needle beta".into(), heading: Some("beta".into())},
         ];
         let error = DomainError::from(store.complete_revision(luggage_application::RevisionAttempt::first(next), &memories).unwrap_err());
         assert_eq!(
@@ -319,12 +322,12 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
     let (_, revision) = submit_revision(&store, "rank", 1);
     let mut memories = (0..12)
         .map(|_| Memory {
-            text: "needle ordinary",
+            text: "needle ordinary".into(),
             heading: None,
         })
         .collect::<Vec<_>>();
-    memories[10].text = "needle needle needle";
-    memories[11].text = "needle with plenty of filler to rank behind every other result";
+    memories[10].text = "needle needle needle".into();
+    memories[11].text = "needle with plenty of filler to rank behind every other result".into();
     store
         .complete_revision(
             luggage_application::RevisionAttempt::first(revision),
@@ -376,7 +379,7 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
     .unwrap();
     let (_, revision) = submit_revision(&store, "rank", 1);
     let memories = ["foo bar bar bar", "foo foo foo bar", "bar foo bar bar"].map(|text| Memory {
-        text,
+        text: text.into(),
         heading: None,
     });
     store
@@ -446,17 +449,20 @@ fn active_revision_follows_latest_ready_submission_not_completion_order() {
                     key: SourceKey::new("sample".into()).unwrap(),
                     hash: ContentHash::new([hash; 32]),
                     content: text.as_bytes().to_vec(),
+                    kind: SourceType::Markdown,
+                    head_len: 0,
+                    index: 0,
                 }],
             )
             .unwrap();
         (store.job_revisions(&job).unwrap()[0], receipt)
     };
-    let complete = |revision: luggage_domain::RevisionId, text| {
+    let complete = |revision: luggage_domain::RevisionId, text: &str| {
         store
             .complete_revision(
                 luggage_application::RevisionAttempt::first(revision),
                 &[Memory {
-                    text,
+                    text: text.into(),
                     heading: None,
                 }],
             )
@@ -516,11 +522,11 @@ fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
             luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
-                    text: &dense,
+                    text: dense.as_str().into(),
                     heading: None,
                 },
                 Memory {
-                    text: &sparse,
+                    text: sparse.as_str().into(),
                     heading: None,
                 },
             ],
@@ -569,7 +575,7 @@ fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
         .complete_revision(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
-                text: &text,
+                text: text.as_str().into(),
                 heading: None,
             }],
         )
@@ -611,6 +617,9 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
                 key: SourceKey::new("sample".into()).unwrap(),
                 hash: ContentHash::new([2; 32]),
                 content: vec![],
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
             }],
         )
         .unwrap();
@@ -626,19 +635,19 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
             luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
-                    text: "foo bar NEAR col:x",
+                    text: "foo bar NEAR col:x".into(),
                     heading: None,
                 },
                 Memory {
-                    text: "foo OR bar",
+                    text: "foo OR bar".into(),
                     heading: Some("Operators".into()),
                 },
                 Memory {
-                    text: &long,
+                    text: long.as_str().into(),
                     heading: None,
                 },
                 Memory {
-                    text: &huge_match,
+                    text: huge_match.as_str().into(),
                     heading: None,
                 },
             ],
@@ -699,10 +708,10 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
 fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
     struct TestExtractor;
     impl MemoryExtractor for TestExtractor {
-        fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+        fn extract<'a>(&self, original: &'a str, _: SourceType, _: &SourceKey) -> Vec<Memory<'a>> {
             assert_ne!(original, "panic");
             vec![Memory {
-                text: original,
+                text: original.into(),
                 heading: None,
             }]
         }
@@ -823,6 +832,9 @@ fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
                 key: SourceKey::new("note".into()).unwrap(),
                 hash: ContentHash::new([1; 32]),
                 content: b"needle".to_vec(),
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
             }],
         )
         .unwrap();
@@ -831,7 +843,7 @@ fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
         .complete_revision(
             luggage_application::RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]),
             &[Memory {
-                text: "needle",
+                text: "needle".into(),
                 heading: Some(heading.clone()),
             }],
         )

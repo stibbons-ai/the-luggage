@@ -82,6 +82,8 @@ struct FailureBody {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_index: Option<u8>,
 }
 
 #[derive(Clone, Copy)]

@@ -10,6 +10,8 @@ mod resilience;
 mod search_cases;
 #[path = "server/semantic.rs"]
 mod semantic;
+#[path = "server/session.rs"]
+mod session;
 mod support;
 
 #[test]
@@ -582,8 +584,12 @@ fn tools_list_exposes_all_input_schemas() {
             "properties":{
                 "request_id":{"type":"string"},
                 "sources":{"type":"array","minItems":1,"maxItems":16,"items":{
-                    "type":"object","required":["key","content"],"additionalProperties":false,
-                    "properties":{"key":{"type":"string"},"content":{"type":"string"}}
+                    "type":"object","required":["content"],"additionalProperties":false,
+                    "properties":{"type":{"type":"string","enum":["markdown","session"],"default":"markdown"},
+                                  "key":{"type":"string"},"content":{"type":"string"}},
+                    "if":{"required":["type"],"properties":{"type":{"const":"session"}}},
+                    "then":{"not":{"required":["key"]}},
+                    "else":{"required":["key"]}
                 }}
             }
         })

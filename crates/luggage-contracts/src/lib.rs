@@ -17,6 +17,8 @@ use luggage_domain::{ContentHash, EmbeddingModel, RevisionId, SourceKey};
 pub mod http;
 mod search;
 pub use search::search_store_contract;
+mod session;
+pub use session::{session_custody_contract, session_readiness_contract, session_search_contract};
 
 pub struct NoWorkflowStart;
 
@@ -43,6 +45,9 @@ pub fn revision_job_contract(
                     key: SourceKey::new("shared".into()).unwrap(),
                     hash: ContentHash::new([1; 32]),
                     content: b"needle".to_vec(),
+                    kind: luggage_domain::SourceType::Markdown,
+                    head_len: 0,
+                    index: 0,
                 }],
             )
             .unwrap();
@@ -76,10 +81,14 @@ pub fn retry_contract(
                 &JobId::new(name.into()).unwrap(),
                 &keys
                     .iter()
-                    .map(|key| PreparedSource {
+                    .enumerate()
+                    .map(|(index, key)| PreparedSource {
                         key: SourceKey::new((*key).into()).unwrap(),
                         hash: ContentHash::new([1; 32]),
                         content: b"original".to_vec(),
+                        kind: luggage_domain::SourceType::Markdown,
+                        head_len: 0,
+                        index: u8::try_from(index).unwrap(),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -113,7 +122,7 @@ pub fn retry_contract(
         .complete_revision(
             RevisionAttempt::first(indexing),
             &[Memory {
-                text: "original",
+                text: "original".into(),
                 heading: None,
             }],
         )
@@ -156,7 +165,8 @@ pub fn retry_contract(
                 retries: 1
             })
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .body,
         b"original"
     );
     assert_eq!(

@@ -1414,6 +1414,81 @@ fn ingestion_kill_matrix() {
 }
 
 #[test]
+fn session_extension_survives_sigkill_after_the_point_was_written() {
+    let (vault, mut server) = Vault::start();
+    let key = "omp:kill-session";
+    let header = json!({"type":"session","version":3,"id":"kill-session"});
+    let first = json!({"type":"message","message":{"role":"user","content":"needle before crash"}});
+    let next =
+        json!({"type":"message","message":{"role":"assistant","content":"needle after crash"}});
+    let original = format!("{header}\n{first}\n");
+    let submit = |server: &Server, request, content| {
+        let reply = server.tool(
+            "luggage_ingest",
+            json!({
+                "request_id":request,
+                "sources":[{"type":"session","content":content}]
+            }),
+        );
+        reply["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .to_owned()
+    };
+    let first_job = submit(&server, "crash-first", original.clone());
+    succeeded(&server, &first_job);
+    let prefix = vault.peer.points_for(key);
+    assert_eq!(prefix.len(), 1);
+    let held = vault.peer.arm(key, LostReply);
+    let extension = submit(&server, "crash-extension", format!("{original}{next}\n"));
+    let release = held.recv_timeout(DEADLINE).unwrap();
+    let receipt = status(&server, &extension);
+    assert_eq!(
+        (receipt["lexical"].as_str(), receipt["semantic"].as_str()),
+        (Some("ready"), Some("pending"))
+    );
+    let hits = |server: &Server| {
+        let result = server.tool(
+            "luggage_search",
+            json!({"query":"needle","mode":"lexical","source_type":"session","source":key}),
+        );
+        let mut excerpts = result["result"]["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["excerpt"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        excerpts.sort_unstable();
+        excerpts
+    };
+    let expected = ["needle after crash", "needle before crash"];
+    assert_eq!(hits(&server), expected);
+    assert_eq!(vault.peer.point_count(key), 2);
+    server.child.kill().unwrap();
+    assert_eq!(
+        run::wait(&mut server.child, Duration::from_secs(3)).signal(),
+        Some(9)
+    );
+    drop(release);
+
+    let server = vault.fixture.start();
+    succeeded(&server, &extension);
+    assert_eq!(hits(&server), expected);
+    assert_eq!(vault.peer.point_count(key), 2);
+    for (id, point) in prefix {
+        assert_eq!(vault.peer.points_for(key).get(&id), Some(&point));
+    }
+    assert_calls(&vault.peer, key, 2, 3, 2);
+    assert_eq!(count(&vault.db, "SELECT count(*) FROM memories"), 2);
+    assert_eq!(count(&vault.db, "SELECT count(*) FROM originals"), 2);
+    vault
+        .db
+        .execute_batch("INSERT INTO memory_fts(memory_fts,rank) VALUES('integrity-check',1)")
+        .unwrap();
+    server.stop_and_logs();
+}
+
+#[test]
 fn indexing_retry_reuses_confirmed_batch() {
     let (vault, server) = Vault::start();
     let case = Case::new(&vault.db, Window::IndexRetryReset);

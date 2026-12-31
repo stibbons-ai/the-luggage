@@ -1277,6 +1277,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "luggage-session"
+version = "0.1.0"
+dependencies = [
+ "luggage-application",
+ "luggage-domain",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "luggage-sqlite"
 version = "0.1.0"
 dependencies = [
@@ -2429,6 +2439,7 @@ dependencies = [
  "luggage-markdown",
  "luggage-ollama",
  "luggage-qdrant",
+ "luggage-session",
  "luggage-sqlite",
  "reqwest",
  "rmcp",

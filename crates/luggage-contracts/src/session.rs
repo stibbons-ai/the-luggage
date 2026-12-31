@@ -1,0 +1,281 @@
+use luggage_application::{
+    ExtractionStore, IngestionStore, PreparedSource, RevisionAttempt, SemanticStore,
+};
+use luggage_domain::{
+    ContentHash, JobId, JobState, LexicalState, Memory, RequestId, SemanticState, SourceKey,
+    SourceType,
+};
+
+pub fn session_custody_contract(store: &impl IngestionStore) {
+    use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
+
+    let prepare = |key: &str, hash, text: &[u8], kind, index| PreparedSource {
+        key: SourceKey::new(key.into()).unwrap(),
+        hash: ContentHash::new([hash; 32]),
+        content: text.to_vec(),
+        kind,
+        head_len: 0,
+        index,
+    };
+    let session = |hash, text: &[u8]| prepare("omp:original", hash, text, SourceType::Session, 0);
+    let submit = |name: &str, sources: &[PreparedSource]| {
+        store
+            .submit(
+                &RequestId::new(name.into()).unwrap(),
+                &JobId::new(name.into()).unwrap(),
+                sources,
+            )
+            .map_err(DomainError::from)
+    };
+    let base = b"record\nmore\n";
+    let first = submit("seed", &[session(1, base)]).unwrap();
+    submit("extension", &[session(2, b"record\nmore\nnext\n")]).unwrap();
+    assert_eq!(submit("seed", &[session(1, base)]).unwrap(), first);
+    let conflicting_type = || prepare("omp:original", 1, base, SourceType::Markdown, 0);
+    assert_eq!(
+        submit("seed", &[session(3, b"edited\n")]).unwrap_err().code,
+        ErrorCode::RequestConflict
+    );
+    for (name, cause, input) in [
+        (
+            "edited",
+            "session_prefix_mismatch",
+            session(3, b"edited\nnext\n"),
+        ),
+        (
+            "shorter",
+            "session_shorter_than_stored",
+            session(4, b"record\n"),
+        ),
+        ("repurposed", "source_type_mismatch", conflicting_type()),
+    ] {
+        let witness = |kind| prepare(name, 5, b"witness\n", kind, 1);
+        let error = submit(name, &[witness(SourceType::Markdown), input]).unwrap_err();
+        assert_eq!(
+            (error.code, error.cause, error.source_index),
+            (ErrorCode::SourceConflict, cause, Some(0))
+        );
+        assert_eq!(
+            (error.retryability, error.effect),
+            (Retryability::Permanent, EffectStatus::NotApplied)
+        );
+        submit(name, &[witness(SourceType::Session)]).unwrap();
+    }
+}
+
+pub fn session_search_contract(
+    store: &(impl IngestionStore + ExtractionStore + luggage_application::SearchStore),
+) {
+    use luggage_application::{PointId, PointPayload, RankedMemory, VectorMatch};
+    use luggage_domain::{SearchFilters, SearchLimit, SearchQuery};
+    use std::time::{Duration, Instant};
+
+    let key = SourceKey::new("omp:scope".into()).unwrap();
+    let submit = |name: &str, hash, content: &[u8]| {
+        let job = JobId::new(name.into()).unwrap();
+        let receipt = store
+            .submit(
+                &RequestId::new(name.into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: key.clone(),
+                    hash: ContentHash::new([hash; 32]),
+                    content: content.to_vec(),
+                    kind: SourceType::Session,
+                    head_len: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        (
+            receipt,
+            RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]),
+        )
+    };
+    let (a, first) = submit("scope-first", 1, b"a\n");
+    let (b, second) = submit("scope-second", 2, b"a\nb\n");
+    let (c, third) = submit("scope-third", 3, b"a\nb\nc\n");
+    let [a, b, c] = [&a.sources[0], &b.sources[0], &c.sources[0]].map(|source| source.hash);
+    let complete = |attempt, text: &'static str| {
+        store
+            .complete_revision(
+                attempt,
+                &[Memory {
+                    text: text.into(),
+                    heading: None,
+                }],
+            )
+            .unwrap()
+    };
+    complete(first, "needle first");
+    complete(third, "needle third");
+    let filters =
+        SearchFilters::new(Some(key.clone()), Some(SourceType::Session), None, None).unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    let query = SearchQuery::new("needle".into()).unwrap();
+    let chunks = [(a, 1), (b, 2), (c, 3)].map(|(hash, id)| VectorMatch {
+        id: PointId::parse(&format!("00000000-0000-4000-8000-00000000000{id}")).unwrap(),
+        payload: Some(PointPayload {
+            key: key.clone(),
+            hash,
+            position: 0,
+            start: 0,
+            end: 6,
+        }),
+    });
+    let count = || {
+        store
+            .lexical_candidates(&query, &filters, deadline())
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(), 1);
+    assert_eq!(store.semantic_scope(&filters, deadline()).unwrap(), [a]);
+    let hidden = store.resolve_chunks(&chunks, &filters, deadline()).unwrap();
+    assert!(hidden[0].is_some());
+    assert_eq!(hidden[1..], [None, None]);
+
+    complete(second, "needle second");
+    submit("scope-stale", 1, b"a\n");
+    let mut scoped = store.semantic_scope(&filters, deadline()).unwrap();
+    scoped.sort_by_key(|hash| *hash.as_bytes());
+    assert_eq!(scoped, [a, b, c]);
+    assert_eq!(count(), 3);
+    let ranked = store
+        .resolve_chunks(&chunks, &filters, deadline())
+        .unwrap()
+        .into_iter()
+        .map(|id| RankedMemory {
+            id: id.unwrap(),
+            lexical: true,
+            semantic_start: Some(0),
+        })
+        .collect::<Vec<_>>();
+    let hits = store
+        .search_hits(
+            &query,
+            &filters,
+            &ranked,
+            SearchLimit::default(),
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.hash, hit.position, hit.excerpt.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (a, 0, "needle first"),
+            (b, 0, "needle second"),
+            (c, 0, "needle third")
+        ]
+    );
+}
+
+pub fn session_readiness_contract(store: &(impl IngestionStore + ExtractionStore + SemanticStore)) {
+    let submit = |job: &str, hash, body: &[u8]| {
+        let job = JobId::new(job.into()).unwrap();
+        let receipt = store
+            .submit(
+                &RequestId::new(job.as_str().into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new("omp:chain".into()).unwrap(),
+                    hash: ContentHash::new([hash; 32]),
+                    content: body.to_vec(),
+                    kind: SourceType::Session,
+                    head_len: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let revision = store.job_revisions(&job).unwrap()[0];
+        (receipt.job_id, RevisionAttempt::first(revision))
+    };
+    let (a, first) = submit("first", 1, b"a\n");
+    let (b, second) = submit("second", 2, b"a\nb\n");
+    let (c, third) = submit("third", 3, b"a\nb\nc\n");
+    let states = |job: &JobId| {
+        let receipt = store.job(job).unwrap();
+        (receipt.lexical(), receipt.semantic(), receipt.state())
+    };
+    let complete = |attempt, text: &'static str| {
+        store
+            .complete_revision(
+                attempt,
+                &[Memory {
+                    text: text.into(),
+                    heading: None,
+                }],
+            )
+            .unwrap()
+    };
+    complete(third, "third");
+    store.mark_semantic_ready(third).unwrap();
+    store.fail_revision(first).unwrap();
+    assert_eq!(
+        states(&c),
+        (
+            LexicalState::Pending,
+            SemanticState::Pending,
+            JobState::Accepted
+        )
+    );
+    complete(second, "second");
+    assert_eq!(
+        states(&b),
+        (
+            LexicalState::Failed,
+            SemanticState::Failed,
+            JobState::Failed
+        )
+    );
+    assert_eq!(states(&c), states(&b));
+    let (_, attempts) = store.retry_failed(&c).unwrap();
+    let retry = RevisionAttempt {
+        id: first.id,
+        retries: 1,
+    };
+    assert_eq!(attempts, [retry]);
+    assert!(store.retry_failed(&c).unwrap().1.is_empty());
+    assert_eq!(states(&a), states(&c));
+    complete(retry, "first");
+    assert_eq!(
+        states(&c),
+        (
+            LexicalState::Ready,
+            SemanticState::Pending,
+            JobState::Accepted
+        )
+    );
+    store.mark_semantic_failed(retry).unwrap();
+    assert_eq!(
+        states(&c),
+        (
+            LexicalState::Ready,
+            SemanticState::Pending,
+            JobState::Accepted
+        )
+    );
+    store.mark_semantic_ready(second).unwrap();
+    assert_eq!(
+        states(&c),
+        (LexicalState::Ready, SemanticState::Failed, JobState::Failed)
+    );
+    let (_, attempts) = store.retry_failed(&c).unwrap();
+    let retry = RevisionAttempt {
+        id: first.id,
+        retries: 2,
+    };
+    assert_eq!(attempts, [retry]);
+    assert!(store.pending_original(retry).unwrap().is_none());
+    store.mark_semantic_ready(retry).unwrap();
+    assert_eq!(
+        states(&c),
+        (
+            LexicalState::Ready,
+            SemanticState::Ready,
+            JobState::Succeeded
+        )
+    );
+}

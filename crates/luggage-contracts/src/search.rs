@@ -26,6 +26,9 @@ pub fn search_store_contract(
                     key: SourceKey::new(key.into()).unwrap(),
                     hash: ContentHash::new([hash; 32]),
                     content: vec![],
+                    kind: SourceType::Markdown,
+                    head_len: 0,
+                    index: 0,
                 }],
             )
             .unwrap();
@@ -39,8 +42,8 @@ pub fn search_store_contract(
     let (eligible, recorded) = submit("new", "z", 7);
     let (copy, _) = submit("copy", "other", 7);
     submit("pending", "pending", 5);
-    let memory = |text| Memory {
-        text,
+    let memory = |text: &'static str| Memory {
+        text: text.into(),
         heading: None,
     };
     store

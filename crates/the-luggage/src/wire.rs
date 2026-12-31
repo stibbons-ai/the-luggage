@@ -39,6 +39,9 @@ pub fn error(error: &DomainError) -> Value {
     if let Some(id) = &error.job_id {
         body["job_id"] = json!(id.as_str());
     }
+    if let Some(index) = error.source_index {
+        body["source_index"] = json!(index);
+    }
     json!({"schema_version": 1, "error": body})
 }
 
@@ -62,6 +65,7 @@ pub fn log_failure(correlation: Uuid, error: &DomainError) {
     tracing::warn!(correlation_id = %correlation, code = error.code.as_str(), operation = error.operation,
         cause = error.cause, retryability = error.retryability.as_str(), effect = error.effect.as_str(),
         diagnostic_code = error.diagnostic_code,
+        source_index = error.source_index,
         request_id_sha256 = request_id_sha256.as_deref(),
         job_id_sha256 = job_id_sha256.as_deref(),
         revision_id_sha256 = revision_id_sha256.as_deref(), "operation_failed");

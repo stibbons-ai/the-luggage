@@ -52,7 +52,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
             .complete_revision(
                 RevisionAttempt::first(id),
                 &[Memory {
-                    text: CONTRACT_TEXT,
+                    text: CONTRACT_TEXT.into(),
                     heading: Some(heading),
                 }],
             )
@@ -239,7 +239,7 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
             .complete_revision(
                 RevisionAttempt::first(revision),
                 &[Memory {
-                    text: "note",
+                    text: "note".into(),
                     heading: None,
                 }],
             )
@@ -281,7 +281,7 @@ fn broken_source_reference_is_not_a_completed_revision() {
         .complete_revision(
             RevisionAttempt::first(revision),
             &[Memory {
-                text: "note",
+                text: "note".into(),
                 heading: None,
             }],
         )
@@ -367,8 +367,8 @@ fn a_hole_in_memory_positions_is_corruption_not_the_end() {
     let path = scratch.path().join("vault");
     let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
     let (_, revision) = submit_note(&store, "note");
-    let memory = |text| Memory {
-        text,
+    let memory = |text: &'static str| Memory {
+        text: text.into(),
         heading: None,
     };
     store

@@ -921,10 +921,15 @@ async fn only_two_revisions_extract_at_once() {
     }
 
     impl luggage_application::MemoryExtractor for Held {
-        fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+        fn extract<'a>(
+            &self,
+            original: &'a str,
+            kind: luggage_domain::SourceType,
+            key: &SourceKey,
+        ) -> Vec<Memory<'a>> {
             self.entered.send(original.as_bytes()[0]).unwrap();
             let _ = self.release.lock().unwrap().recv();
-            Markdown.extract(original)
+            Markdown.extract(original, kind, key)
         }
     }
 
@@ -3036,7 +3041,10 @@ impl ExtractionStore for Faulty {
         next(&self.retry_reads)?;
         self.inner.revision_retries(id)
     }
-    fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError> {
+    fn pending_original(
+        &self,
+        attempt: RevisionAttempt,
+    ) -> Result<Option<luggage_application::OriginalPart>, StoreError> {
         self.inner.pending_original(attempt)
     }
     fn complete_revision(

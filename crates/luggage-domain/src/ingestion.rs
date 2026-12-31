@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use crate::{JobState, LexicalState, SemanticState};
 
@@ -215,6 +215,6 @@ impl RevisionId {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Memory<'a> {
-    pub text: &'a str,
+    pub text: Cow<'a, str>,
     pub heading: Option<String>,
 }

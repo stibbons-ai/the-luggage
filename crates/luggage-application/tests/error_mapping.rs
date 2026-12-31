@@ -151,6 +151,38 @@ fn shared_code_keeps_distinct_causes_and_write_decisions() {
     }
 }
 
+#[test]
+fn session_recognition_failure_keeps_the_caller_index() {
+    use luggage_application::{
+        RecognizedSession, SessionRecognitionError, SessionRecognizer, SourceInput,
+    };
+
+    struct Unrecognized;
+    impl SessionRecognizer for Unrecognized {
+        fn recognize(&self, _: &str) -> Result<RecognizedSession, SessionRecognitionError> {
+            Err(SessionRecognitionError::IncompleteRecord)
+        }
+    }
+
+    let id = RequestId::new("req-1".into()).unwrap();
+    let error = Ingestion::new(FailingStore(StoreFailure::Other), RejectStart)
+        .submit_sources(
+            id.clone(),
+            vec![
+                SourceInput::Markdown(SourceKey::new("z".into()).unwrap(), "note".into()),
+                SourceInput::Session("unfinished".into()),
+            ],
+            &Unrecognized,
+        )
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_request");
+    assert_eq!(error.cause, "incomplete_session_record");
+    assert_eq!(error.effect, EffectStatus::NotApplied);
+    assert_eq!(error.retryability, Retryability::Permanent);
+    assert_eq!(error.request_id, Some(id));
+    assert_eq!(error.source_index, Some(1));
+}
+
 struct RejectStart;
 impl luggage_application::WorkflowStart for RejectStart {
     fn start_job(&self, _: &JobId) {

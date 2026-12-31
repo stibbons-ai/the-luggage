@@ -135,13 +135,18 @@ impl ExtractionStore for FaultStore {
     fn pending_original(
         &self,
         attempt: luggage_application::RevisionAttempt,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Option<luggage_application::OriginalPart>, StoreError> {
         if matches!(self.1, Fault::ExtractionHold) && attempt.id.get() == 2 {
             hold("test_extraction_entered");
         }
         if let Fault::ExtractionFailures(barrier, _) = &self.1 {
             barrier.wait();
-            return Ok(Some(vec![0xff]));
+            return self.0.pending_original(attempt).map(|part| {
+                part.map(|mut part| {
+                    part.body = vec![0xff];
+                    part
+                })
+            });
         }
         self.0.pending_original(attempt)
     }

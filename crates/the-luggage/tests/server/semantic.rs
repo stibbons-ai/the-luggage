@@ -2,6 +2,8 @@
 mod kill_matrix;
 #[path = "search_process.rs"]
 mod search_process;
+#[path = "session_process.rs"]
+mod session_process;
 
 use std::{
     collections::BTreeMap,

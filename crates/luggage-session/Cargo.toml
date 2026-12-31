@@ -1,0 +1,13 @@
+[package]
+name = "luggage-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+luggage-application = { version = "0.1.0", path = "../luggage-application" }
+luggage-domain = { version = "0.1.0", path = "../luggage-domain" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }

@@ -6,7 +6,7 @@ use std::{
 use axum::http::request::Parts;
 use luggage_application::{
     Ingestion, IngestionStore, MAX_JOB_SOURCES, ReciprocalRankFusion, Search, SearchStore,
-    SearchStrategy, SemanticPeers, WorkflowStart,
+    SearchStrategy, SemanticPeers, SourceInput, WorkflowStart,
 };
 use luggage_domain::{
     DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SearchMode, SourceKey,
@@ -117,8 +117,23 @@ struct IngestArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceArgs {
-    key: String,
+    #[serde(rename = "type", default)]
+    kind: IngestSourceType,
+    #[serde(default, deserialize_with = "present_key")]
+    key: Option<Value>,
     content: String,
+}
+
+fn present_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IngestSourceType {
+    #[default]
+    Markdown,
+    Session,
 }
 
 #[derive(Deserialize)]
@@ -163,16 +178,34 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 let args: IngestArgs = decode(arguments, op)?;
                 let request_id = RequestId::new(args.request_id)
                     .ok_or_else(|| invalid(op, "invalid_request_id"))?;
+                if args.sources.len() > MAX_JOB_SOURCES {
+                    let mut error = invalid(op, "too_many_sources");
+                    error.request_id = Some(request_id);
+                    return Err(error);
+                }
                 let sources = args
                     .sources
                     .into_iter()
-                    .map(|source| {
-                        let key = SourceKey::new(source.key).ok_or_else(|| {
+                    .enumerate()
+                    .map(|(index, source)| {
+                        let invalid_key = || {
                             let mut error = invalid(op, "invalid_source_key");
                             error.request_id = Some(request_id.clone());
+                            error.source_index = Some(
+                                u8::try_from(index).expect("submission source count is bounded"),
+                            );
                             error
-                        })?;
-                        Ok((key, source.content.into_bytes()))
+                        };
+                        match (source.kind, source.key) {
+                            (IngestSourceType::Markdown, Some(Value::String(key))) => {
+                                let key = SourceKey::new(key).ok_or_else(invalid_key)?;
+                                Ok(SourceInput::Markdown(key, source.content))
+                            }
+                            (IngestSourceType::Session, None) => {
+                                Ok(SourceInput::Session(source.content))
+                            }
+                            _ => Err(invalid_key()),
+                        }
                     })
                     .collect::<Result<Vec<_>, DomainError>>()?;
                 let id = request_id.clone();
@@ -181,7 +214,7 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                     op,
                     CALL_DEADLINE,
                     disconnected,
-                    move |_| app.submit(request_id, sources),
+                    move |_| app.submit_sources(request_id, sources, &luggage_session::Session),
                 )
                 .await
                 .map(|job| wire::receipt(&job))
@@ -354,12 +387,16 @@ fn definitions() -> &'static [Tool; 3] {
         [
             Tool::new(
                 INGEST,
-                "Durably accept original text; Markdown sections become searchable in the background.",
+                "Accept Markdown or complete Claude Code/omp sessions; make memories searchable in the background.",
                 schema(json!({
                     "type": "object", "required": ["request_id", "sources"], "additionalProperties": false,
                     "properties": {"request_id": {"type": "string"}, "sources": {"type": "array", "minItems": 1, "maxItems": MAX_JOB_SOURCES, "items": {
-                        "type": "object", "required": ["key", "content"], "additionalProperties": false,
-                        "properties": {"key": {"type": "string"}, "content": {"type": "string"}},
+                        "type": "object", "required": ["content"], "additionalProperties": false,
+                        "properties": {"type": {"type": "string", "enum": ["markdown", "session"], "default": "markdown"},
+                                       "key": {"type": "string"}, "content": {"type": "string"}},
+                        "if": {"required": ["type"], "properties": {"type": {"const": "session"}}},
+                        "then": {"not": {"required": ["key"]}},
+                        "else": {"required": ["key"]},
                     }}},
                 })),
             ),
@@ -741,12 +778,12 @@ mod tests {
         let body = "0,".repeat(128 * 1024);
         let mut memories = (0..64)
             .map(|_| Memory {
-                text: &body,
+                text: body.as_str().into(),
                 heading: None,
             })
             .collect::<Vec<_>>();
         memories.push(Memory {
-            text: "quick needle",
+            text: "quick needle".into(),
             heading: None,
         });
         store

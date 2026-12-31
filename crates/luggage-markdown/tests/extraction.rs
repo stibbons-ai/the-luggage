@@ -1,5 +1,14 @@
 use luggage_application::MemoryExtractor;
+use luggage_domain::{Memory, SourceKey, SourceType};
 use luggage_markdown::Markdown;
+
+fn extract(original: &str) -> Vec<Memory<'_>> {
+    Markdown.extract(
+        original,
+        SourceType::Markdown,
+        &SourceKey::new("note".into()).unwrap(),
+    )
+}
 
 #[test]
 fn extracts_only_top_level_commonmark_sections_verbatim() {
@@ -7,11 +16,11 @@ fn extracts_only_top_level_commonmark_sections_verbatim() {
     let atx = "  # *One* &amp; `code`\r\noriginal\r\n\r\n";
     let setext = "[Two](https://example.test)\r\n===\r\nsecond\r\n";
     let original = format!("{preamble}{atx}{setext}");
-    let actual = Markdown.extract(&original);
+    let actual = extract(&original);
     assert_eq!(
         actual
             .iter()
-            .map(|m| (m.heading.as_deref(), m.text))
+            .map(|m| (m.heading.as_deref(), m.text.as_ref()))
             .collect::<Vec<_>>(),
         [
             (None, preamble),
@@ -20,11 +29,11 @@ fn extracts_only_top_level_commonmark_sections_verbatim() {
         ]
     );
     for input in ["", " \t\r\n\n"] {
-        assert!(Markdown.extract(input).is_empty());
+        assert!(extract(input).is_empty());
     }
     let plain = "  ordinary text\n";
-    assert_eq!(Markdown.extract(plain)[0].text, plain);
-    assert_eq!(Markdown.extract(plain)[0].heading, None);
+    assert_eq!(extract(plain)[0].text, plain);
+    assert_eq!(extract(plain)[0].heading, None);
 }
 
 #[test]
@@ -33,7 +42,7 @@ fn leading_bom_does_not_hide_the_first_heading_or_change_bytes() {
         "\u{feff}# First\ntext\n# Second\n",
         "\u{feff}First\n===\ntext\n# Second\n",
     ] {
-        let sections = Markdown.extract(original);
+        let sections = extract(original);
         assert_eq!(
             sections
                 .iter()
@@ -42,7 +51,7 @@ fn leading_bom_does_not_hide_the_first_heading_or_change_bytes() {
             [Some("First"), Some("Second")]
         );
         assert_eq!(
-            sections.iter().map(|m| m.text).collect::<String>(),
+            sections.iter().map(|m| m.text.as_ref()).collect::<String>(),
             original
         );
     }
