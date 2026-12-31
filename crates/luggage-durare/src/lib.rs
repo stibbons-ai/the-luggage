@@ -468,7 +468,7 @@ fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
     status: Option<&str>,
     same_version: bool,
 ) -> Result<(), DomainError> {
-    let terminal = matches!(
+    let inactive = matches!(
         status,
         Some(
             STATUS_SUCCESS
@@ -486,7 +486,7 @@ fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
             if same_version {
                 return Ok(());
             }
-            if terminal {
+            if inactive {
                 let pending = || -> Result<_, DomainError> {
                     for id in store.job_revisions(&job)? {
                         if attempt_has_pending_work(store, RevisionAttempt::first(id))? {
@@ -513,7 +513,7 @@ fn check_workflow_identity<S: ExtractionStore + SemanticStore>(
         let revision = match parse_revision_attempt(id) {
             Ok(attempt) => {
                 if name == Some(expected)
-                    && (same_version || (terminal && !attempt_has_pending_work(store, attempt)?))
+                    && (same_version || (inactive && !attempt_has_pending_work(store, attempt)?))
                 {
                     return Ok(());
                 }
