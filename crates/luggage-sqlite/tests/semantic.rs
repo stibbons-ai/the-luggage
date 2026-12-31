@@ -102,6 +102,38 @@ fn retries_reset_failed_stages_and_ignore_a_repeated_request() {
 }
 
 #[test]
+fn busy_writer_refuses_retry_without_resetting_failures() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("vault");
+    let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
+    let (job, revision) = submit_note(&store, "note");
+    store
+        .fail_revision(RevisionAttempt::first(revision))
+        .unwrap();
+    let failed = store.job(&job).unwrap();
+    assert_eq!(failed.state(), JobState::Failed);
+    let app = Ingestion::new(store.clone(), NoWorkflowStart);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = app.retry_failed(job.clone()).unwrap_err();
+    assert_eq!(
+        (error.operation, error.cause, error.effect),
+        ("retry", "storage_busy", EffectStatus::NotApplied)
+    );
+    assert_eq!(store.job(&job).unwrap(), failed);
+    assert_eq!(store.revision_retries(revision).unwrap(), 0);
+
+    db.execute_batch("ROLLBACK").unwrap();
+    let receipt = app.retry_failed(job).unwrap();
+    assert_eq!(
+        (receipt.lexical(), receipt.semantic()),
+        (LexicalState::Pending, SemanticState::Pending)
+    );
+    assert_eq!(store.revision_retries(revision).unwrap(), 1);
+}
+
+#[test]
 fn retry_rolls_back_both_revisions_on_precommit_failures() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");

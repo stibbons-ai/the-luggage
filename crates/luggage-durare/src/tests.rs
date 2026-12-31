@@ -1187,6 +1187,7 @@ async fn seeded_recovery(
         mutate,
         reject.map(|(cause, child)| StartupRefusal::Workflow(cause, child)),
         false,
+        None,
     )
     .await;
 }
@@ -1229,6 +1230,7 @@ async fn seeded_recovery_at(
     mutate: Option<&str>,
     reject: Option<StartupRefusal<'_>>,
     indexing_only: bool,
+    recovery_attempts: Option<i64>,
 ) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -1410,6 +1412,48 @@ async fn seeded_recovery_at(
         return;
     }
     let workflows = launch.unwrap();
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let child = revision_options(RevisionAttempt::first(revision))
+        .workflow_id
+        .unwrap();
+    if let Some(attempts) = recovery_attempts {
+        let row: (String, i64) = timeout(Duration::from_secs(5), async {
+            loop {
+                let row: (String, i64) = sqlx::query_as(
+                    "SELECT status, recovery_attempts FROM workflow_status WHERE workflow_uuid=?",
+                )
+                .bind(&child)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if row.0 == STATUS_SUCCESS || row.0 == STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED {
+                    return row;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("seeded revision neither succeeded nor parked");
+        assert_eq!(
+            (row.0.as_str(), row.1),
+            (STATUS_SUCCESS, attempts),
+            "seeded revision must recover without parking and resetting its count"
+        );
+
+        let state = timeout(Duration::from_secs(5), async {
+            loop {
+                let state = store.job(&job).unwrap().state();
+                if state != luggage_domain::JobState::Accepted {
+                    return state;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("recovered job remained accepted");
+        assert_eq!(state, luggage_domain::JobState::Succeeded);
+    }
     assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
     let found = Search::new(store.as_ref(), &ReciprocalRankFusion)
         .run(
@@ -1423,12 +1467,7 @@ async fn seeded_recovery_at(
         .unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].excerpt, "# Title\nDurable needle\n");
-    let (path, identity) = store.location();
-    let pool = open_pool(path, identity, 1).await.unwrap();
     let parent = job_options(&job).workflow_id.unwrap();
-    let child = revision_options(RevisionAttempt::first(revision))
-        .workflow_id
-        .unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
             let checkpoints: i64 = sqlx::query_scalar(
@@ -1494,6 +1533,24 @@ async fn replaces_error_revision() {
 #[tokio::test]
 async fn resumes_parked_revision() {
     recovered(None, Some(STATUS_MAX_RECOVERY_ATTEMPTS_EXCEEDED)).await;
+}
+
+#[tokio::test]
+async fn work_recovered_past_the_engine_default_limit_still_finishes() {
+    for sql in [
+        "UPDATE workflow_status SET executor_id='local', recovery_attempts=100",
+        "UPDATE workflow_status SET executor_id='local', recovery_attempts=100, queue_name=NULL",
+    ] {
+        seeded_recovery_at(
+            None,
+            Some(STATUS_PENDING),
+            Some(sql),
+            None,
+            false,
+            Some(101),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -2132,6 +2189,7 @@ async fn attributes_incompatible_child_membership_read_failures_before_launch() 
                     has_revision: true,
                 }),
                 false,
+                None,
             )
             .await;
         }
@@ -2170,6 +2228,7 @@ async fn rejects_terminal_incompatible_workflows_with_pending_work() {
                     Some(true),
                 )),
                 indexing_only,
+                None,
             )
             .await;
         }
@@ -2223,6 +2282,7 @@ async fn attributes_terminal_workflow_read_failures_before_launch() {
                     has_revision,
                 }),
                 indexing_only,
+                None,
             )
             .await;
         }
