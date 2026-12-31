@@ -45,22 +45,33 @@ pub fn search_store_contract(
     };
     store
         .complete_revision(
-            distractors,
+            luggage_application::RevisionAttempt::first(distractors),
             &(0..70)
                 .map(|_| memory("needle needle needle"))
                 .collect::<Vec<_>>(),
         )
         .unwrap();
     store
-        .complete_revision(superseded, &[memory("needle")])
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(superseded),
+            &[memory("needle")],
+        )
         .unwrap();
     store
-        .complete_revision(eligible, &[memory("é needle"), memory("unrelated")])
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(eligible),
+            &[memory("é needle"), memory("unrelated")],
+        )
         .unwrap();
     store
-        .complete_revision(copy, &[memory("é needle")])
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(copy),
+            &[memory("é needle")],
+        )
         .unwrap();
-    store.mark_semantic_failed(eligible).unwrap();
+    store
+        .mark_semantic_failed(luggage_application::RevisionAttempt::first(eligible))
+        .unwrap();
     submit("again", "z", 7);
 
     let source = SourceKey::new("z".into()).unwrap();
@@ -236,7 +247,10 @@ pub fn search_store_contract(
 
     let (replacement, _) = submit("replacement", "z", 6);
     store
-        .complete_revision(replacement, &[memory("needle")])
+        .complete_revision(
+            luggage_application::RevisionAttempt::first(replacement),
+            &[memory("needle")],
+        )
         .unwrap();
     assert_eq!(
         store.semantic_scope(&source_only, deadline()).unwrap(),

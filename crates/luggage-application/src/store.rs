@@ -1,7 +1,19 @@
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability,
-    SourceKey,
+    RevisionId, SourceKey,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RevisionAttempt {
+    pub id: RevisionId,
+    pub retries: u64,
+}
+
+impl RevisionAttempt {
+    pub fn first(id: RevisionId) -> Self {
+        Self { id, retries: 0 }
+    }
+}
 
 pub struct PreparedSource {
     pub key: SourceKey,
@@ -19,6 +31,11 @@ pub trait IngestionStore {
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError>;
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError>;
+    /// Reset only failed stages and return the committed receipt and new attempts.
+    fn retry_failed(
+        &self,
+        job_id: &JobId,
+    ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError>;
 }
 
 impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
@@ -33,6 +50,13 @@ impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
 
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {
         (**self).job(job_id)
+    }
+
+    fn retry_failed(
+        &self,
+        job_id: &JobId,
+    ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
+        (**self).retry_failed(job_id)
     }
 }
 
@@ -83,6 +107,20 @@ impl StoreError {
         Self {
             commit: true,
             ..Self::submit(failure)
+        }
+    }
+
+    pub fn retry(failure: StoreFailure) -> Self {
+        Self {
+            operation: "retry",
+            ..Self::submit(failure)
+        }
+    }
+
+    pub fn retry_commit(failure: StoreFailure) -> Self {
+        Self {
+            commit: true,
+            ..Self::retry(failure)
         }
     }
 
@@ -137,7 +175,7 @@ impl From<StoreError> for DomainError {
             StoreFailure::Other => (StorageFailed, "storage_other", Permanent),
         };
         let (retryability, effect) = if error.commit {
-            let retryability = if error.operation == "ingest" {
+            let retryability = if matches!(error.operation, "ingest" | "retry") {
                 Retryable
             } else {
                 retryability

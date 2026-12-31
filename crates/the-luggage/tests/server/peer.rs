@@ -137,6 +137,60 @@ fn without(mut value: Value, parent: &str, field: &str) -> Value {
 }
 
 #[test]
+fn retry_cli_distinguishes_undecoded_replies_from_refusals() {
+    use super::support::retry_job;
+
+    let call = |status, body| {
+        let port = serve_call(move |request| {
+            assert_eq!(
+                request["params"]["arguments"],
+                json!({"job_id":"missing","retry_failed":true})
+            );
+            (status, body)
+        });
+        let result = retry_job(port, "missing");
+        assert_eq!(result.status.code(), Some(1));
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["error"].clone()
+    };
+    for status in [200, 400, 503] {
+        let error = call(status, String::new());
+        assert_eq!(error["operation"], "retry");
+        assert_eq!(error["effect"], "unknown");
+    }
+    let mut decoded = failure();
+    decoded["error"]["operation"] = json!("retry");
+    assert_eq!(
+        call(200, envelope(structured(true, &decoded)).to_string()),
+        decoded["error"]
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (send, received) = std::sync::mpsc::channel();
+    let dropped = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        send.send(read_call(&mut BufReader::new(stream))).unwrap();
+    });
+    let disconnected = retry_job(port, "missing");
+    assert_eq!(disconnected.status.code(), Some(1));
+    assert_eq!(
+        received
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()["params"]["arguments"],
+        json!({"job_id":"missing","retry_failed":true})
+    );
+    dropped.join().unwrap();
+    let error = &serde_json::from_slice::<Value>(&disconnected.stdout).unwrap()["error"];
+    assert_eq!(error["operation"], "retry");
+    assert_eq!(error["cause"], "mcp_transport_failed");
+    assert_eq!(error["effect"], "unknown");
+    let refused = retry_job(0, "missing");
+    let error = &serde_json::from_slice::<Value>(&refused.stdout).unwrap()["error"];
+    assert_eq!(error["operation"], "retry");
+    assert_eq!(error["cause"], "server_unreachable");
+    assert_eq!(error["effect"], "not_applied");
+}
+
+#[test]
 fn transport_failures_keep_their_http_status() {
     for (port, code, operation, cause) in [
         (
@@ -300,9 +354,11 @@ fn client_checks_each_source_readiness_pair_and_prints_mixed_readiness() {
         reply["sources"][0]["semantic"] = json!(semantic);
         reply["lexical"] = json!(lexical);
         reply["semantic"] = json!(semantic);
-        if (lexical, semantic) == ("ready", "ready") {
-            reply["state"] = json!("succeeded");
-        }
+        reply["state"] = json!(match (lexical, semantic) {
+            ("ready", "ready") => "succeeded",
+            ("ready" | "failed", "failed") => "failed",
+            _ => "accepted",
+        });
         let output = lookup(
             peer(200, envelope(structured(false, &reply)).to_string()),
             true,

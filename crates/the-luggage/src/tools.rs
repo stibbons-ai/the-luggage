@@ -6,7 +6,7 @@ use std::{
 use axum::http::request::Parts;
 use luggage_application::{
     Ingestion, IngestionStore, MAX_JOB_SOURCES, ReciprocalRankFusion, Search, SearchStore,
-    SearchStrategy, SemanticPeers,
+    SearchStrategy, SemanticPeers, WorkflowStart,
 };
 use luggage_domain::{
     DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability, SearchMode, SourceKey,
@@ -36,7 +36,7 @@ const INGEST: &str = "luggage_ingest";
 const JOB: &str = "luggage_job";
 const SEARCH: &str = "luggage_search";
 
-type Start = Box<dyn Fn(&JobId) + Send + Sync>;
+type Start = Box<dyn WorkflowStart + Send + Sync>;
 
 pub struct Tools<S> {
     ingestion: Arc<Ingestion<Arc<S>, Start>>,
@@ -81,7 +81,7 @@ impl<S: IngestionStore> Tools<S> {
     pub fn new(
         store: Arc<S>,
         peers: Weak<SemanticPeers>,
-        start: impl Fn(&JobId) + Send + Sync + 'static,
+        start: impl WorkflowStart + Send + Sync + 'static,
     ) -> Self {
         Self {
             ingestion: Arc::new(Ingestion::new(store.clone(), Box::new(start) as Start)),
@@ -125,11 +125,14 @@ struct SourceArgs {
 #[serde(deny_unknown_fields)]
 struct JobArgs {
     job_id: String,
+    #[serde(default)]
+    retry_failed: bool,
 }
 
-pub fn operation(name: &str) -> &'static str {
+pub fn operation(name: &str, retry_failed: &Value) -> &'static str {
     match name {
         INGEST => "ingest",
+        JOB if retry_failed == true => "retry",
         JOB => "job",
         SEARCH => "search",
         _ => "mcp",
@@ -152,8 +155,8 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
         disconnected: &CancellationToken,
         correlation: Uuid,
     ) -> Result<Value, DomainError> {
-        let op = operation(&request.name);
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let op = operation(&request.name, &arguments["retry_failed"]);
         let app = self.ingestion.clone();
         match request.name.as_ref() {
             INGEST => {
@@ -192,8 +195,17 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                 let job_id =
                     JobId::new(args.job_id).ok_or_else(|| invalid(op, "invalid_job_id"))?;
                 let id = job_id.clone();
-                blocking(&self.status, op, CALL_DEADLINE, disconnected, move |_| {
-                    app.job(job_id)
+                let pool = if args.retry_failed {
+                    &self.submissions
+                } else {
+                    &self.status
+                };
+                blocking(pool, op, CALL_DEADLINE, disconnected, move |_| {
+                    if args.retry_failed {
+                        app.retry_failed(job_id)
+                    } else {
+                        app.job(job_id)
+                    }
                 })
                 .await
                 .map(|job| wire::receipt(&job))
@@ -292,7 +304,7 @@ async fn blocking<T: Send + 'static>(
     if Instant::now() >= deadline {
         return Err(overloaded("operation_wait_deadline"));
     }
-    let effect = if operation == "ingest" {
+    let effect = if matches!(operation, "ingest" | "retry") {
         EffectStatus::Unknown
     } else {
         EffectStatus::NotApplied
@@ -353,10 +365,10 @@ fn definitions() -> &'static [Tool; 3] {
             ),
             Tool::new(
                 JOB,
-                "Read lexical and semantic readiness for a job and its sources.",
+                "Read job and source readiness. Set retry_failed to retry only failed sources.",
                 schema(json!({
                     "type": "object", "required": ["job_id"], "additionalProperties": false,
-                    "properties": {"job_id": {"type": "string"}},
+                    "properties": {"job_id": {"type": "string"}, "retry_failed": {"type": "boolean", "default": false}},
                 })),
             ),
             Tool::new(
@@ -413,7 +425,9 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> ServerHandler for 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luggage_application::{PreparedSource, SearchOutcome, StoreError, StoreFailure};
+    use luggage_application::{
+        PreparedSource, RevisionAttempt, SearchOutcome, StoreError, StoreFailure,
+    };
     use luggage_domain::{AcceptedJob, SearchFilters, SearchLimit, SearchQuery};
     use std::sync::{Mutex, mpsc};
     use tokio::{sync::oneshot, time::timeout};
@@ -437,6 +451,13 @@ mod tests {
 
         fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
             Err(StoreError::read(StoreFailure::NotFound))
+        }
+
+        fn retry_failed(
+            &self,
+            _: &JobId,
+        ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
+            unreachable!()
         }
     }
 
@@ -501,6 +522,12 @@ mod tests {
                 unreachable!()
             }
             fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
+                unreachable!()
+            }
+            fn retry_failed(
+                &self,
+                _: &JobId,
+            ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
                 unreachable!()
             }
         }
@@ -598,7 +625,11 @@ mod tests {
                 corrupt,
                 gate: drop_receiver.then(|| Mutex::new((Some(entered), stalled))),
             });
-            let tools = Tools::new(store, Arc::downgrade(&peers), |_| {});
+            let tools = Tools::new(
+                store,
+                Arc::downgrade(&peers),
+                luggage_contracts::NoWorkflowStart,
+            );
             let correlation = Uuid::new_v4();
             let request =
                 serde_json::from_value(json!({"name":SEARCH,"arguments":{"query":"needle"}}))
@@ -691,7 +722,11 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(store);
-        let tools = Tools::new(store.clone(), Weak::new(), |_| {});
+        let tools = Tools::new(
+            store.clone(),
+            Weak::new(),
+            luggage_contracts::NoWorkflowStart,
+        );
         let job = tools
             .ingestion
             .submit(
@@ -714,7 +749,9 @@ mod tests {
             text: "quick needle",
             heading: None,
         });
-        store.complete_revision(revision, &memories).unwrap();
+        store
+            .complete_revision(RevisionAttempt::first(revision), &memories)
+            .unwrap();
 
         let store = tools.store.clone();
         let phrase = SearchQuery::new("0-".repeat(31) + "0").unwrap();
@@ -763,7 +800,7 @@ mod tests {
                 release: Mutex::new(stalled),
             }),
             Weak::new(),
-            |_| {},
+            luggage_contracts::NoWorkflowStart,
         );
         let app = tools.ingestion.clone();
         let pool = tools.submissions.clone();
@@ -842,7 +879,7 @@ mod tests {
                 release: Mutex::new(mpsc::channel().1),
             }),
             Weak::new(),
-            |_| {},
+            luggage_contracts::NoWorkflowStart,
         );
         let serving = async {
             tokio::task::yield_now().await;

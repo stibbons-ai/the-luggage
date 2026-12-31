@@ -592,7 +592,7 @@ fn tools_list_exposes_all_input_schemas() {
         *schemas["luggage_job"],
         json!({
             "type":"object","required":["job_id"],"additionalProperties":false,
-            "properties":{"job_id":{"type":"string"}}
+            "properties":{"job_id":{"type":"string"},"retry_failed":{"type":"boolean","default":false}}
         })
     );
     assert_eq!(

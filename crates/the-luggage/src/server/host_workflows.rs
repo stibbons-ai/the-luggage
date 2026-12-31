@@ -514,11 +514,6 @@ fn restart(case: &str, path: &Path) -> Host {
     host
 }
 
-fn kill(mut host: Host) {
-    host.child.kill().unwrap();
-    host.child.wait().unwrap();
-}
-
 fn memories(path: &Path) -> Vec<(i64, i64, String)> {
     Connection::open(path)
         .unwrap()
@@ -600,115 +595,6 @@ fn wait_for_workflow_success(db: &Connection, parent: &str, children: usize) {
             ]
         );
     }
-}
-
-fn recovers_after_kill(case: &str, fault: Fault, event: &str) {
-    let check_native = matches!(fault, Fault::ExtractionCommitted);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault");
-    let Some(mut host) = Host::start(case, &path, fault) else {
-        return;
-    };
-    let _reply = host.tool("luggage_ingest", note("batch", SOURCES));
-    host.event(event);
-    kill(host);
-    let db = Connection::open(&path).unwrap();
-    let job: String = db
-        .query_row("SELECT id FROM jobs WHERE request_id='batch'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    if check_native {
-        assert_eq!(workflow_status(&db, "revision-1"), "PENDING");
-        assert!(checkpoints(&db, "revision-1").is_empty());
-        assert_eq!(
-            memories(&path)[0].0,
-            1,
-            "vault commit preceded the checkpoint"
-        );
-    }
-    let mut host = restart(case, &path);
-    ready(&host, &json!(job));
-    if check_native {
-        wait_for_workflow_success(&db, &format!("job-{job}"), SOURCES.len());
-    }
-    let replay = receipt(host.tool("luggage_ingest", note("batch", SOURCES)));
-    assert_eq!(replay["job_id"], job);
-    assert_eq!(replay["lexical"], "ready");
-    assert_eq!(search(&host, "harbour").len(), 4);
-    host.terminate(Duration::from_secs(4));
-    assert_eq!(memories(&path), exact());
-}
-
-#[test]
-fn kill_between_acceptance_and_workflow_start_recovers() {
-    recovers_after_kill(
-        "server::host_tests::workflows::kill_between_acceptance_and_workflow_start_recovers",
-        Fault::Committed,
-        "test_vault_committed",
-    );
-}
-
-#[test]
-fn kill_during_fan_out_recovers() {
-    let case = "server::host_tests::workflows::kill_during_fan_out_recovers";
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault");
-    let Some(host) = Host::start(case, &path, Fault::Clean) else {
-        return;
-    };
-    let db = Connection::open(&path).unwrap();
-    // Stall the second child checkpoint in SQLite, leaving the first visible to readers.
-    db.execute_batch("CREATE TRIGGER stall_fan_out BEFORE INSERT ON operation_outputs
-        WHEN NEW.child_workflow_id = 'revision-2' BEGIN
-            SELECT max(n) FROM (
-                WITH RECURSIVE ticks(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ticks WHERE n<1000000000)
-                SELECT n FROM ticks
-            );
-        END;").unwrap();
-    let job = receipt(host.tool("luggage_ingest", note("batch", SOURCES)))["job_id"].take();
-    let parent = format!("job-{}", job.as_str().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let checkpointed: i64 = db.query_row(
-            "SELECT count(*) FROM operation_outputs WHERE workflow_uuid=?1 AND child_workflow_id IS NOT NULL",
-            [&parent], |row| row.get(0)
-        ).unwrap();
-        if checkpointed > 0 {
-            assert_eq!(checkpointed, 1);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "parent did not checkpoint first child"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    kill(host);
-    assert_eq!(workflow_status(&db, &parent), "PENDING");
-    assert_eq!(
-        checkpoints(&db, &parent)
-            .into_iter()
-            .filter_map(|(_, child)| child)
-            .collect::<Vec<_>>(),
-        ["revision-1"]
-    );
-    db.execute_batch("DROP TRIGGER stall_fan_out").unwrap();
-    let mut host = restart(case, &path);
-    ready(&host, &job);
-    wait_for_workflow_success(&db, &parent, SOURCES.len());
-    assert_eq!(search(&host, "harbour").len(), 4);
-    host.terminate(Duration::from_secs(4));
-    assert_eq!(memories(&path), exact());
-}
-
-#[test]
-fn kill_between_extraction_commit_and_checkpoint_recovers() {
-    recovers_after_kill(
-        "server::host_tests::workflows::kill_between_extraction_commit_and_checkpoint_recovers",
-        Fault::ExtractionCommitted,
-        "test_extraction_committed",
-    );
 }
 
 #[test]

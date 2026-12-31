@@ -1,6 +1,6 @@
 mod reply;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     ffi::OsStr,
@@ -21,17 +21,23 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
 const CALL_DEADLINE: Duration = Duration::from_secs(12);
 const MAX_JSON_RESPONSE: usize = 320 * 1024 * 1024;
 
-pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>) -> ExitCode {
+pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>, retry: bool) -> ExitCode {
+    let operation = if retry { "retry" } else { "job" };
     let result = id
         .to_str()
         .and_then(|id| JobId::new(id.to_owned()))
-        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, "job", "invalid_job_id"))
+        .ok_or_else(|| wire::failure(ErrorCode::InvalidRequest, operation, "invalid_job_id"))
         .and_then(|id| {
+            let arguments = if retry {
+                json!({"job_id": id.as_str(), "retry_failed": true})
+            } else {
+                json!({"job_id": id.as_str()})
+            };
             request(
                 path,
-                "job",
+                operation,
                 "luggage_job",
-                json!({"job_id":id.as_str()}),
+                arguments,
                 Expected::Job(&id),
             )
         });
@@ -232,7 +238,7 @@ async fn read_body(
 }
 
 fn refusal(operation: &'static str, status: StatusCode) -> DomainError {
-    if status == StatusCode::SERVICE_UNAVAILABLE {
+    let mut error = if status == StatusCode::SERVICE_UNAVAILABLE {
         DomainError::new(
             ErrorCode::Overloaded,
             if operation == "job" {
@@ -252,7 +258,11 @@ fn refusal(operation: &'static str, status: StatusCode) -> DomainError {
             operation,
             "invalid_server_response",
         )
+    };
+    if operation == "retry" {
+        error.effect = EffectStatus::Unknown;
     }
+    error
 }
 
 fn transport_failure(operation: &'static str, error: reqwest::Error) -> DomainError {
@@ -261,7 +271,11 @@ fn transport_failure(operation: &'static str, error: reqwest::Error) -> DomainEr
     } else if error.is_timeout() {
         deadline(operation)
     } else {
-        unavailable(operation, "mcp_transport_failed")
+        let mut failure = unavailable(operation, "mcp_transport_failed");
+        if operation == "retry" {
+            failure.effect = EffectStatus::Unknown;
+        }
+        failure
     }
 }
 
