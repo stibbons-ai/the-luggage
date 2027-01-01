@@ -152,6 +152,37 @@ impl SqliteStore {
             sources,
         })
     }
+
+    fn replay(
+        &self,
+        db: &Connection,
+        request_id: &RequestId,
+        sources: &[PreparedSource],
+    ) -> Result<Option<AcceptedJob>, StoreError> {
+        let prior: Option<String> = db
+            .query_row(
+                "SELECT id FROM jobs WHERE request_id=?1",
+                [request_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| failure(error, StoreError::submit))?;
+        let Some(prior) = prior else {
+            return Ok(None);
+        };
+        let prior = JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
+        let job = self.receipt(db, prior, StoreError::submit)?;
+        if sources.len() != job.sources.len()
+            || job.sources.iter().any(|stored| {
+                !sources
+                    .iter()
+                    .any(|input| input.key == stored.key && input.hash == stored.hash)
+            })
+        {
+            return Err(StoreError::submit(StoreFailure::Conflict));
+        }
+        Ok(Some(job))
+    }
 }
 
 impl IngestionStore for SqliteStore {
@@ -169,28 +200,7 @@ impl IngestionStore for SqliteStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(before_commit)?;
-        let prior: Option<String> = tx
-            .query_row(
-                "SELECT id FROM jobs WHERE request_id=?1",
-                [request_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(before_commit)?;
-        if let Some(prior) = prior {
-            let prior =
-                JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
-            let job = self.receipt(&tx, prior, StoreError::submit)?;
-            let mut submitted = sources.iter().collect::<Vec<_>>();
-            submitted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            if submitted.len() != job.sources.len()
-                || submitted
-                    .iter()
-                    .zip(&job.sources)
-                    .any(|(a, b)| a.key != b.key || a.hash != b.hash)
-            {
-                return Err(StoreError::submit(StoreFailure::Conflict));
-            }
+        if let Some(job) = self.replay(&tx, request_id, sources)? {
             return Ok(job);
         }
         tx.execute(
@@ -269,13 +279,18 @@ impl IngestionStore for SqliteStore {
         Ok(result)
     }
 
-    fn preview(&self, source: &PreparedSource) -> Result<SourceChange, StoreError> {
+    fn preview(
+        &self,
+        request_id: &RequestId,
+        source: &PreparedSource,
+    ) -> Result<SourceChange, StoreError> {
         let sql_error = |error| failure(error, StoreError::submit);
         let mut db = self
             .read
             .lock()
             .map_err(|_| StoreError::submit(StoreFailure::Other))?;
         let tx = db.transaction().map_err(sql_error)?;
+        self.replay(&tx, request_id, std::slice::from_ref(source))?;
         let stored: Option<(i64, String)> = tx
             .query_row(
                 "SELECT id, type FROM sources WHERE key=?1",

@@ -139,6 +139,347 @@ fn without(mut value: Value, parent: &str, field: &str) -> Value {
     value
 }
 
+fn ingest_peer(
+    count: usize,
+    mut respond: impl FnMut(usize, &Value) -> (u16, Value) + Send + 'static,
+) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Value>) {
+    let listener = run::with_spawn_lock(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    let address = listener.local_addr().unwrap();
+    let (send, calls) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for index in 0..count {
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = BufReader::new(socket);
+            let request = read_call(&mut socket);
+            let (status, reply) = respond(index, &request);
+            send.send(request).unwrap();
+            let body = reply.to_string();
+            let (body, length) = if reply.is_null() {
+                ("{", 20) // 200 dropped partway through its body
+            } else {
+                (body.as_str(), body.len())
+            };
+            write!(socket.get_mut(), "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        }
+    });
+    (address, calls)
+}
+
+fn ingest_reply(reply: &Value) -> (u16, Value) {
+    (
+        200,
+        envelope(structured(reply.get("error").is_some(), reply)),
+    )
+}
+
+fn path_preview(change: Value) -> (u16, Value) {
+    ingest_reply(&json!({"schema_version":1,"vault":"work","change":change}))
+}
+
+fn path_receipt(request: &Value) -> Value {
+    let mut reply = receipt();
+    reply["request_id"] = request["params"]["arguments"]["request_id"].clone();
+    reply
+}
+
+#[test]
+fn ingest_observation_keeps_last_valid_receipt_on_immutable_field_changes() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let mut extra_source = receipt()["sources"][0].clone();
+    extra_source["key"] = json!("another");
+    for (field, value) in [
+        ("/accepted_at_unix_ms", json!(2)),
+        ("/sources/0/key", json!("different")),
+        ("/sources/0/sha256", json!("cd".repeat(32))),
+        ("/sources/0/bytes", json!(4)),
+        ("/sources", json!([receipt()["sources"][0], extra_source])),
+    ] {
+        let mut original = Value::Null;
+        let (address, calls) = ingest_peer(3, move |index, request| match index {
+            0 => path_preview(Value::Null),
+            1 => {
+                original = path_receipt(request);
+                ingest_reply(&original)
+            }
+            _ => {
+                assert_eq!(request["params"]["arguments"]["job_id"], original["job_id"]);
+                let mut changed = with(original.clone(), field, value.clone());
+                changed["state"] = json!("succeeded");
+                changed["lexical"] = json!("ready");
+                changed["semantic"] = json!("ready");
+                for source in changed["sources"].as_array_mut().unwrap() {
+                    source["lexical"] = json!("ready");
+                    source["semantic"] = json!("ready");
+                }
+                ingest_reply(&changed)
+            }
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &note, &[]), 3);
+        let sent: Vec<_> = (0..3)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        assert_eq!(
+            reply["jobs"][0]["receipt"],
+            path_receipt(&sent[1]),
+            "{field}"
+        );
+        assert_eq!(reply["state"], "accepted", "{field}");
+        assert_eq!(
+            reply["error"]["cause"], "invalid_server_response",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn ingest_uncertain_writes_keep_the_original_request_id() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    for lost_response in [true, false] {
+        let count = if lost_response { 3 } else { 2 };
+        let (address, calls) = ingest_peer(count, move |index, request| match index {
+            0 => path_preview(Value::Null),
+            1 if lost_response => (200, Value::Null),
+            1 => ingest_reply(&with(path_receipt(request), "/vault", json!("wrong"))),
+            _ => (
+                401,
+                json!({"schema_version":1,"error":{
+                    "code":"unauthorized","operation":"http","cause":"invalid_bearer",
+                    "retryability":"permanent","effect":"not_applied"
+                }}),
+            ),
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &note, &["--no-wait"]), 1);
+        let sent: Vec<_> = (0..count)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        let id = &sent[1]["params"]["arguments"]["request_id"];
+        assert_ne!(*id, sent[0]["params"]["arguments"]["request_id"]);
+        assert_eq!(reply["error"]["effect"], "unknown");
+        assert_eq!(reply["error"]["request_id"], *id);
+        assert_eq!(
+            reply["error"]["cause"],
+            if lost_response {
+                "invalid_bearer"
+            } else {
+                "invalid_server_response"
+            }
+        );
+        assert_eq!(reply["jobs"], json!([]));
+        if lost_response {
+            assert_eq!(
+                sent[2]["params"]["arguments"],
+                sent[1]["params"]["arguments"]
+            );
+        }
+    }
+}
+
+fn path_failure(code: &str, cause: &str, retryability: &str, effect: &str) -> Value {
+    json!({"schema_version":1,"error":{
+        "code":code,"operation":"ingest","cause":cause,"retryability":retryability,"effect":effect
+    }})
+}
+
+#[test]
+fn ingest_distinguishes_fatal_stops_refusals_and_pending_acceptance() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    let paths = ["a.md", "b.md", "c.md"].map(|name| root.join(name));
+    for path in &paths {
+        fs::write(path, "synthetic").unwrap();
+    }
+    for (steps, expected_jobs, expected_refusals, fatal) in [
+        (&["fatal"][..], 0, &[][..], Some("storage_other")),
+        (&["accept", "fatal"][..], 1, &[][..], Some("storage_other")),
+        (
+            &["accept", "conflict", "size"][..],
+            1,
+            &["source_conflict", "payload_too_large"][..],
+            None,
+        ),
+        (
+            &["conflict", "size", "accept"][..],
+            1,
+            &["source_conflict", "payload_too_large"][..],
+            None,
+        ),
+        (&["applied"][..], 0, &[][..], Some("write_completed")),
+    ] {
+        let count = steps.len() + 1;
+        let (address, calls) = ingest_peer(count, move |index, request| {
+            if index == 0 {
+                return path_preview(Value::Null);
+            }
+            ingest_reply(&match steps[index - 1] {
+                "accept" => path_receipt(request),
+                "conflict" => path_failure(
+                    "source_conflict",
+                    "session_prefix_mismatch",
+                    "permanent",
+                    "not_applied",
+                ),
+                "size" => path_failure(
+                    "payload_too_large",
+                    "path_too_large",
+                    "permanent",
+                    "not_applied",
+                ),
+                "applied" => {
+                    path_failure("storage_failed", "write_completed", "retryable", "applied")
+                }
+                _ => path_failure(
+                    "storage_failed",
+                    "storage_other",
+                    "permanent",
+                    "not_applied",
+                ),
+            })
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &root, &["--no-wait"]), 1);
+        let sent: Vec<_> = (0..count)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        for (request, wanted) in sent[1..].iter().zip(&paths) {
+            assert_eq!(
+                request["params"]["arguments"]["path"],
+                json!(wanted.canonicalize().unwrap())
+            );
+        }
+        let jobs = reply["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), expected_jobs, "{reply}");
+        for (index, _) in steps
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| **action == "accept")
+        {
+            assert_eq!(jobs[0]["receipt"], path_receipt(&sent[index + 1]));
+        }
+        assert_eq!(
+            reply["state"],
+            if expected_jobs == 0 {
+                "nothing_accepted"
+            } else {
+                "accepted"
+            }
+        );
+        let refused: Vec<_> = reply["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["error"]["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(refused, expected_refusals);
+        assert_eq!(reply["error"]["cause"].as_str(), fatal);
+        if steps == ["applied"] {
+            assert_eq!(reply["error"]["effect"], "applied");
+        }
+    }
+}
+
+#[test]
+fn ingest_dry_run_retries_transport_without_unknown_effect_and_rejects_mismatched_vault() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(3, |index, _| match index {
+        0 => path_preview(Value::Null),
+        1 => (200, Value::Null),
+        _ => ingest_reply(&json!({"schema_version":1,"vault":"another","change":"new"})),
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
+    let first = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let attempted = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        calls.recv_timeout(Duration::from_secs(2)).unwrap(),
+        attempted
+    );
+    assert_ne!(
+        first["params"]["arguments"]["request_id"],
+        attempted["params"]["arguments"]["request_id"]
+    );
+    assert_eq!(reply["error"]["effect"], "not_applied", "{reply}");
+    assert_eq!(reply["error"]["cause"], "invalid_server_response");
+    assert_eq!(reply["new"], 0);
+}
+
+#[test]
+fn ingest_readable_output_escapes_paths_and_bad_targets_fail_before_the_peer() {
+    use crate::paths::{cli, client_config, result};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("private-line\nbreak.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(2, |index, _| match index {
+        0 => path_preview(Value::Null),
+        _ => ingest_reply(&path_failure(
+            "source_conflict",
+            "session_prefix_mismatch",
+            "permanent",
+            "not_applied",
+        )),
+    });
+    let config = client_config(&fixture, address, "token");
+
+    for args in [
+        ["--dry-run", "--dry-run"].as_slice(),
+        &["--unknown"],
+        &["--config"],
+    ] {
+        let output = run::output(
+            Command::new(env!("CARGO_BIN_EXE_luggage"))
+                .arg("ingest")
+                .arg(&note)
+                .args(args),
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    for (path, cause) in [
+        (fixture.path().join("missing.md"), "path_unresolvable"),
+        (
+            Path::new(OsStr::from_bytes(b"invalid-\xff.md")).to_owned(),
+            "path_not_utf8",
+        ),
+    ] {
+        let reply = result(&mut cli(&fixture, &config, &path, &["--dry-run"]), 1);
+        assert_eq!(reply["error"]["cause"], cause);
+    }
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&note)
+            .args(["--no-wait", "--config"])
+            .arg(&config),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("private-line\\nbreak.md: refused"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("private-line\nbreak.md"), "{stdout}");
+    for _ in 0..2 {
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+}
+
 #[test]
 fn retry_cli_distinguishes_undecoded_replies_from_refusals() {
     use super::support::retry_job;

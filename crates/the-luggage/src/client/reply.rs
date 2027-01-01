@@ -379,6 +379,8 @@ mod tests {
         for body in [
             json!({"schema_version":1,"vault":"work","change":"secret"}),
             json!({"schema_version":1,"vault":"secret-vault","change":"new"}),
+            json!({"schema_version":1,"vault":"","change":"new"}),
+            json!({"schema_version":2,"vault":"work","change":"new"}),
             json!({"schema_version":1,"vault":"work","change":null}),
             json!({"schema_version":1,"vault":"work"}),
         ] {
@@ -391,6 +393,14 @@ mod tests {
             Some((true, explicit))
         );
         assert!(decode_reply(dir, json!({"schema_version":1,"vault":"work"}), false).is_none());
+        assert!(
+            decode_reply(
+                dir,
+                json!({"schema_version":1,"vault":"work","change":"new"}),
+                false
+            )
+            .is_none()
+        );
         let error = json!({"schema_version":1,"error":{
             "code":"source_conflict","operation":"ingest","cause":"session_prefix_mismatch",
             "effect":"not_applied","retryability":"permanent","source_index":1,"request_id":"attempt"
@@ -402,6 +412,13 @@ mod tests {
         let mut wrong = error.clone();
         wrong["error"]["request_id"] = json!("other");
         assert!(decode_reply(ingest, wrong, true).is_none());
+        let mut wrong_index = error.clone();
+        wrong_index["error"]["source_index"] = json!(luggage_application::MAX_JOB_SOURCES);
+        assert!(decode_reply(ingest, wrong_index, true).is_none());
+        let index_echo = json!({"jsonrpc":"2.0","id":1,"result":{
+            "isError":true,"structuredContent":error
+        }});
+        assert!(decode(index_echo.to_string().as_bytes(), true, ingest, "1").is_none());
         let mut unknown = error;
         unknown["error"]["effect"] = json!("unknown");
         assert!(decode_reply(preview, unknown, true).is_none());

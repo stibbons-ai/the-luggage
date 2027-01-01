@@ -145,7 +145,11 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
         sessions: &impl SessionRecognizer,
     ) -> Result<SourceChange, DomainError> {
         prepare(source.into_parts(sessions), 0)
-            .and_then(|source| self.store.preview(&source).map_err(DomainError::from))
+            .and_then(|source| {
+                self.store
+                    .preview(&request_id, &source)
+                    .map_err(DomainError::from)
+            })
             .map_err(|mut error| {
                 error.request_id = Some(request_id);
                 error

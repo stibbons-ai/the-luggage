@@ -43,7 +43,11 @@ pub trait IngestionStore {
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError>;
     /// Compare a prospective submission against one current snapshot without writing.
-    fn preview(&self, source: &PreparedSource) -> Result<SourceChange, StoreError>;
+    fn preview(
+        &self,
+        request_id: &RequestId,
+        source: &PreparedSource,
+    ) -> Result<SourceChange, StoreError>;
 
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError>;
     /// Reset only failed stages and return the committed receipt and new attempts.
@@ -63,8 +67,12 @@ impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
         (**self).submit(request_id, job_id, sources)
     }
 
-    fn preview(&self, source: &PreparedSource) -> Result<SourceChange, StoreError> {
-        (**self).preview(source)
+    fn preview(
+        &self,
+        request_id: &RequestId,
+        source: &PreparedSource,
+    ) -> Result<SourceChange, StoreError> {
+        (**self).preview(request_id, source)
     }
 
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {

@@ -120,105 +120,257 @@ fn ordinary_mcp_cannot_open_paths_and_mixed_inputs_are_invalid() {
     assert_attributed(&logs, &errors);
 }
 
+fn git(fixture: &Fixture, root: &Path, args: &[&std::ffi::OsStr]) {
+    let output = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "-C"])
+        .arg(root)
+        .args(args)
+        .envs([
+            ("GIT_AUTHOR_NAME", "Synthetic"),
+            ("GIT_COMMITTER_NAME", "Synthetic"),
+            ("GIT_AUTHOR_EMAIL", "synthetic@example.test"),
+            ("GIT_COMMITTER_EMAIL", "synthetic@example.test"),
+        ])
+        .env("HOME", fixture.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn cli_selects_only_allowed_git_entries_before_submission() {
+    use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
+
     let fixture = Fixture::new();
     let root = fixture.path().join("checkout");
-    let metadata = fixture.path().join("git-metadata");
-    fs::create_dir_all(metadata.join("info")).unwrap();
-    fs::create_dir_all(metadata.join("worktrees/linked")).unwrap();
-    fs::write(metadata.join("worktrees/linked/commondir"), "../..\n").unwrap();
-    for dir in ["hidden-tree", "ignored-dir", "nested", ".hidden"] {
+    let metadata = fixture.path().join("git metadata ");
+    let linked = fixture.path().join("linked");
+    let git_config = |key: &str, value: &OsStr| {
+        git(&fixture, &root, &["config".as_ref(), key.as_ref(), value]);
+    };
+    fs::create_dir(&root).unwrap();
+    git(
+        &fixture,
+        &root,
+        &[
+            "init".as_ref(),
+            "--separate-git-dir".as_ref(),
+            metadata.as_os_str(),
+        ],
+    );
+    git(
+        &fixture,
+        &root,
+        &[
+            "commit".as_ref(),
+            "--allow-empty".as_ref(),
+            "-m".as_ref(),
+            "fixture".as_ref(),
+        ],
+    );
+    git(
+        &fixture,
+        &root,
+        &["worktree".as_ref(), "add".as_ref(), linked.as_os_str()],
+    );
+    for dir in ["ignored/sub", "all", "nested", ".hidden", "inner"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
-    fs::write(
-        root.join(".git"),
-        "gitdir: ../git-metadata/worktrees/linked\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join(".gitignore"),
-        "ignored-dir/\n*.md\n!keep.md\n!local.md\n",
-    )
-    .unwrap();
-    // Repository rules take precedence over info/exclude when they explicitly re-include a file.
-    fs::write(metadata.join("info/exclude"), "local.md\nextra.markdown\n").unwrap();
-    fs::write(root.join(".ignore"), "keep.md\n").unwrap();
-    fs::write(root.join("nested/.gitignore"), "!nested.md\n").unwrap();
-    for file in [
-        "ignored-dir/keep.md",
-        "ignored.md",
-        "keep.md",
+    git(&fixture, &root.join("inner"), &["init".as_ref()]);
+    let global = fixture.path().join("excludes");
+    fs::write(&global, "global.md\n!info.md\n").unwrap();
+    git_config("core.excludesFile", global.as_os_str());
+    git_config("core.ignoreCase", "true".as_ref());
+    git_config("core.precomposeUnicode", "true".as_ref());
+    fs::write(metadata.join("info/exclude"), "info.md\nlocal.md\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored/\ncase.md\nsecret*.md\n!{secret,other}.md\n{private,other}.md\ncafé.md\ntracked.md\nall/*.md\n!local.md\nnested/*.md\ninner/*.md\n").unwrap();
+    fs::write(root.join("nested/.gitignore"), "!keep.md\n").unwrap();
+    let ignored = [
+        "ignored/sub/note.md",
+        "CASE.md",
+        "global.md",
+        "info.md",
+        "secret.md",
+        "{private,other}.md",
+        "cafe\u{301}.md",
+        "tracked.md",
+        "all/one.md",
+        "all/two.md",
+        "nested/skip.md",
+    ];
+    let taken = [
+        "{secret,other}.md",
         "local.md",
-        "extra.markdown",
-        "nested/nested.md",
-        "nested/other.md",
+        "nested/keep.md",
         ".hidden/keep.md",
-        "other.txt",
-    ] {
+        "inner/keep.md",
+    ];
+    for file in ignored.into_iter().chain(taken) {
         fs::write(root.join(file), "content").unwrap();
     }
-    std::os::unix::fs::symlink(root.join("keep.md"), root.join("link.markdown")).unwrap();
-    enable(&fixture, &root);
+    git(
+        &fixture,
+        &root,
+        &["add".as_ref(), "-f".as_ref(), "tracked.md".as_ref()],
+    );
+    fs::write(linked.join("info.md"), "excluded in linked checkout").unwrap();
+    fs::write(linked.join("linked.md"), "selected in linked checkout").unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(root.join("not-listed.md"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink(root.join("local.md"), root.join("link.markdown")).unwrap();
+    let hook = fixture.path().join("fsmonitor");
+    let marker = fixture.path().join("hook-ran");
+    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    git_config("core.fsmonitor", hook.as_os_str());
+
+    enable(&fixture, fixture.path());
     let server = fixture.start();
     let config = client_config(&fixture, server.address, "local-token");
-    let dry = |path: &Path| result(&mut cli(&fixture, &config, path, &["--dry-run"]), 0);
+    let run = |target: &Path, exit| {
+        result(
+            cli(&fixture, &config, target, &["--no-wait"])
+                .env("GIT_DIR", fixture.path().join("missing"))
+                .env("GIT_INDEX_FILE", root.join(".gitignore")),
+            exit,
+        )
+    };
+    let expected_paths = |base: &Path, names: &[&str]| {
+        let mut paths: Vec<_> = names
+            .iter()
+            .map(|name| json!(base.join(name).canonicalize().unwrap()))
+            .collect();
+        paths.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        paths
+    };
+    let accepted = |reply: &Value| {
+        let mut paths: Vec<_> = reply["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["path"].clone())
+            .collect();
+        paths.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        paths
+    };
+    let reply = run(&root, 3);
+    assert_eq!(accepted(&reply), expected_paths(&root, &taken));
+    assert_eq!(reply["excluded"], 14);
+    assert_eq!(reply["discovered"], 19);
     assert_eq!(
-        dry(&root),
-        json!({
-            "schema_version":1,"dry_run":true,"vault":"work",
-            "discovered":13,"excluded":9,"new":4,"unchanged":0,"modified":0,"refused":[]
-        })
+        accepted(&run(&linked, 3)),
+        expected_paths(&linked, &["linked.md"])
     );
-    for target in ["ignored-dir/keep.md", "ignored.md", "link.markdown"] {
-        let reply = dry(&root.join(target));
-        assert_eq!(
-            (reply["discovered"].as_u64(), reply["excluded"].as_u64()),
-            (Some(1), Some(1)),
-            "{reply}"
-        );
+    assert_eq!(
+        accepted(&run(&root.join("{secret,other}.md"), 3)),
+        expected_paths(&root, &["{secret,other}.md"])
+    );
+    for name in ignored.into_iter().chain(["link.markdown", "ignored/sub"]) {
+        let reply = run(&root.join(name), 1);
+        assert_eq!(reply["jobs"], json!([]), "{name}");
+        assert_eq!(reply["excluded"], 1, "{name}");
     }
-    let untracked = root.join("hidden-tree");
-    fs::write(
-        fixture.path().join(".gitconfig"),
-        format!(
-            "[core]\nexcludesFile = {}\n",
-            fixture.path().join("global-excludes").display()
-        ),
-    )
-    .unwrap();
-    fs::write(fixture.path().join("global-excludes"), "global.markdown\n").unwrap();
-    fs::write(untracked.join("global.markdown"), "ignored in Git only").unwrap();
-    let reply = dry(&untracked);
-    assert_eq!(
-        (reply["discovered"].as_u64(), reply["excluded"].as_u64()),
-        (Some(1), Some(1))
-    );
+    assert_eq!(run(&root.join("all"), 1)["excluded"], 2);
+    assert!(!marker.exists());
+}
 
-    fs::remove_file(root.join(".git")).unwrap();
-    fs::create_dir(untracked.join(".jj")).unwrap();
-    fs::write(untracked.join(".gitignore"), "*.md\n").unwrap();
-    fs::write(untracked.join("visible.md"), "visible").unwrap();
-    let reply = dry(&untracked);
-    assert_eq!(
-        (reply["discovered"].as_u64(), reply["new"].as_u64()),
-        (Some(3), Some(2))
-    );
+#[test]
+fn git_selection_failures_stop_before_submission() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
-    fs::write(
-        root.join(".git"),
-        "gitdir: ../git-metadata/worktrees/linked\n",
-    )
-    .unwrap();
-    fs::write(root.join("nested/.gitignore"), [0xff]).unwrap();
-    let reply = result(&mut cli(&fixture, &config, &root, &["--no-wait"]), 1);
-    assert_eq!(reply["error"]["cause"], "invalid_ignore_file");
+    let fixture = Fixture::new();
+    let root = fixture.path().join("checkout");
+    let plain = fixture.path().join("plain");
+    let denied = root.join("private-directory");
+    fs::create_dir_all(&denied).unwrap();
+    fs::create_dir(&plain).unwrap();
+    git(&fixture, &root, &["init".as_ref()]);
+    fs::write(root.join("note.md"), "eligible").unwrap();
+    fs::write(plain.join("note.md"), "eligible without Git").unwrap();
+    fs::write(plain.join(".gitignore"), "*.md\n").unwrap();
+
+    enable(&fixture, fixture.path());
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let check = |command: &mut Command, cause| {
+        let reply = result(command, 1);
+        assert_eq!(reply["error"]["cause"], cause, "{reply}");
+        assert!(!reply.to_string().contains("private-"), "{reply}");
+    };
+    let command = |target: &Path| cli(&fixture, &config, target, &["--no-wait"]);
+    let ignore = root.join(".gitignore");
+    fs::write(&ignore, "*.tmp\n").unwrap();
+    let info = root.join(".git/info/exclude");
+    for path in [&ignore, &info, &denied] {
+        let old = path.metadata().unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        let reply = run::output(&mut command(&root));
+        fs::set_permissions(path, old).unwrap();
+        assert_eq!(reply.status.code(), Some(1), "{reply:?}");
+        let data: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(data["error"]["cause"], "git_selection_failed", "{data}");
+        assert!(!data.to_string().contains("private-"), "{data}");
+    }
+
+    fs::rename(&ignore, root.join("real-ignore")).unwrap();
+    symlink("real-ignore", &ignore).unwrap();
+    check(&mut command(&root), "git_selection_failed");
+    fs::remove_file(&ignore).unwrap();
+    let metadata = root.join(".git");
+    let git_config = metadata.join("config");
+    fs::write(&git_config, "[invalid\n").unwrap();
+    check(&mut command(&root), "git_selection_failed");
+    fs::rename(&metadata, root.join("hidden-metadata")).unwrap();
+    fs::write(&metadata, "gitdir: private-missing\n").unwrap();
+    check(&mut command(&root), "git_selection_failed");
+    fs::remove_file(&metadata).unwrap();
+    fs::rename(root.join("hidden-metadata"), &metadata).unwrap();
+    check(command(&root).env("PATH", &plain), "git_unavailable");
+
     let db = rusqlite::Connection::open(&fixture.vault).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
             .unwrap(),
         0
     );
+    let reply = result(command(&plain).env("PATH", &plain), 3);
+    assert_eq!(
+        reply["jobs"][0]["path"],
+        json!(plain.join("note.md").canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn directly_named_directory_link_is_excluded_with_or_without_trailing_components() {
+    let fixture = Fixture::new();
+    let directory = fixture.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("note.md"), "not selected through a link").unwrap();
+    std::os::unix::fs::symlink(&directory, fixture.path().join("link")).unwrap();
+    enable(&fixture, fixture.path());
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    for name in ["link", "link/", "link/."] {
+        let reply = result(
+            &mut cli(
+                &fixture,
+                &config,
+                &fixture.path().join(name),
+                &["--no-wait"],
+            ),
+            1,
+        );
+        assert_eq!(reply["discovered"], 1);
+        assert_eq!(reply["excluded"], 1);
+        assert_eq!(reply["jobs"], json!([]));
+    }
 }
 
 fn upstream(address: std::net::SocketAddr, token: &str, call: &Value) -> String {
@@ -236,6 +388,97 @@ fn upstream(address: std::net::SocketAddr, token: &str, call: &Value) -> String 
         .unwrap()
         .text()
         .unwrap()
+}
+
+#[test]
+fn secondary_token_configuration_fails_safely_and_available_roots_work() {
+    let fixture = Fixture::new();
+    let config = fixture.path().join("server.toml");
+    let base = fs::read_to_string(&config).unwrap();
+    let root = fixture.path().join("approved");
+    let missing = fixture.path().join("private-unavailable-root");
+    fs::create_dir(&root).unwrap();
+    let note = root.join("note.md");
+    fs::write(&note, "eligible").unwrap();
+    let set = |token: &str| {
+        fs::write(
+            &config,
+            format!(
+                "{base}\n[server_paths]\nroots=['{}','{}']\n{token}\n",
+                missing.display(),
+                root.display(),
+            ),
+        )
+        .unwrap();
+    };
+    const ENV: &str = "LUGGAGE_TEST_SECOND_TOKEN";
+    let env = format!("token_env='{ENV}'");
+    let missing_file = format!(
+        "token_file='{}'",
+        fixture.path().join("private-missing-token").display()
+    );
+    for (fields, cause) in [
+        ("", "expected_one_token_reference"),
+        (env.as_str(), "token_env_unavailable"),
+        (
+            &format!("{env}\n{missing_file}"),
+            "expected_one_token_reference",
+        ),
+        (missing_file.as_str(), "token_file_unreadable"),
+    ] {
+        set(fields);
+        let output = run::output(fixture.command().env_remove(ENV));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let logs: Vec<_> = stderr.lines().map(str::to_owned).collect();
+        let events: Vec<_> = crate::support::foreground_failures(&logs).collect();
+        assert_eq!(events.len(), 1, "{stderr}");
+        assert_eq!(events[0]["code"], "configuration_failed", "{stderr}");
+        assert_eq!(events[0]["cause"], cause, "{stderr}");
+        assert!(!stderr.contains("private-"), "{stderr}");
+    }
+    set(&env);
+    let server = Fixture::start_with(fixture.command().env(ENV, LOCAL));
+    assert_eq!(
+        local_tool(
+            &server,
+            json!({"request_id":"note","path":note,"dry_run":true})
+        )["change"],
+        "new"
+    );
+    let invalid = local_tool(&server, json!({"request_id":"private invalid","path":note}));
+    assert_eq!(invalid["error"]["cause"], "invalid_request_id");
+    assert_eq!(invalid["error"]["effect"], "not_applied");
+    crate::support::assert_attributed(&server.stop_and_logs(), &[invalid["error"].clone()]);
+}
+
+#[test]
+fn failed_preview_query_is_not_applied_or_leaked() {
+    let fixture = Fixture::new();
+    let root = fixture.path().join("approved");
+    fs::create_dir(&root).unwrap();
+    let note = root.join("private-note.md");
+    fs::write(&note, "eligible").unwrap();
+    enable(&fixture, &root);
+    let server = fixture.start();
+    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
+    db.execute_batch("ALTER TABLE sources RENAME TO private_missing_sources")
+        .unwrap();
+    let config = client_config(&fixture, server.address, "local-token");
+    let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
+    let error = &reply["error"];
+    assert_eq!(error["code"], "storage_failed", "{reply}");
+    assert_eq!(error["cause"], "storage_other");
+    assert_eq!(error["effect"], "not_applied");
+    for table in ["jobs", "workflow_status"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    crate::support::assert_attributed(&server.stop_and_logs(), std::slice::from_ref(error));
 }
 
 #[test]
@@ -269,6 +512,18 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
     fs::write(root.join("private-invalid.md"), [0xff]).unwrap();
     fs::write(root.join("private-extension.txt"), "not taken").unwrap();
     fs::write(root.join("private-\nkey.md"), "not taken").unwrap();
+    let mut deep = root.canonicalize().unwrap();
+    while deep.as_os_str().len() < 810 {
+        deep.push("x".repeat(200));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let overlong_key = deep.join(format!("{}.md", "x".repeat(1018 - deep.as_os_str().len())));
+    fs::write(&overlong_key, "not taken").unwrap();
+    let max_size = root.join("exact.md");
+    fs::File::create(&max_size)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
     let unreadable = root.join("private-mode.md");
     fs::write(&unreadable, "not read").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
@@ -297,6 +552,13 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
             json!({"request_id":"note","path":root.join("../private-notes/note.MARKDOWN"),"dry_run":true})
         ),
         json!({"schema_version":1,"vault":"work","change":"new"})
+    );
+    assert_eq!(
+        local_tool(
+            &server,
+            json!({"request_id":"exact","path":max_size,"dry_run":true})
+        )["change"],
+        "new"
     );
     let address = server.address;
     for (path, code, cause) in [
@@ -352,6 +614,7 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
             "invalid_request",
             "invalid_source_key",
         ),
+        (overlong_key, "invalid_request", "invalid_source_key"),
         (oversize, "payload_too_large", "path_too_large"),
     ] {
         let proxy = super::peer::serve_call(move |mut call| {

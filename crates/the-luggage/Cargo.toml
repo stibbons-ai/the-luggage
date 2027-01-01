@@ -36,7 +36,6 @@ luggage-markdown = { version = "0.1.0", path = "../luggage-markdown" }
 luggage-qdrant = { version = "0.1.0", path = "../luggage-qdrant" }
 luggage-session = { version = "0.1.0", path = "../luggage-session" }
 libc = "0.2.192"
-ignore = "0.4.35"
 
 [dev-dependencies]
 luggage-contracts = { path = "../luggage-contracts" }

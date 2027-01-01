@@ -27,23 +27,41 @@ pub fn preview_contract(store: &impl IngestionStore) {
             &[source],
         )
     };
+    let preview = |id: &str, source: &PreparedSource| {
+        store.preview(&RequestId::new(id.into()).unwrap(), source)
+    };
     for _ in 0..2 {
-        assert_eq!(store.preview(&markdown(1)).unwrap(), New);
-        assert_eq!(store.preview(&session(3, b"line\n")).unwrap(), New);
+        assert_eq!(preview("unused", &markdown(1)).unwrap(), New);
+        assert_eq!(preview("unused", &session(3, b"line\n")).unwrap(), New);
     }
     submit("one", markdown(1)).unwrap();
+    assert_eq!(preview("one", &markdown(1)).unwrap(), Unchanged);
     submit("two", markdown(2)).unwrap();
-    assert_eq!(store.preview(&markdown(1)).unwrap(), Modified);
-    assert_eq!(store.preview(&markdown(2)).unwrap(), Unchanged);
+    for input in [
+        markdown(2),
+        prepare("changed-key", 1, b"notes", SourceType::Markdown),
+    ] {
+        let refused = DomainError::from(preview("one", &input).unwrap_err());
+        let submit = DomainError::from(submit("one", input).unwrap_err());
+        assert_eq!(
+            (refused.code, refused.cause, refused.effect),
+            (submit.code, "source_set_changed", EffectStatus::NotApplied)
+        );
+    }
+    assert_eq!(preview("one", &markdown(1)).unwrap(), Modified);
+    assert_eq!(preview("unused", &markdown(2)).unwrap(), Unchanged);
     submit("three", markdown(1)).unwrap();
-    assert_eq!(store.preview(&markdown(1)).unwrap(), Unchanged);
+    assert_eq!(preview("unused", &markdown(1)).unwrap(), Unchanged);
 
     submit("session", session(3, b"line\n")).unwrap();
     let extension = || session(4, b"line\nmore\n");
-    assert_eq!(store.preview(&extension()).unwrap(), Modified);
-    assert_eq!(store.preview(&extension()).unwrap(), Modified);
+    assert_eq!(preview("unused", &extension()).unwrap(), Modified);
+    assert_eq!(preview("unused", &extension()).unwrap(), Modified);
     submit("extension", extension()).unwrap();
-    assert_eq!(store.preview(&session(3, b"line\n")).unwrap(), Unchanged);
+    assert_eq!(
+        preview("session", &session(3, b"line\n")).unwrap(),
+        Unchanged
+    );
     for (input, cause) in [
         (session(5, b"wrong\n"), "session_prefix_mismatch"),
         (session(6, b"line\n"), "session_shorter_than_stored"),
@@ -52,7 +70,7 @@ pub fn preview_contract(store: &impl IngestionStore) {
             "source_type_mismatch",
         ),
     ] {
-        let preview = DomainError::from(store.preview(&input).unwrap_err());
+        let preview = DomainError::from(preview("unused", &input).unwrap_err());
         let submit = DomainError::from(submit("refused", input).unwrap_err());
         assert_eq!(
             (

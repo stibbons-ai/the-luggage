@@ -41,6 +41,12 @@ const INGEST: &str = "luggage_ingest";
 const JOB: &str = "luggage_job";
 const SEARCH: &str = "luggage_search";
 
+#[derive(Clone)]
+pub(crate) enum PathAccess {
+    Allowed(ApprovedRoots),
+    OversizedBody,
+}
+
 type Start = Box<dyn WorkflowStart + Send + Sync>;
 
 pub struct Tools<S> {
@@ -52,12 +58,16 @@ pub struct Tools<S> {
     search: OperationPool,
     semantic_search: OperationPool,
     peers: Weak<SemanticPeers>,
+    #[cfg(test)]
+    before_path_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
 struct OperationPool {
     admitted: Arc<Semaphore>,
     slot: Arc<Semaphore>,
+    #[cfg(test)]
+    waiting: Arc<tokio::sync::Notify>,
 }
 
 impl OperationPool {
@@ -65,6 +75,8 @@ impl OperationPool {
         Self {
             admitted: Arc::new(Semaphore::new(OPERATION_CAPACITY)),
             slot: Arc::new(Semaphore::new(slots)),
+            #[cfg(test)]
+            waiting: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -80,6 +92,8 @@ impl<S> Clone for Tools<S> {
             search: self.search.clone(),
             semantic_search: self.semantic_search.clone(),
             peers: self.peers.clone(),
+            #[cfg(test)]
+            before_path_read: self.before_path_read.clone(),
         }
     }
 }
@@ -99,6 +113,8 @@ impl<S: IngestionStore> Tools<S> {
             search: OperationPool::new(1),
             semantic_search: OperationPool::new(OPERATION_CAPACITY),
             peers,
+            #[cfg(test)]
+            before_path_read: None,
         }
     }
 
@@ -204,7 +220,7 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
         request: CallToolRequestParams,
         disconnected: &CancellationToken,
         correlation: Uuid,
-        roots: Option<ApprovedRoots>,
+        path_access: Option<PathAccess>,
     ) -> Result<Value, DomainError> {
         let deadline = Instant::now() + CALL_DEADLINE;
         let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -224,7 +240,7 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
                         let id = RequestId::new(request_id)
                             .ok_or_else(|| invalid(op, "invalid_request_id"))?;
                         return self
-                            .ingest_path(&id, path, dry_run, roots, deadline, disconnected)
+                            .ingest_path(&id, path, dry_run, path_access, deadline, disconnected)
                             .await
                             .map_err(|mut error| {
                                 error.request_id = Some(id);
@@ -364,20 +380,42 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
         id: &RequestId,
         path: PathBuf,
         dry_run: bool,
-        roots: Option<ApprovedRoots>,
+        access: Option<PathAccess>,
         deadline: Instant,
         disconnected: &CancellationToken,
     ) -> Result<Value, DomainError> {
-        let roots = roots.ok_or_else(|| {
-            wire::failure(ErrorCode::Unauthorized, "ingest", "server_path_not_allowed")
-        })?;
+        let roots = match access {
+            Some(PathAccess::Allowed(roots)) => roots,
+            Some(PathAccess::OversizedBody) => {
+                return Err(wire::failure(
+                    ErrorCode::PayloadTooLarge,
+                    "ingest",
+                    "path_body_too_large",
+                ));
+            }
+            None => {
+                return Err(wire::failure(
+                    ErrorCode::Unauthorized,
+                    "ingest",
+                    "server_path_not_allowed",
+                ));
+            }
+        };
+        #[cfg(test)]
+        let before_read = self.before_path_read.clone();
         let source = blocking_until(
             &self.path_reads,
             "ingest",
             deadline,
             EffectStatus::NotApplied,
             disconnected,
-            move |_| server_path::read(&path, &roots, dry_run),
+            move |_| {
+                #[cfg(test)]
+                if let Some(hook) = before_read {
+                    hook();
+                }
+                server_path::read(&path, &roots, dry_run)
+            },
         )
         .await?;
         if dry_run {
@@ -476,6 +514,7 @@ async fn blocking_until<T: Send + 'static>(
             let slot = acquire.as_mut().poll(cx);
             if slot.is_pending() && !reported {
                 reported = true;
+                pool.waiting.notify_one();
                 tracing::info!(operation, "test_operation_waiting");
             }
             slot
@@ -602,12 +641,15 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> ServerHandler for 
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let correlation = correlation(&context);
-        let roots = context
+        let access = context
             .extensions
             .get::<Parts>()
-            .and_then(|parts| parts.extensions.get::<ApprovedRoots>())
+            .and_then(|parts| parts.extensions.get::<PathAccess>())
             .cloned();
-        let result = match self.execute(request, &context.ct, correlation, roots).await {
+        let result = match self
+            .execute(request, &context.ct, correlation, access)
+            .await
+        {
             Ok(reply) => CallToolResult::structured(reply),
             Err(error) => failed(correlation, &error),
         };
@@ -630,12 +672,21 @@ mod tests {
         release: Mutex<mpsc::Receiver<()>>,
     }
 
+    impl StalledStore {
+        fn stall(&self) -> StoreError {
+            let _ = self.entered.lock().unwrap().take().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv();
+            StoreError::submit(StoreFailure::Other)
+        }
+    }
+
     impl IngestionStore for StalledStore {
         fn preview(
             &self,
+            _: &RequestId,
             _: &PreparedSource,
         ) -> Result<luggage_application::SourceChange, StoreError> {
-            unreachable!()
+            Err(self.stall())
         }
 
         fn submit(
@@ -644,9 +695,7 @@ mod tests {
             _: &JobId,
             _: &[PreparedSource],
         ) -> Result<AcceptedJob, StoreError> {
-            let _ = self.entered.lock().unwrap().take().unwrap().send(());
-            let _ = self.release.lock().unwrap().recv();
-            Err(StoreError::submit(StoreFailure::Other))
+            Err(self.stall())
         }
 
         fn job(&self, _: &JobId) -> Result<AcceptedJob, StoreError> {
@@ -657,6 +706,49 @@ mod tests {
             &self,
             _: &JobId,
         ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
+            unreachable!()
+        }
+    }
+
+    impl SearchStore for StalledStore {
+        fn vault_name(&self) -> &luggage_domain::VaultName {
+            unreachable!()
+        }
+
+        fn lexical_candidates(
+            &self,
+            _: &SearchQuery,
+            _: &SearchFilters,
+            _: std::time::Instant,
+        ) -> Result<Vec<luggage_domain::MemoryId>, StoreError> {
+            unreachable!()
+        }
+
+        fn semantic_scope(
+            &self,
+            _: &SearchFilters,
+            _: std::time::Instant,
+        ) -> Result<Vec<luggage_domain::ContentHash>, StoreError> {
+            unreachable!()
+        }
+
+        fn resolve_chunks(
+            &self,
+            _: &[luggage_application::VectorMatch],
+            _: &SearchFilters,
+            _: std::time::Instant,
+        ) -> Result<Vec<Option<luggage_domain::MemoryId>>, StoreError> {
+            unreachable!()
+        }
+
+        fn search_hits(
+            &self,
+            _: &SearchQuery,
+            _: &SearchFilters,
+            _: &[luggage_application::RankedMemory],
+            _: SearchLimit,
+            _: std::time::Instant,
+        ) -> Result<Vec<luggage_domain::SearchHit>, StoreError> {
             unreachable!()
         }
     }
@@ -715,6 +807,7 @@ mod tests {
         impl IngestionStore for Vault {
             fn preview(
                 &self,
+                _: &RequestId,
                 _: &PreparedSource,
             ) -> Result<luggage_application::SourceChange, StoreError> {
                 unreachable!()
@@ -1079,6 +1172,155 @@ mod tests {
         );
         release.send(()).unwrap();
         timeout(Duration::from_secs(1), drain).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn path_call_spends_one_deadline_across_both_stages() {
+        use std::{fs, future::poll_fn, task::Poll};
+        use tokio::time::advance;
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Stop {
+            Reading,
+            Queued,
+            Running,
+            Disconnected,
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("events");
+        let file = fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || file.try_clone().unwrap())
+            .finish();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let path = scratch.path().join("private-path.md");
+        fs::write(&path, "private-content").unwrap();
+        for dry in [false, true] {
+            for stage in [
+                Stop::Reading,
+                Stop::Queued,
+                Stop::Running,
+                Stop::Disconnected,
+            ] {
+                let (started_read, read_entered) = oneshot::channel();
+                let (release_read, read_gate) = mpsc::channel();
+                let read_gate = Mutex::new((Some(started_read), read_gate));
+                let (started_store, mut store_entered) = oneshot::channel();
+                let (release_store, store_gate) = mpsc::channel();
+                let mut tools = Tools::new(
+                    Arc::new(StalledStore {
+                        entered: Mutex::new(Some(started_store)),
+                        release: Mutex::new(store_gate),
+                    }),
+                    Weak::new(),
+                    luggage_contracts::NoWorkflowStart,
+                );
+                tools.before_path_read = Some(Arc::new(move || {
+                    let mut gate = read_gate.lock().unwrap();
+                    gate.0.take().unwrap().send(()).unwrap();
+                    let _ = gate.1.recv();
+                }));
+                let pool = if dry {
+                    &tools.status
+                } else {
+                    &tools.submissions
+                };
+                let blocked = if matches!(stage, Stop::Queued | Stop::Disconnected) {
+                    Some(pool.slot.acquire().await.unwrap())
+                } else {
+                    None
+                };
+
+                let correlation = Uuid::new_v4();
+                let caller = CancellationToken::new();
+                let args = json!({"request_id":"attempt","path":path,"dry_run":dry});
+                let mut call = std::pin::pin!(tools.execute(
+                    serde_json::from_value(json!({"name":INGEST,"arguments":args})).unwrap(),
+                    &caller,
+                    correlation,
+                    Some(PathAccess::Allowed(ApprovedRoots(
+                        vec![scratch.path().to_owned()].into()
+                    ))),
+                ));
+                assert!(
+                    poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                read_entered.await.unwrap();
+                let spent = Duration::from_secs(7);
+                advance(spent).await;
+                if stage != Stop::Reading {
+                    release_read.send(()).unwrap();
+                    let second = async {
+                        if blocked.is_some() {
+                            pool.waiting.notified().await;
+                        } else {
+                            (&mut store_entered).await.unwrap();
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        reply = &mut call => panic!("{stage:?}, {dry}: {reply:?}"),
+                        _ = second => {}
+                    }
+                }
+                if stage == Stop::Disconnected {
+                    caller.cancel();
+                } else {
+                    advance(CALL_DEADLINE - spent + Duration::from_millis(1)).await;
+                }
+
+                let Poll::Ready(Err(error)) =
+                    poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+                else {
+                    panic!("call did not end at {stage:?}, dry_run={dry}");
+                };
+                let expected = match stage {
+                    Stop::Reading | Stop::Running => "operation_deadline",
+                    Stop::Queued => "operation_wait_deadline",
+                    Stop::Disconnected => "caller_disconnected",
+                };
+                let effect = if !dry && stage == Stop::Running {
+                    "unknown"
+                } else {
+                    "not_applied"
+                };
+                let reply =
+                    tracing::dispatcher::with_default(&subscriber, || failed(correlation, &error));
+                let error = &reply.structured_content.unwrap()["error"];
+                assert_eq!(error["cause"], expected);
+                assert_eq!(error["effect"], effect);
+                assert_eq!(error["request_id"], "attempt");
+
+                drop((blocked, release_read, release_store));
+                tools.drain().await;
+                if stage != Stop::Running {
+                    assert!(matches!(
+                        store_entered.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                }
+                let events: Vec<_> = fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains(&correlation.to_string()))
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+                    .collect();
+                assert_eq!(events.len(), 1);
+                for field in ["cause", "effect", "code", "retryability"] {
+                    assert_eq!(events[0][field], error[field]);
+                }
+                use sha2::{Digest, Sha256};
+                assert_eq!(
+                    events[0]["request_id_sha256"],
+                    luggage_domain::ContentHash::new(Sha256::digest(b"attempt").into()).to_string()
+                );
+            }
+        }
+        assert!(!fs::read_to_string(log).unwrap().contains("private-"));
     }
 
     #[tokio::test]

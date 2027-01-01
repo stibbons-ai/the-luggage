@@ -34,13 +34,7 @@ fn approve(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, DomainError> {
     if !path.is_absolute() {
         return Err(invalid("path_not_absolute"));
     }
-    let path = path.canonicalize().map_err(|error| {
-        if error.kind() == io::ErrorKind::PermissionDenied {
-            unreadable(error)
-        } else {
-            invalid("path_unresolvable")
-        }
-    })?;
+    let path = path.canonicalize().map_err(unresolvable)?;
     if !roots
         .iter()
         .any(|root| root.canonicalize().is_ok_and(|root| path.starts_with(root)))
@@ -50,7 +44,20 @@ fn approve(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, DomainError> {
     Ok(path)
 }
 
+fn unresolvable(error: io::Error) -> DomainError {
+    let cause = if error.kind() == io::ErrorKind::PermissionDenied {
+        "path_unreadable"
+    } else {
+        "path_unresolvable"
+    };
+    path_io(error, cause)
+}
+
 fn unreadable(error: io::Error) -> DomainError {
+    path_io(error, "path_unreadable")
+}
+
+fn path_io(error: io::Error, cause: &'static str) -> DomainError {
     let retryability = if matches!(
         error.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -62,7 +69,7 @@ fn unreadable(error: io::Error) -> DomainError {
     DomainError::new(
         ErrorCode::InvalidRequest,
         "ingest",
-        "path_unreadable",
+        cause,
         retryability,
         EffectStatus::NotApplied,
     )
@@ -86,7 +93,7 @@ pub fn read(
     dry_run: bool,
 ) -> Result<Option<SourceInput>, DomainError> {
     let path = approve(input, &roots.0)?;
-    let mut file = open(&path)?;
+    let file = open(&path)?;
     #[cfg(test)]
     if STALL_READ.swap(false, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("test_path_read_entered");
@@ -99,9 +106,7 @@ pub fn read(
     if !metadata.is_file() {
         return Err(invalid("path_not_regular_file"));
     }
-    let too_large = || wire::failure(ErrorCode::PayloadTooLarge, "ingest", "path_too_large");
-    let limit = crate::server::MAX_BODY as u64;
-    if metadata.len() > limit {
+    if metadata.len() > crate::server::MAX_BODY as u64 {
         return Err(too_large());
     }
     let kind = kind(&path).ok_or_else(|| invalid("unsupported_path_extension"))?;
@@ -114,7 +119,21 @@ pub fn read(
     } else {
         None
     };
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let bytes = read_bytes(file, metadata.len())?;
+    let text = String::from_utf8(bytes).map_err(|_| invalid("path_content_not_utf8"))?;
+    Ok(Some(match key {
+        Some(key) => SourceInput::Markdown(key, text),
+        None => SourceInput::Session(text),
+    }))
+}
+
+fn too_large() -> DomainError {
+    wire::failure(ErrorCode::PayloadTooLarge, "ingest", "path_too_large")
+}
+
+fn read_bytes(mut file: impl Read, observed_len: u64) -> Result<Vec<u8>, DomainError> {
+    let limit = crate::server::MAX_BODY as u64;
+    let mut bytes = Vec::with_capacity(observed_len as usize);
     (&mut file)
         .take(limit)
         .read_to_end(&mut bytes)
@@ -126,17 +145,91 @@ pub fn read(
             Err(error) => return Err(unreadable(error)),
         }
     }
-    let text = String::from_utf8(bytes).map_err(|_| invalid("path_content_not_utf8"))?;
-    Ok(Some(match key {
-        Some(key) => SourceInput::Markdown(key, text),
-        None => SourceInput::Session(text),
-    }))
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn filesystem_errors_keep_distinct_causes_and_retryability() {
+        use io::ErrorKind::{NotFound, PermissionDenied, TimedOut, WouldBlock};
+
+        for (kind, retryability) in [
+            (TimedOut, Retryability::Retryable),
+            (WouldBlock, Retryability::Retryable),
+            (NotFound, Retryability::Permanent),
+            (PermissionDenied, Retryability::Permanent),
+        ] {
+            let resolve_cause = if kind == PermissionDenied {
+                "path_unreadable"
+            } else {
+                "path_unresolvable"
+            };
+            for (error, cause) in [
+                (unresolvable(kind.into()), resolve_cause),
+                (unreadable(kind.into()), "path_unreadable"),
+            ] {
+                assert_eq!(
+                    (error.code, error.cause, error.retryability, error.effect),
+                    (
+                        ErrorCode::InvalidRequest,
+                        cause,
+                        retryability,
+                        EffectStatus::NotApplied
+                    ),
+                    "{kind:?}"
+                );
+                let decoded = crate::client::tests::decode_ingest_failure(&error);
+                assert_eq!(decoded["cause"], cause);
+                assert_eq!(decoded["retryability"], retryability.as_str());
+                assert_eq!(decoded["effect"], "not_applied");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_read_checks_eof_and_growth_after_metadata() {
+        let limit = crate::server::MAX_BODY as u64;
+        let exact = read_bytes(io::repeat(b'x').take(limit), limit).unwrap();
+        assert_eq!(exact.len() as u64, limit);
+        assert!(exact.iter().all(|&byte| byte == b'x'));
+        drop(exact);
+        let error = read_bytes(io::repeat(b'x').take(limit + 1), limit - 1).unwrap_err();
+        assert_eq!(
+            (error.code, error.cause, error.effect),
+            (
+                ErrorCode::PayloadTooLarge,
+                "path_too_large",
+                EffectStatus::NotApplied
+            )
+        );
+    }
+
+    #[test]
+    fn bounded_read_maps_read_and_extra_byte_probe_errors() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let limit = crate::server::MAX_BODY as u64;
+        for len in [0, limit] {
+            let error = read_bytes(io::repeat(b'x').take(len).chain(Broken), len).unwrap_err();
+            assert_eq!(
+                (error.code, error.cause, error.retryability, error.effect),
+                (
+                    ErrorCode::InvalidRequest,
+                    "path_unreadable",
+                    Retryability::Retryable,
+                    EffectStatus::NotApplied
+                ),
+            );
+        }
+    }
 
     #[test]
     fn refuses_symlink_component_swapped_after_approval() {

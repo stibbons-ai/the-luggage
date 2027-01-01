@@ -63,6 +63,8 @@ fn invalid(cause: &'static str) -> DomainError {
 }
 
 fn target(path: &Path) -> Result<(PathBuf, bool), DomainError> {
+    let normalized = path.components().collect::<PathBuf>();
+    let path = normalized.as_path();
     let missing = |_| invalid("path_unresolvable");
     let metadata = path.symlink_metadata().map_err(missing)?;
     if metadata.is_symlink() {
@@ -83,7 +85,13 @@ fn target(path: &Path) -> Result<(PathBuf, bool), DomainError> {
 }
 
 async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Value), DomainError> {
+    if path.to_str().is_none() {
+        return Err(invalid("path_not_utf8"));
+    }
     let (target, directory) = target(path)?;
+    if target.to_str().is_none() {
+        return Err(invalid("path_not_utf8"));
+    }
     // Approval checks a directory, so an excluded file is never read, even for preflight.
     let preflight = if directory {
         &target
@@ -91,7 +99,7 @@ async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Va
         target.parent().unwrap_or(&target)
     };
     let preflight = preflight.to_str().ok_or_else(|| invalid("path_not_utf8"))?;
-    let (ok, preflight) = submit(rpc, preflight, true, true).await;
+    let (ok, preflight) = submit(rpc, preflight, true, true, None).await;
     if !ok {
         return Ok((1, preflight));
     }
@@ -108,12 +116,8 @@ async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Va
             refused.push(json!({"path":format!("{path:?}"),"error":wire::error(&invalid("path_not_utf8"))["error"]}));
             continue;
         };
-        let (ok, mut reply) = submit(rpc, name, dry, false).await;
+        let (ok, mut reply) = submit(rpc, name, dry, false, Some(vault)).await;
         if ok {
-            if reply["vault"] != *vault {
-                stopped = Some(invalid_reply(!dry));
-                break;
-            }
             if dry {
                 match text(&reply, "change") {
                     "new" => new += 1,
@@ -200,7 +204,13 @@ async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Va
     Ok((code, summary))
 }
 
-async fn submit(rpc: &Rpc, path: &str, dry: bool, directory: bool) -> (bool, Value) {
+async fn submit(
+    rpc: &Rpc,
+    path: &str,
+    dry: bool,
+    directory: bool,
+    vault: Option<&Value>,
+) -> (bool, Value) {
     let request_id = RequestId::new(uuid::Uuid::new_v4().to_string()).expect("valid UUID");
     let arguments = json!({"request_id":request_id.as_str(),"path":path,"dry_run":dry});
     let expected = if dry {
@@ -208,7 +218,19 @@ async fn submit(rpc: &Rpc, path: &str, dry: bool, directory: bool) -> (bool, Val
     } else {
         Expected::Ingest(&request_id)
     };
-    retry(rpc, "ingest", "luggage_ingest", &arguments, expected).await
+    let (mut ok, mut reply) = retry(rpc, "ingest", "luggage_ingest", &arguments, expected).await;
+    if ok && vault.is_some_and(|vault| reply["vault"] != *vault) {
+        ok = false;
+        reply = json!({"schema_version":1,"error":invalid_reply(!dry)});
+    }
+    if !ok
+        && reply["error"]["request_id"].is_null()
+        && (reply["error"]["effect"] == "unknown"
+            || reply["error"]["cause"] == "invalid_server_response")
+    {
+        reply["error"]["request_id"] = json!(request_id.as_str());
+    }
+    (ok, reply)
 }
 
 async fn observe(rpc: &Rpc, jobs: &mut [Value]) -> Option<Value> {
@@ -226,7 +248,7 @@ async fn observe(rpc: &Rpc, jobs: &mut [Value]) -> Option<Value> {
             if !ok {
                 return Some(receipt["error"].take());
             }
-            if receipt["request_id"] != prior["request_id"] || receipt["vault"] != prior["vault"] {
+            if !same_acceptance(prior, &receipt) {
                 return Some(invalid_reply(false));
             }
             pending |= receipt["state"] == "accepted";
@@ -237,6 +259,20 @@ async fn observe(rpc: &Rpc, jobs: &mut [Value]) -> Option<Value> {
         }
         sleep(PAUSE).await;
     }
+}
+
+fn same_acceptance(accepted: &Value, observed: &Value) -> bool {
+    ["request_id", "vault", "accepted_at_unix_ms"]
+        .into_iter()
+        .all(|field| accepted[field] == observed[field])
+        && observed["sources"].as_array().is_some_and(|sources| {
+            let [source] = sources.as_slice() else {
+                return false;
+            };
+            ["key", "sha256", "bytes"]
+                .into_iter()
+                .all(|field| accepted["sources"][0][field] == source[field])
+        })
 }
 
 async fn retry(

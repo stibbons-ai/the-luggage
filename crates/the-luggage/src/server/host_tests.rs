@@ -61,9 +61,10 @@ struct FaultStore(SqliteStore, Fault);
 impl IngestionStore for FaultStore {
     fn preview(
         &self,
+        request: &RequestId,
         source: &PreparedSource,
     ) -> Result<luggage_application::SourceChange, StoreError> {
-        self.0.preview(source)
+        self.0.preview(request, source)
     }
 
     fn submit(
@@ -447,10 +448,22 @@ impl Host {
     }
 
     fn tool_as(&self, token: &str, name: &str, arguments: Value) -> TcpStream {
-        let payload = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        self.framed_tool(token, name, arguments, false, 0)
+    }
+
+    fn framed_tool(
+        &self,
+        token: &str,
+        name: &str,
+        arguments: Value,
+        chunked: bool,
+        padding: usize,
+    ) -> TcpStream {
+        let mut payload = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
             "name": name, "arguments": arguments
         }})
         .to_string();
+        payload.extend(std::iter::repeat_n(' ', padding));
         let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(2)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -458,7 +471,17 @@ impl Host {
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", self.address, payload.len()).unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n", self.address).unwrap();
+        if chunked {
+            write!(
+                stream,
+                "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+        } else {
+            write!(stream, "Content-Length: {}\r\n\r\n{payload}", payload.len()).unwrap();
+        }
         stream
     }
 
@@ -650,13 +673,55 @@ fn held_path_read_leaves_content_status_and_search_live_and_shutdown_bounded() {
     };
     let path = dir.path().join("private-held.md");
     fs::write(&path, "private-held-content").unwrap();
-    let pending = host.tool_as(
+    let invalid = receipt(host.tool_as(
+        PATH_TOKEN,
+        "luggage_ingest",
+        json!({"request_id":"private invalid","path":path}),
+    ));
+    assert_eq!(invalid["error"]["cause"], "invalid_request_id");
+    assert_eq!(invalid["error"]["effect"], "not_applied");
+    let pending = host.framed_tool(
         PATH_TOKEN,
         "luggage_ingest",
         json!({"request_id":"held","path":path}),
+        true,
+        0,
     );
     host.event("test_path_read_entered");
-    let accepted = receipt(host.submit("overlap"));
+    let queued = host.framed_tool(
+        PATH_TOKEN,
+        "luggage_ingest",
+        json!({"request_id":"queued","path":path}),
+        true,
+        0,
+    );
+    host.event("test_operation_waiting");
+    let supplied = |token, id, key| {
+        receipt(host.tool_as(
+        token,
+        "luggage_ingest",
+        json!({"request_id":id,"sources":[{"key":key,"content":format!("original\n\n{}", " ".repeat(SMALL_BODY))}]}),
+    ))
+    };
+    let accepted = supplied(TOKEN, "overlap", "note");
+    assert_eq!(
+        supplied(PATH_TOKEN, "local-overlap", "other")["request_id"],
+        "local-overlap"
+    );
+    let oversized = receipt(host.framed_tool(
+        PATH_TOKEN,
+        "luggage_ingest",
+        json!({"request_id":"padded","path":path}),
+        false,
+        SMALL_BODY,
+    ));
+    assert_eq!(
+        oversized["error"],
+        json!({
+            "code":"payload_too_large","operation":"ingest","cause":"path_body_too_large",
+            "retryability":"permanent","effect":"not_applied","request_id":"padded"
+        })
+    );
     let job = &accepted["job_id"];
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -672,7 +737,8 @@ fn held_path_read_leaves_content_status_and_search_live_and_shutdown_bounded() {
         "luggage_search",
         json!({"query":"original","mode":"lexical"}),
     ));
-    assert_eq!(search["hits"][0]["excerpt"], "original");
+    let hit = &search["hits"][0];
+    assert!(hit["excerpt"].as_str().unwrap().starts_with("original"));
     assert!(host.terminate(Duration::from_secs(8)) < Duration::from_secs(7));
     assert!(
         host.seen
@@ -680,7 +746,14 @@ fn held_path_read_leaves_content_status_and_search_live_and_shutdown_bounded() {
             .any(|line| line.contains("shutdown_deadline"))
     );
     assert!(!host.seen.iter().any(|line| line.contains("private-held")));
-    drop(pending);
+    assert_eq!(
+        host.seen
+            .iter()
+            .filter(|line| line.contains("path_body_too_large"))
+            .count(),
+        1
+    );
+    drop((pending, queued));
 }
 
 #[test]

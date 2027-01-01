@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::{
     config::ServerConfig,
     server_path::ApprovedRoots,
-    tools::{self, Tools},
+    tools::{self, PathAccess, Tools},
     wire,
 };
 
@@ -335,9 +335,6 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
         return Err(response);
     };
     request.headers_mut().remove(header::AUTHORIZATION);
-    if let Some(roots) = roots {
-        request.extensions_mut().insert(roots.clone());
-    }
     if request.uri().path() != "/mcp" {
         return Err(refuse(
             correlation,
@@ -369,7 +366,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
             Retryability::Retryable,
         )
     };
-    let permit = tokio::select! {
+    let mut permit = tokio::select! {
         biased;
         _ = state.stop.cancelled() => return Err(overloaded("server_stopping")),
         result = timeout(BODY_WAIT, pool.clone().acquire_owned()) => match result {
@@ -377,7 +374,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
             Err(_) => return Err(overloaded("body_pool_full")),
         },
     };
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let body = tokio::select! {
         biased;
         _ = state.stop.cancelled() => Err(overloaded("server_stopping")),
@@ -392,7 +389,24 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     let response = match body {
         Err(refusal) => refusal,
         Ok(_) if state.stop.is_cancelled() => overloaded("server_stopping"),
-        Ok(bytes) => admitted(state, parts, correlation, bytes).await,
+        Ok(bytes) => {
+            if let Some(roots) = roots {
+                let access = if bytes.len() > SMALL_BODY {
+                    PathAccess::OversizedBody
+                } else {
+                    if limit != SMALL_BODY {
+                        // Acquire before releasing so retained bodies remain bounded.
+                        permit = match state.small.clone().try_acquire_owned() {
+                            Ok(small) => small,
+                            Err(_) => return Ok(overloaded("body_pool_full")),
+                        };
+                    }
+                    PathAccess::Allowed(roots.clone())
+                };
+                parts.extensions.insert(access);
+            }
+            admitted(state, parts, correlation, bytes).await
+        }
     };
     let (parts, body) = response.into_parts();
     let data = body

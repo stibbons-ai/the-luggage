@@ -78,10 +78,24 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
 
     fs::write(root.join("changed.md"), "later synthetic note").unwrap();
     fs::write(root.join("new.markdown"), "new synthetic note").unwrap();
-    fs::write(root.join("unsupported.jsonl"), "{\"type\":\"unknown\"}\n").unwrap();
+    fs::write(
+        root.join("private-unsupported.jsonl"),
+        "{\"type\":\"unknown\"}\n",
+    )
+    .unwrap();
     fs::write(root.join("private-incomplete.jsonl"), SESSION.trim_end()).unwrap();
     fs::write(root.join("noise.txt"), "not a source").unwrap();
     let before = contents(&db);
+    let (send, wire_errors) = mpsc::channel();
+    let (proxy, address) = forwarding_proxy(&server, move |_, reply| {
+        if let Some(error) = reply["result"]["structuredContent"].get("error") {
+            send.send(error.clone()).unwrap();
+        }
+    });
+    let config = client_config(&fixture, address, "local-token");
+    let run = |target: &Path, flags: &[&str], code| {
+        cli_result(&mut cli(&fixture, &config, target, flags), code)
+    };
     let dry = run(&root, &["--dry-run"], 1);
     assert_eq!(dry["vault"], "work");
     assert_eq!(dry["discovered"], 7);
@@ -119,12 +133,12 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
     assert_eq!(usage.status.code(), Some(2));
     assert!(usage.stdout.is_empty());
 
-    let logs = server.stop_and_logs();
-    let events = crate::support::foreground_failures(&logs).collect::<Vec<_>>();
+    drop(proxy);
+    let errors: Vec<_> = wire_errors.try_iter().collect();
     assert_eq!(
-        events
+        errors
             .iter()
-            .map(|event| event["cause"].as_str().unwrap())
+            .map(|error| error["cause"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
             "incomplete_session_record",
@@ -133,37 +147,63 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
             "unsupported_session_format"
         ]
     );
-    // Exclusions don't print errors; check that each still has exactly one private attribution.
-    let expected = [
-        dry["refused"][0]["error"].clone(),
-        real["refused"][0]["error"].clone(),
-    ];
-    let refusals = logs
-        .iter()
-        .filter(|line| !line.contains("unsupported_session_format"))
-        .cloned()
-        .collect::<Vec<_>>();
-    crate::support::assert_attributed(&refusals, &expected);
-    assert!(
-        !logs
-            .iter()
-            .any(|line| line.contains("private-incomplete") || line.contains(LOCAL))
+    assert_eq!(dry["refused"][0]["error"], errors[0]);
+    assert_eq!(real["refused"][0]["error"], errors[2]);
+    let logs = server.stop_and_logs();
+    crate::support::assert_attributed(&logs, &errors);
+    assert!(!logs.iter().any(|line| line.contains(LOCAL)));
+}
+
+#[test]
+fn preview_refuses_conflicting_request_id_without_writing() {
+    let (fixture, embeddings, index) = local_pair();
+    let (_ollama, _) = ollama(embeddings, None);
+    let _qdrant = qdrant(index, Arc::new(Points::default()));
+    enable(&fixture, fixture.path());
+    let note = fixture.path().join("note.md");
+    let other = fixture.path().join("private-other.md");
+    fs::write(&note, "original").unwrap();
+    fs::write(&other, "original").unwrap();
+    let server = fixture.start();
+    let request = |path: &Path, dry| {
+        local_tool(
+            &server,
+            json!({"request_id":"replay","path":path,"dry_run":dry}),
+        )
+    };
+    let accepted = request(&note, false);
+    succeeded(&server, accepted["job_id"].as_str().unwrap());
+    let db = Connection::open(&fixture.vault).unwrap();
+    let before = contents(&db);
+    assert_eq!(request(&note, true)["change"], "unchanged");
+    let changed_key = request(&other, true);
+    fs::write(&note, "changed").unwrap();
+    let changed_hash = request(&note, true);
+    for reply in [&changed_key, &changed_hash] {
+        assert_eq!(reply["error"]["code"], "request_conflict", "{reply}");
+        assert_eq!(reply["error"]["cause"], "source_set_changed");
+        assert_eq!(reply["error"]["effect"], "not_applied");
+        assert_eq!(reply["error"]["request_id"], "replay");
+    }
+    assert_eq!(contents(&db), before);
+    crate::support::assert_attributed(
+        &server.stop_and_logs(),
+        &[changed_key["error"].clone(), changed_hash["error"].clone()],
     );
 }
 
-fn observation_proxy(server: &Server) -> (Peer, std::net::SocketAddr, mpsc::Receiver<String>) {
+fn forwarding_proxy(
+    server: &Server,
+    observe: impl Fn(&Value, &Value) + Clone + Send + Sync + 'static,
+) -> (Peer, std::net::SocketAddr) {
     let listener = bind("127.0.0.1:0");
     let address = listener.local_addr().unwrap();
     let upstream = format!("http://{}/mcp", server.address);
-    let (send, polls) = mpsc::channel();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let router = Router::new().route(
         "/mcp",
         post(move |Json(body): Json<Value>| async move {
             use axum::{http::StatusCode, response::IntoResponse};
-            let observed = body["params"]["arguments"]["job_id"]
-                .as_str()
-                .map(str::to_owned);
             match http
                 .post(&upstream)
                 .bearer_auth(LOCAL)
@@ -177,17 +217,25 @@ fn observation_proxy(server: &Server) -> (Peer, std::net::SocketAddr, mpsc::Rece
                     let code = response.status();
                     let data: Value =
                         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-                    if let Some(id) = observed {
-                        assert_eq!(data["result"]["structuredContent"]["state"], "accepted");
-                        let _ = send.send(id);
-                    }
+                    observe(&body, &data);
                     (code, Json(data)).into_response()
                 }
                 Err(_) => StatusCode::BAD_GATEWAY.into_response(),
             }
         }),
     );
-    (Peer::serve(listener, router), address, polls)
+    (Peer::serve(listener, router), address)
+}
+
+fn observation_proxy(server: &Server) -> (Peer, std::net::SocketAddr, mpsc::Receiver<String>) {
+    let (send, polls) = mpsc::channel();
+    let (peer, address) = forwarding_proxy(server, move |call, data| {
+        if let Some(id) = call["params"]["arguments"]["job_id"].as_str() {
+            assert_eq!(data["result"]["structuredContent"]["state"], "accepted");
+            let _ = send.send(id.to_owned());
+        }
+    });
+    (peer, address, polls)
 }
 
 #[test]
