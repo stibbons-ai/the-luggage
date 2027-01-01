@@ -215,6 +215,19 @@ pub fn failed(correlation: Uuid, error: &DomainError) -> CallToolResult {
 }
 
 impl<S: IngestionStore + SearchStore + Send + Sync + 'static> Tools<S> {
+    async fn call_result(
+        &self,
+        request: CallToolRequestParams,
+        caller: &CancellationToken,
+        correlation: Uuid,
+        access: Option<PathAccess>,
+    ) -> CallToolResult {
+        match self.execute(request, caller, correlation, access).await {
+            Ok(reply) => CallToolResult::structured(reply),
+            Err(error) => failed(correlation, &error),
+        }
+    }
+
     async fn execute(
         &self,
         request: CallToolRequestParams,
@@ -646,14 +659,10 @@ impl<S: IngestionStore + SearchStore + Send + Sync + 'static> ServerHandler for 
             .get::<Parts>()
             .and_then(|parts| parts.extensions.get::<PathAccess>())
             .cloned();
-        let result = match self
-            .execute(request, &context.ct, correlation, access)
+        Ok(self
+            .call_result(request, &context.ct, correlation, access)
             .await
-        {
-            Ok(reply) => CallToolResult::structured(reply),
-            Err(error) => failed(correlation, &error),
-        };
-        Ok(result.into())
+            .into())
     }
 }
 
@@ -1194,7 +1203,7 @@ mod tests {
             .json()
             .with_writer(move || file.try_clone().unwrap())
             .finish();
-        let subscriber = tracing::Dispatch::new(subscriber);
+        let _tracing = tracing::subscriber::set_default(subscriber);
         let path = scratch.path().join("private-path.md");
         fs::write(&path, "private-content").unwrap();
         for dry in [false, true] {
@@ -1236,7 +1245,7 @@ mod tests {
                 let correlation = Uuid::new_v4();
                 let caller = CancellationToken::new();
                 let args = json!({"request_id":"attempt","path":path,"dry_run":dry});
-                let mut call = std::pin::pin!(tools.execute(
+                let mut call = std::pin::pin!(tools.call_result(
                     serde_json::from_value(json!({"name":INGEST,"arguments":args})).unwrap(),
                     &caller,
                     correlation,
@@ -1273,8 +1282,7 @@ mod tests {
                     advance(CALL_DEADLINE - spent + Duration::from_millis(1)).await;
                 }
 
-                let Poll::Ready(Err(error)) =
-                    poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+                let Poll::Ready(reply) = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
                 else {
                     panic!("call did not end at {stage:?}, dry_run={dry}");
                 };
@@ -1288,8 +1296,7 @@ mod tests {
                 } else {
                     "not_applied"
                 };
-                let reply =
-                    tracing::dispatcher::with_default(&subscriber, || failed(correlation, &error));
+                assert_eq!(reply.is_error, Some(true));
                 let error = &reply.structured_content.unwrap()["error"];
                 assert_eq!(error["cause"], expected);
                 assert_eq!(error["effect"], effect);

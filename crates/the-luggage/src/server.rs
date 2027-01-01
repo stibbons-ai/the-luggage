@@ -1061,6 +1061,93 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn chunked_path_call_refuses_when_no_small_permit_is_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("events");
+        let file = std::fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || file.try_clone().unwrap())
+            .finish();
+        let _tracing = tracing::subscriber::set_default(subscriber);
+        let path = temp.path().join("private-path.md");
+        std::fs::write(&path, "private-content").unwrap();
+        let vault = temp.path().join("vault");
+        let (store, _) = SqliteStore::open(
+            &vault,
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
+        let state = http(
+            Credentials {
+                main: Sha256::digest("main-token").into(),
+                paths: Some((
+                    Sha256::digest("private-path-token").into(),
+                    ApprovedRoots(vec![temp.path().to_owned()].into()),
+                )),
+            },
+            &Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            ),
+            CancellationToken::new(),
+            None,
+            BODY_DEADLINE,
+        );
+        let _held = state
+            .small
+            .try_acquire_many(state.small.available_permits().try_into().unwrap())
+            .unwrap();
+        assert_eq!(state.large.available_permits(), 2);
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"luggage_ingest","arguments":{"request_id":"private-attempt","path":path}
+        }});
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "localhost")
+            .header("authorization", "Bearer private-path-token")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("transfer-encoding", "chunked")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let reply = receive(&state, request).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.large.available_permits(), 2);
+        let body = to_bytes(reply.into_body(), SMALL_BODY).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            reply,
+            json!({"schema_version":1,"error":{
+                "code":"overloaded","operation":"http","cause":"body_pool_full",
+                "retryability":"retryable","effect":"not_applied"
+            }})
+        );
+        let logs = std::fs::read_to_string(log).unwrap();
+        assert!(!logs.contains("private-"), "{logs}");
+        assert!(!String::from_utf8_lossy(&body).contains("private-"));
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        let event: Value = serde_json::from_str(logs.trim_end()).unwrap();
+        let fields = &event["fields"];
+        assert_eq!(fields["message"], "operation_failed");
+        assert!(Uuid::parse_str(fields["correlation_id"].as_str().unwrap()).is_ok());
+        for field in ["code", "operation", "cause", "retryability", "effect"] {
+            assert_eq!(fields[field], reply["error"][field]);
+        }
+        let db = Connection::open(vault).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     struct ReceiptPeer {
         url: String,
         client: reqwest::Client,
