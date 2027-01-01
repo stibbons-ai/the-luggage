@@ -183,6 +183,91 @@ fn path_receipt(request: &Value) -> Value {
 }
 
 #[test]
+fn ingest_stalled_submissions_stop_at_retry_deadline() {
+    use std::{io::ErrorKind, process::Stdio, sync::mpsc, time::Instant};
+
+    use crate::paths::{cli, client_config};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let listener = run::with_spawn_lock(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let config = client_config(&fixture, listener.local_addr().unwrap(), "token");
+
+    let (stop, stopped) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(43);
+        let mut calls = Vec::new();
+        let mut held = Vec::new();
+        while Instant::now() < deadline {
+            let socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if stopped.recv_timeout(Duration::from_millis(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            let mut socket = BufReader::new(socket);
+            calls.push(read_call(&mut socket));
+            if calls.len() == 1 {
+                socket
+                    .get_mut()
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let (status, reply) = path_preview(Value::Null);
+                let body = reply.to_string();
+                write!(socket.get_mut(), "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                held.push(socket);
+            }
+        }
+        calls
+    });
+
+    let started = Instant::now();
+    let mut child = run::spawn(
+        cli(&fixture, &config, &note, &["--no-wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    run::wait(&mut child, Duration::from_secs(40));
+    let elapsed = started.elapsed();
+    let output = child.wait_with_output().unwrap();
+    drop(stop);
+    let calls = peer.join().unwrap();
+
+    assert!(
+        (Duration::from_secs(29)..=Duration::from_secs(34)).contains(&elapsed),
+        "CLI ended after {elapsed:?}, {} calls: {output:?}",
+        calls.len()
+    );
+    let [preflight, first, second, third] = calls.as_slice() else {
+        panic!("expected preflight and three submissions, got {calls:?}");
+    };
+    assert_eq!(preflight["params"]["arguments"]["dry_run"], true);
+    let args = &first["params"]["arguments"];
+    assert_eq!(args["path"], json!(note.canonicalize().unwrap()));
+    assert_eq!(args["dry_run"], false);
+    assert_eq!(second["params"]["arguments"], *args);
+    assert_eq!(third["params"]["arguments"], *args);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["jobs"], json!([]), "{reply}");
+    assert_eq!(reply["error"]["cause"], "client_deadline", "{reply}");
+    assert_eq!(reply["error"]["effect"], "unknown", "{reply}");
+    assert_eq!(reply["error"]["request_id"], args["request_id"], "{reply}");
+}
+
+#[test]
 fn ingest_observation_retries_overload() {
     use crate::paths::{cli, client_config, result};
 

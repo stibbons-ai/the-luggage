@@ -857,6 +857,7 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
         .unwrap();
     fs::write(root.join("private-invalid.md"), [0xff]).unwrap();
     fs::write(root.join("private-extension.txt"), "not taken").unwrap();
+    symlink("private-extension.txt", root.join("private-type-link.md")).unwrap();
     fs::write(root.join("private-\nkey.md"), "not taken").unwrap();
     let mut deep = root.canonicalize().unwrap();
     while deep.as_os_str().len() < 810 {
@@ -952,6 +953,11 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
         ),
         (
             root.join("private-extension.txt"),
+            "invalid_request",
+            "unsupported_path_extension",
+        ),
+        (
+            root.join("private-type-link.md"),
             "invalid_request",
             "unsupported_path_extension",
         ),

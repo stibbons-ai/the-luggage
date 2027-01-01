@@ -276,6 +276,7 @@ fn refuses_incomplete_ambiguous_and_malformed_sessions() {
     }
     for input in [
         "{\"x\":1}\n{\"x\":2}".into(),
+        omp.trim_end().into(),
         cut(claude).into(),
         format!("{omp}{}", cut(omp_message)),
         "".into(),
