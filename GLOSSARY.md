@@ -28,7 +28,7 @@ The rule that selects a destination vault for incoming sources. A route grants n
 A server-configured directory under which the server-path credential permits local file ingestion.
 
 **Exclusion**:
-An ingestion rule that skips matching inputs unless a later inclusion reverses it.
+An ingestion rule that skips matching inputs unless a later inclusion reverses it. Ingestion also counts links and unsupported files as excluded.
 
 **Denial**:
 A mandatory rule that bars matching inputs from ingestion regardless of inclusion rules.

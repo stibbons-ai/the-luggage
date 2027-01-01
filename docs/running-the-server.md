@@ -121,16 +121,20 @@ The path can be a file or directory. The CLI resolves a directory link named as 
 
 Selection stops before the first submission if Git cannot start (`git_unavailable`), Git fails or warns (`git_selection_failed`), or the filesystem walk fails (`walk_unreadable`). An unreadable or symlinked `.gitignore` is an example of a Git warning. Entries that vanish during the walk are skipped. Each Git call has 60 seconds for launch, output and exit together. On expiry, the CLI reports `git_deadline` and kills the Git process it has started. A launch still pending when the CLI exits can survive.
 
+In a sparse checkout, selection stops with `git_selection_failed` if a tracked `.gitignore` is marked skip-worktree and missing from a directory that exists on disk. Git can read its rules from the real index, but the empty selection index hides them. Restore the file by including it in the sparse patterns, or use a full checkout.
+
 Eligible originals are UTF-8 `.md`, `.markdown` and supported session `.jsonl` files, case-insensitively. A file can be at most 32 MiB. The server verifies the resolved path is inside an approved root and opens it without following any symlink in the resolved path. A hard link counts as a file where it lies. Moving a real directory during a read is not detected. Markdown uses `file:<canonical absolute path>` as its source key; sessions keep their own identity.
 
 `discovered` counts files, links and special entries met, plus one per ignored directory. An ignored directory's contents aren't counted. Inside a checkout Git does not list special entries like FIFOs or sockets, so they don't count unless named directly, in which case they count as one discovered and one excluded. `excluded` includes entries skipped by rules, links, counted special files, other extensions and JSONL the server doesn't recognize as a supported session. A session that conflicts with the stored original or a session with an incomplete last record is refused rather than excluded. The CLI still submits the other selected files. If submission stops early, the discovery count still covers the walk, including selected files not reached.
 
-Dry runs don't modify the vault or start workflows. They report the vault, `discovered`, `excluded`, `new`, `modified`, `unchanged` and `refused`. Markdown is unchanged if it matches the newest accepted job for that key. A session is unchanged if it matches a retained revision. A real run submits one job per selected source, even unchanged ones, and reports `jobs` (path and last receipt), `refused` (path and error), aggregate `state`, and `error` if interrupted by a failure. A failure before submission uses the usual error object. A failed ingestion call reports its request ID even if no receipt was returned. `--json` writes one object with `schema_version: 1`; summaries also have `dry_run`.
+Dry runs don't modify the vault or start workflows. They report the vault, `discovered`, `excluded`, `new`, `modified`, `unchanged` and `refused`. Markdown is unchanged if it matches the newest accepted job for that key. A session is unchanged if it matches a retained revision. A dry run compares each file with the vault, not with other files in the run. Two versions of one new session both count as new, but a real run can refuse one of them.
+
+A real run submits one job per selected source, even unchanged ones, and reports `jobs` (path and last receipt), `refused` (path and error), aggregate `state`, and `error` if interrupted by a failure. A failure before submission uses the usual error object. A failed ingestion call reports its request ID even if no receipt was returned. `--json` writes one object with `schema_version: 1`; summaries also have `dry_run`.
 
 | Exit | Meaning |
 |---|---|
-| `0` | Dry run without refusals; or at least one job accepted, all jobs reported `succeeded`, no refusals. |
-| `1` | Refused input, a failed source, failure before submission, submission stopped early, or nothing accepted in a real run. |
+| `0` | Completed dry run without refusals; or at least one job accepted, all jobs reported `succeeded`, no refusals. |
+| `1` | Refused input, a failed source, any failure that stops a dry or real run before observation, or nothing accepted in a real run. |
 | `2` | Invalid usage, including `--no-wait` with `--dry-run`. |
 | `3` | Work accepted but success unconfirmed; for example, `--no-wait` returned pending receipts or the server stopped during observation. A known failure still exits `1`. |
 
