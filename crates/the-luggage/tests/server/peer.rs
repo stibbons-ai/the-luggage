@@ -243,11 +243,13 @@ fn ingest_uncertain_writes_keep_the_original_request_id() {
     let fixture = Fixture::new();
     let note = fixture.path().join("note.md");
     fs::write(&note, "synthetic").unwrap();
-    for lost_response in [true, false] {
+    for scenario in ["truncated", "wrong_vault", "invalid_reply"] {
+        let lost_response = scenario == "truncated";
         let count = if lost_response { 3 } else { 2 };
         let (address, calls) = ingest_peer(count, move |index, request| match index {
             0 => path_preview(Value::Null),
             1 if lost_response => (200, Value::Null),
+            1 if scenario == "invalid_reply" => (200, json!({})),
             1 => ingest_reply(&with(path_receipt(request), "/vault", json!("wrong"))),
             _ => (
                 401,
@@ -301,22 +303,49 @@ fn ingest_distinguishes_fatal_stops_refusals_and_pending_acceptance() {
     for path in &paths {
         fs::write(path, "synthetic").unwrap();
     }
-    for (steps, expected_jobs, expected_refusals, fatal) in [
-        (&["fatal"][..], 0, &[][..], Some("storage_other")),
-        (&["accept", "fatal"][..], 1, &[][..], Some("storage_other")),
+    for (steps, expected_jobs, expected_refusals, fatal, flags) in [
+        (
+            &["fatal"][..],
+            0,
+            &[][..],
+            Some("storage_other"),
+            &["--no-wait"][..],
+        ),
+        (
+            &["accept", "fatal"][..],
+            1,
+            &[][..],
+            Some("storage_other"),
+            &["--no-wait"][..],
+        ),
+        (
+            &["accept", "fatal"][..],
+            1,
+            &[][..],
+            Some("storage_other"),
+            &[][..],
+        ),
         (
             &["accept", "conflict", "size"][..],
             1,
             &["source_conflict", "payload_too_large"][..],
             None,
+            &["--no-wait"][..],
         ),
         (
             &["conflict", "size", "accept"][..],
             1,
             &["source_conflict", "payload_too_large"][..],
             None,
+            &["--no-wait"][..],
         ),
-        (&["applied"][..], 0, &[][..], Some("write_completed")),
+        (
+            &["applied"][..],
+            0,
+            &[][..],
+            Some("write_completed"),
+            &["--no-wait"][..],
+        ),
     ] {
         let count = steps.len() + 1;
         let (address, calls) = ingest_peer(count, move |index, request| {
@@ -349,10 +378,14 @@ fn ingest_distinguishes_fatal_stops_refusals_and_pending_acceptance() {
             })
         });
         let config = client_config(&fixture, address, "token");
-        let reply = result(&mut cli(&fixture, &config, &root, &["--no-wait"]), 1);
+        let reply = result(&mut cli(&fixture, &config, &root, flags), 1);
         let sent: Vec<_> = (0..count)
             .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
             .collect();
+        assert!(
+            sent.iter()
+                .all(|call| call["params"]["name"] == "luggage_ingest")
+        );
         for (request, wanted) in sent[1..].iter().zip(&paths) {
             assert_eq!(
                 request["params"]["arguments"]["path"],

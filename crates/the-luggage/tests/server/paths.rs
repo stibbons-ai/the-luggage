@@ -147,6 +147,9 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
     let root = fixture.path().join("checkout");
     let metadata = fixture.path().join("git metadata ");
     let linked = fixture.path().join("linked");
+    let unrelated = fixture.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    git(&fixture, &unrelated, &["init".as_ref()]);
     let git_config = |key: &str, value: &OsStr| {
         git(&fixture, &root, &["config".as_ref(), key.as_ref(), value]);
     };
@@ -185,7 +188,7 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
     git_config("core.ignoreCase", "true".as_ref());
     git_config("core.precomposeUnicode", "true".as_ref());
     fs::write(metadata.join("info/exclude"), "info.md\nlocal.md\n").unwrap();
-    fs::write(root.join(".gitignore"), "ignored/\ncase.md\nsecret*.md\n!{secret,other}.md\n{private,other}.md\ncafé.md\ntracked.md\nall/*.md\n!local.md\nnested/*.md\ninner/*.md\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored/\ncase.md\nsecret*.md\n!{secret,other}.md\n{private,other}.md\ncafé.md\ntracked.md\nall/*.md\n!local.md\nnested/*.md\ninner/*.md\n\\[ab].md\n").unwrap();
     fs::write(root.join("nested/.gitignore"), "!keep.md\n").unwrap();
     let ignored = [
         "ignored/sub/note.md",
@@ -199,8 +202,10 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
         "all/one.md",
         "all/two.md",
         "nested/skip.md",
+        "[ab].md",
     ];
     let taken = [
+        "b.md",
         "{secret,other}.md",
         "local.md",
         "nested/keep.md",
@@ -238,7 +243,8 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
         result(
             cli(&fixture, &config, target, &["--no-wait"])
                 .env("GIT_DIR", fixture.path().join("missing"))
-                .env("GIT_INDEX_FILE", root.join(".gitignore")),
+                .env("GIT_INDEX_FILE", root.join(".gitignore"))
+                .env("GIT_COMMON_DIR", unrelated.join(".git")),
             exit,
         )
     };
@@ -262,8 +268,24 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
     };
     let reply = run(&root, 3);
     assert_eq!(accepted(&reply), expected_paths(&root, &taken));
-    assert_eq!(reply["excluded"], 14);
-    assert_eq!(reply["discovered"], 19);
+    assert_eq!(reply["excluded"], 15);
+    assert_eq!(reply["discovered"], 21);
+    let inherited_excludes = fixture.path().join("inherited-excludes");
+    fs::write(&inherited_excludes, "keep.md\n").unwrap();
+    let reply = result(
+        cli(
+            &fixture,
+            &config,
+            &root.join(".hidden/keep.md"),
+            &["--no-wait"],
+        )
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+        .env("GIT_CONFIG_VALUE_0", &inherited_excludes),
+        1,
+    );
+    assert_eq!(reply["excluded"], 1);
+    assert_eq!(reply["jobs"], json!([]));
     let direct_fifo = run(&root.join("not-listed.md"), 1);
     assert_eq!(direct_fifo["discovered"], 1);
     assert_eq!(direct_fifo["excluded"], 1);
@@ -283,6 +305,29 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
     }
     assert_eq!(run(&root.join("all"), 1)["excluded"], 2);
     assert!(!marker.exists());
+}
+
+#[test]
+fn plain_directory_walk_applies_rules_in_a_nested_checkout() {
+    let fixture = Fixture::new();
+    let root = fixture.path().join("plain");
+    let checkout = root.join("below/checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    git(&fixture, &checkout, &["init".as_ref()]);
+    fs::write(checkout.join(".gitignore"), "secret.md\n").unwrap();
+    fs::write(checkout.join("secret.md"), "excluded").unwrap();
+    let kept = checkout.join("keep.md");
+    fs::write(&kept, "selected").unwrap();
+    enable(&fixture, &root);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let reply = result(&mut cli(&fixture, &config, &root, &["--no-wait"]), 3);
+    assert_eq!(reply["excluded"], 2);
+    assert_eq!(reply["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        reply["jobs"][0]["path"],
+        json!(kept.canonicalize().unwrap())
+    );
 }
 
 #[test]

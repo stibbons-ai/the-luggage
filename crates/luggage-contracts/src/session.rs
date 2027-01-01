@@ -64,15 +64,22 @@ pub fn preview_contract(store: &impl IngestionStore) {
     let refused = DomainError::from(preview("unused", &cross_type()).unwrap_err());
     assert_eq!(refused.cause, "source_type_mismatch");
 
-    submit("session", session(3, b"line\n")).unwrap();
+    let original = || PreparedSource {
+        head_len: b"first\n".len(),
+        ..session(3, b"first\nline\n")
+    };
+    submit("session", original()).unwrap();
     let extension = || session(4, b"line\nmore\n");
     assert_eq!(preview("unused", &extension()).unwrap(), Modified);
     assert_eq!(preview("unused", &extension()).unwrap(), Modified);
     submit("extension", extension()).unwrap();
-    assert_eq!(
-        preview("session", &session(3, b"line\n")).unwrap(),
-        Unchanged
-    );
+    let retitled = PreparedSource {
+        head_len: b"later\n".len(),
+        ..session(8, b"later\nline\nmore\nnext\n")
+    };
+    assert_eq!(preview("retitled", &retitled).unwrap(), Modified);
+    submit("retitled", retitled).unwrap();
+    assert_eq!(preview("session", &original()).unwrap(), Unchanged);
     for (input, cause) in [
         (session(5, b"wrong\n"), "session_prefix_mismatch"),
         (session(6, b"line\n"), "session_shorter_than_stored"),

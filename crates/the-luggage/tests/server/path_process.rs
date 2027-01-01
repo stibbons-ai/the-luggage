@@ -78,7 +78,11 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
 
     fs::write(root.join("changed.md"), "later synthetic note").unwrap();
     fs::write(root.join("new.markdown"), "new synthetic note").unwrap();
-    fs::write(root.join("private-unsupported.jsonl"), "{\"x\":1}\n{\"x\":2}").unwrap();
+    fs::write(
+        root.join("private-unsupported.jsonl"),
+        "{\"x\":1}\n{\"x\":2}",
+    )
+    .unwrap();
     fs::write(root.join("private-incomplete.jsonl"), SESSION.trim_end()).unwrap();
     fs::write(root.join("noise.txt"), "not a source").unwrap();
     let before = contents(&db);
@@ -330,4 +334,13 @@ fn failed_job_is_not_retried_or_reported_as_success() {
         reply["jobs"][0]["receipt"]["sources"][0]["semantic"],
         "failed"
     );
+
+    fs::write(root.join("success.md"), "another synthetic note").unwrap();
+    let reply = cli_result(&mut cli(&fixture, &config, &root, &[]), 1);
+    assert_eq!(reply["state"], "partially_succeeded");
+    assert_eq!(reply["refused"], json!([]));
+    let jobs = reply["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["receipt"]["state"], "failed");
+    assert_eq!(jobs[1]["receipt"]["state"], "succeeded");
 }
