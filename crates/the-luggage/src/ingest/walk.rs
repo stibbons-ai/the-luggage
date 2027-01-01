@@ -190,6 +190,7 @@ fn git_command(root: &Path) -> Command {
     }
     command
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
