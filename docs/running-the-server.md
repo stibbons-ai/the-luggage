@@ -39,7 +39,7 @@ url = "http://127.0.0.1:7414/mcp" # default
 token_file = "/Users/me/.config/luggage/token"
 ```
 
-The CLI only connects to plain HTTP on loopback. `serve`, `job` and `search` accept `--config P` to select a different file.
+The CLI only connects to plain HTTP on loopback. `serve`, `ingest`, `job` and `search` accept `--config P` to select a different file.
 
 ## Run the semantic indexing peers
 
@@ -89,6 +89,52 @@ When Ollama or Qdrant is unavailable, the server still starts, accepts originals
 The server attempts to recreate the Qdrant collection if it is still missing on a second check. It checks for recorded collection loss before writing each batch and again before marking a revision ready. If a check finds a new recorded loss, indexing restarts at the first batch. If the vault already has ready revisions with memories, the server logs `vector_collection_missing` for recorded loss, and losses in quick succession can share one event; those ready revisions are not indexed again. The same cause with operation `search` means only that the collection was absent during that search, for example because nothing has been indexed yet; it is not a recorded loss. The checks do not detect individual point loss or collection loss after the final check. Copies of the vault share the same collection. If another server recreates a missing collection, this server may not record the loss, even if one of its own requests returned 404. Newly ready and already-ready revisions can then be missing points without a `vector_collection_missing` event from this server. Account for copies before deleting or rebuilding the collection. [Issue #58](https://github.com/stibbons-ai/the-luggage/issues/58) tracks a rebuild command.
 
 Indexing a file with many Markdown sections can block new submissions. In one measurement, indexing 200,000 sections delayed a submission by 4.2 s; at 1.6 million sections a submission returned `deadline_exceeded` with effect `unknown` after 10 s. Replay the identical request with the same request ID afterwards. Use session ingestion for continuing Claude Code and omp transcripts so earlier text is not extracted or embedded again. If one extraction holds the vault's write lock long enough, Durare can exhaust its recovery claim retries, causing the server to exit as abandoned and the supervisor's restart to recover accepted work. [Issue #11](https://github.com/stibbons-ai/the-luggage/issues/11) tracks batched extraction.
+
+## Ingest server-local files
+
+Create a second token on the server machine:
+
+```sh
+umask 077
+openssl rand -hex 32 > "$HOME/.config/luggage/server-path-token"
+```
+
+Add these settings to `server.toml` and restart:
+
+```toml
+[server_paths]
+roots = ["/Users/me/notes", "/Users/me/session-exports"]
+token_file = "/Users/me/.config/luggage/server-path-token"
+```
+
+Use `token_env` instead of `token_file` if the server gets its token from the environment. Roots must be absolute and at least one must be listed. Keep credentials and vault files outside the approved roots. Missing or unmounted roots do not prevent startup; they approve no paths while unavailable.
+
+Make a separate CLI client config, such as `$HOME/.config/luggage/local-client.toml`, using the same loopback URL and the new token file. Retain the ordinary token for network clients. The path token also grants ordinary MCP access; don't give it to a client unless it should be able to submit files on the server. `Host` and remote address don't affect that permission.
+
+```sh
+luggage ingest /Users/me/notes --dry-run --json --config "$HOME/.config/luggage/local-client.toml"
+luggage ingest /Users/me/notes --config "$HOME/.config/luggage/local-client.toml"
+luggage ingest /Users/me/notes/draft.md --no-wait --json --config "$HOME/.config/luggage/local-client.toml"
+```
+
+The path can be a file or directory. The CLI checks approval before walking. Inside a Git checkout, it honors `.gitignore`, `.git/info/exclude` (including linked worktrees), and the global exclude file found from Git configuration. Tracked entries that match a rule are excluded too. `.ignore` files are not rules for this command. Hidden entries are eligible; `.git` metadata is skipped. Links and nonregular entries are excluded. Outside Git, `.gitignore` does not apply. An unreadable directory or unreadable or malformed applicable ignore file stops the run before the first submission. Entries that vanish during the walk are skipped.
+
+Eligible originals are UTF-8 `.md`, `.markdown` and supported session `.jsonl` files, case-insensitively. A file can be at most 32 MiB. The server verifies the resolved path is inside an approved root and opens it without following any symlink in the resolved path. A hard link counts as a file where it lies. Moving a real directory during a read is not detected. Markdown uses `file:<canonical absolute path>` as its source key; sessions keep their own identity.
+
+`discovered` counts files, links and special entries met, plus one per ignored directory. An ignored directory's contents aren't counted. `excluded` includes entries skipped by rules, links, special files, other extensions and JSONL the server doesn't recognize as a supported session. A recognized session that conflicts with the stored original, or a file with an incomplete session record, is refused rather than excluded. The CLI still submits the other selected files. If submission stops early, the discovery count still covers the walk, including selected files not reached.
+
+Dry runs don't modify the vault or start workflows. They report the vault, `discovered`, `excluded`, `new`, `modified`, `unchanged` and `refused`. Markdown is unchanged if it matches the newest accepted job for that key. A session is unchanged if it matches a retained revision. A real run submits one job per selected source, even unchanged ones, and reports `jobs` (path and last receipt), `refused` (path and error), aggregate `state`, and `error` if interrupted by a failure. A failure before submission uses the usual error object. `--json` writes one object with `schema_version: 1`; summaries also have `dry_run`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Dry run without refusals; or at least one job accepted, all jobs reported `succeeded`, no refusals. |
+| `1` | Refused input, a failed source, submission stopped early, or nothing accepted in a real run. |
+| `2` | Invalid usage, including `--no-wait` with `--dry-run`. |
+| `3` | Work accepted but success unconfirmed; for example, `--no-wait` returned pending receipts or the server stopped during observation. A known failure still exits `1`. |
+
+The aggregate state is `nothing_accepted` with no jobs, `accepted` while any job is pending, then `succeeded`, `partially_succeeded` or `failed`. A refusal counts as a failure. The default wait may last hours if a peer is unavailable. Use `--no-wait` to return after acceptance and `luggage job` to check later. Exiting the CLI doesn't cancel jobs.
+
+The same `/mcp` tool accepts `{"request_id":"…","path":"/absolute/file.md","dry_run":true}` with the path token. Omit `dry_run` for a real submission. Do not mix `path` with `sources` or use `dry_run` with supplied content. A path preview returns `{"schema_version":1,"vault":"personal","change":"new"}` (or `"modified"` or `"unchanged"`); an approved directory returns `change: null` for preflight only. Ordinary tokens receive `unauthorized` / `server_path_not_allowed`. A `key` in supplied content is never a request to read a file.
 
 ## Search
 
