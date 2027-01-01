@@ -15,9 +15,12 @@ const FILTERS: &str = "(:source IS NULL OR s.key=:source)
     AND (:type IS NULL OR s.type=:type)
     AND (:from IS NULL OR r.recorded_at_unix_ms>=:from)
     AND (:until IS NULL OR r.recorded_at_unix_ms<:until)";
+const ACTIVE_PART: &str =
+    "(active.id IS NOT NULL AND (r.id=active.id OR (s.type='session' AND r.id<active.id)))";
 const BROKEN_MEMORY: &str =
     "(m.id IS NULL OR r.id IS NULL OR s.id IS NULL OR r.lexical IS NOT 'ready'
-    OR active.id IS NULL OR active.lexical IS NOT 'ready')";
+    OR (active.id IS NULL AND (s.type IS NOT 'session' OR s.active_revision_id IS NOT NULL))
+    OR (active.id IS NOT NULL AND active.lexical IS NOT 'ready'))";
 
 macro_rules! filter_params {
     ($filters:expr $(, $name:literal : $value:expr)* $(,)?) => {
@@ -93,8 +96,8 @@ impl SearchStore for SqliteStore {
                  LEFT JOIN revisions r ON r.id=m.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id
                  LEFT JOIN revisions active ON active.id=s.active_revision_id AND active.source_id=s.id
-                 WHERE memory_fts MATCH :expression AND (broken OR (r.id=active.id AND {FILTERS}))
-                 ORDER BY broken DESC, bm25(memory_fts), s.key, m.position LIMIT :limit",
+                 WHERE memory_fts MATCH :expression AND (broken OR ({ACTIVE_PART} AND {FILTERS}))
+                 ORDER BY broken DESC, bm25(memory_fts), s.key, r.id, m.position LIMIT :limit",
             )).map_err(search_error)?;
             let mut rows = statement.query(filter_params!(filters, ":expression": expression, ":limit": SEARCH_CANDIDATES)).map_err(search_error)?;
             let mut candidates = Vec::new();
@@ -118,12 +121,21 @@ impl SearchStore for SqliteStore {
         deadline: Instant,
     ) -> Result<Vec<ContentHash>, StoreError> {
         self.search_snapshot(deadline, |tx| {
-            let mut statement = tx.prepare(&format!(
-                "SELECT DISTINCT r.hash, (r.id IS NULL OR r.lexical IS NOT 'ready') AS broken
-                 FROM sources s LEFT JOIN revisions r ON r.id=s.active_revision_id AND r.source_id=s.id
-                 WHERE s.active_revision_id IS NOT NULL AND (broken OR ({FILTERS}))",
-            )).map_err(search_error)?;
-            let mut rows = statement.query(filter_params!(filters)).map_err(search_error)?;
+            let mut statement = tx
+                .prepare(&format!(
+                    "SELECT r.hash, (r.lexical IS NOT 'ready') AS broken
+                 FROM sources s CROSS JOIN revision_parts r
+                    ON r.revision_id=s.active_revision_id AND r.source_id=s.id
+                 WHERE broken OR ({FILTERS})
+                 UNION
+                 SELECT NULL, 1 FROM sources s WHERE s.active_revision_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM revisions r
+                                    WHERE r.source_id=s.id AND r.id=s.active_revision_id)",
+                ))
+                .map_err(search_error)?;
+            let mut rows = statement
+                .query(filter_params!(filters))
+                .map_err(search_error)?;
             let mut scope = Vec::new();
             while let Some(row) = rows.next().map_err(search_error)? {
                 if row.get::<_, bool>(1).map_err(|_| corrupt())? {
@@ -147,9 +159,11 @@ impl SearchStore for SqliteStore {
         self.search_snapshot(deadline, |tx| {
             let mut statement = tx.prepare_cached(&format!(
                 "SELECT m.id FROM sources s
-                 JOIN revisions r ON r.id=s.active_revision_id AND r.source_id=s.id
+                 JOIN revisions active ON active.id=s.active_revision_id AND active.source_id=s.id
+                 JOIN revisions r ON r.source_id=s.id AND r.hash=:hash
                  JOIN memories m ON m.revision_id=r.id AND m.position=:position
-                 WHERE s.key=:key AND r.hash=:hash AND r.lexical='ready' AND {FILTERS}",
+                 WHERE s.key=:key AND active.lexical='ready' AND r.lexical='ready'
+                    AND {ACTIVE_PART} AND {FILTERS}",
             )).map_err(search_error)?;
             chunks.iter().map(|chunk| {
                 let Some(payload) = &chunk.payload else { return Ok(None); };
@@ -196,7 +210,7 @@ impl SearchStore for SqliteStore {
             let mut first_match = tx.prepare_cached(FIRST_MATCH).map_err(search_error)?;
             let mut statement = tx.prepare_cached(&format!(
                 "SELECT s.key, r.hash, s.type, r.recorded_at_unix_ms, m.heading, m.position, m.body,
-                        {BROKEN_MEMORY} AS broken, (r.id=active.id AND {FILTERS}) AS eligible
+                        {BROKEN_MEMORY} AS broken, ({ACTIVE_PART} AND {FILTERS}) AS eligible
                  FROM memories m
                  LEFT JOIN revisions r ON r.id=m.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id

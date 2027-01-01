@@ -30,8 +30,17 @@ CREATE TABLE revisions (
 ) STRICT;
 CREATE INDEX pending_revisions ON revisions(source_id, id)
     WHERE lexical='pending' OR (lexical='ready' AND semantic='pending');
+CREATE INDEX unready_lexical_revisions ON revisions(source_id, id) WHERE lexical<>'ready';
+CREATE VIEW revision_parts AS
+    SELECT r.id AS revision_id, p.id, p.source_id, p.hash, p.recorded_at_unix_ms, p.lexical, p.semantic
+    FROM revisions r JOIN sources s ON s.id=r.source_id
+    JOIN revisions p ON p.source_id=r.source_id
+        AND p.id BETWEEN CASE s.type WHEN 'session' THEN 1 ELSE r.id END AND r.id;
+-- For sessions, original holds only the body bytes this revision added.
 CREATE TABLE originals (
     revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
+    head BLOB NOT NULL,
+    start INTEGER NOT NULL CHECK (start >= 0),
     original BLOB NOT NULL
 ) STRICT;
 CREATE TABLE jobs (

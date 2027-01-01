@@ -44,10 +44,13 @@ The origin of remembered information, such as a session, a document or a directl
 An immutable version of a source's content. A retry of the same revision is not a new revision.
 
 **Active revision**:
-The lexically ready revision named by the source's newest accepted job among the jobs whose revision of that source is ready. This is the revision shown in default search results.
+The version of a source used by default search. For a snapshot, it is the lexically ready revision named by the newest accepted job with a ready revision of that source. For an append-only source, it is the newest revision whose entire history is lexically ready; search includes that history.
 
 **Append-only source**:
-A source that grows by adding content after an unchanged prefix, such as a continuing session.
+A source that grows by adding content after an unchanged body, such as a continuing session. A separately identified mutable header is not part of that body.
+
+**Part**:
+The body content first introduced by one revision of an append-only source. A header-only change introduces an empty part.
 
 **Snapshot source**:
 A source whose latest complete revision replaces the previously active content without erasing its history.
@@ -63,10 +66,10 @@ The point at which the vault has durably taken custody of all required original 
 _Avoid_: Completion, submission
 
 **Lexical readiness**:
-Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
+Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. For an append-only source, readiness also requires all earlier parts to be lexically ready. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
 
 **Semantic readiness**:
-Whether a source revision's required chunks have been confirmed in the vector index: pending, ready or failed. A job aggregates semantic readiness the same way it aggregates lexical readiness.
+Whether a source revision's required chunks have been confirmed in the vector index: pending, ready or failed. For an append-only source, readiness also requires all earlier parts to be semantically ready. A job aggregates semantic readiness the same way it aggregates lexical readiness.
 
 **Ingestion success**:
 The point at which every required source is retained, its memories are lexically searchable and all required embeddings are indexed for semantic search.

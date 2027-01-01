@@ -1,6 +1,6 @@
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability,
-    RevisionId, SourceKey,
+    RevisionId, SourceKey, SourceType,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,10 +19,15 @@ pub struct PreparedSource {
     pub key: SourceKey,
     pub hash: ContentHash,
     pub content: Vec<u8>,
+    pub kind: SourceType,
+    pub head_len: usize,
+    /// Position in the submission before sorting by key.
+    pub index: u8,
 }
 
 /// Atomically retain every original and return its job. A repeated request ID
 /// replays the prior job only when the unordered set of keys and hashes matches.
+/// A source conflict refuses the whole request without writing anything.
 pub trait IngestionStore {
     fn submit(
         &self,
@@ -63,6 +68,9 @@ impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
 #[derive(Clone, Copy, Debug)]
 pub enum StoreFailure {
     Conflict,
+    SessionPrefixMismatch(u8),
+    SessionShorterThanStored(u8),
+    SourceTypeMismatch(u8),
     NotFound,
     Busy,
     Full,
@@ -154,11 +162,21 @@ impl StoreError {
 impl From<StoreError> for DomainError {
     fn from(error: StoreError) -> Self {
         use ErrorCode::{
-            DeadlineExceeded, InvalidRequest, JobNotFound, RequestConflict, StorageFailed,
+            DeadlineExceeded, InvalidRequest, JobNotFound, RequestConflict, SourceConflict,
+            StorageFailed,
         };
         use Retryability::{Permanent, Retryable};
         let (code, cause, retryability) = match error.failure {
             StoreFailure::Conflict => (RequestConflict, "source_set_changed", Permanent),
+            StoreFailure::SessionPrefixMismatch(_) => {
+                (SourceConflict, "session_prefix_mismatch", Permanent)
+            }
+            StoreFailure::SessionShorterThanStored(_) => {
+                (SourceConflict, "session_shorter_than_stored", Permanent)
+            }
+            StoreFailure::SourceTypeMismatch(_) => {
+                (SourceConflict, "source_type_mismatch", Permanent)
+            }
             StoreFailure::NotFound => (JobNotFound, "job_missing", Permanent),
             StoreFailure::Busy => (StorageFailed, "storage_busy", Retryable),
             StoreFailure::Full if error.operation == "extract" => {
@@ -186,6 +204,12 @@ impl From<StoreError> for DomainError {
         };
         let mut mapped = Self::new(code, error.operation, cause, retryability, effect);
         mapped.diagnostic_code = error.diagnostic_code;
+        mapped.source_index = match error.failure {
+            StoreFailure::SessionPrefixMismatch(index)
+            | StoreFailure::SessionShorterThanStored(index)
+            | StoreFailure::SourceTypeMismatch(index) => Some(index),
+            _ => None,
+        };
         mapped
     }
 }

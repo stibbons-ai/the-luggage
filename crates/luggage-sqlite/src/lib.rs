@@ -86,9 +86,20 @@ impl SqliteStore {
             .ok_or_else(|| stage(StoreFailure::NotFound))?;
         let mut statement = db
             .prepare(
-                "SELECT s.key, r.hash, length(o.original),
+                "SELECT s.key, r.hash, length(o.head) + o.start + length(o.original),
                         j.source_id IS r.source_id AND s.id IS NOT NULL AND o.revision_id IS NOT NULL,
-                        r.lexical, r.semantic
+                        CASE s.type WHEN 'session' THEN (
+                            SELECT CASE WHEN max(p.lexical='pending') THEN 'pending'
+                                        WHEN max(p.lexical='failed') THEN 'failed' ELSE 'ready' END
+                            FROM revision_parts p WHERE p.revision_id=r.id
+                        ) ELSE r.lexical END,
+                        CASE s.type WHEN 'session' THEN (
+                            SELECT CASE WHEN max(p.lexical='pending') THEN 'pending'
+                                        WHEN max(p.lexical='failed') THEN 'failed'
+                                        WHEN max(p.semantic='pending') THEN 'pending'
+                                        WHEN max(p.semantic='failed') THEN 'failed' ELSE 'ready' END
+                            FROM revision_parts p WHERE p.revision_id=r.id
+                        ) ELSE r.semantic END
                  FROM job_revisions j
                  LEFT JOIN revisions r ON r.id=j.revision_id
                  LEFT JOIN sources s ON s.id=r.source_id
@@ -192,39 +203,75 @@ impl IngestionStore for SqliteStore {
                     "INSERT INTO sources(key, type) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
                 )
                 .map_err(before_commit)?;
+            let mut lookup = tx
+                .prepare("SELECT id, type FROM sources WHERE key=?1")
+                .map_err(before_commit)?;
             let mut revision = tx
                 .prepare(
                     "INSERT INTO revisions(source_id, hash, recorded_at_unix_ms)
-                 SELECT s.id, ?2, j.accepted_at_unix_ms FROM sources s JOIN jobs j ON j.id=?3
-                 WHERE s.key=?1 ON CONFLICT(source_id, hash) DO NOTHING RETURNING id",
+                 SELECT ?1, ?2, accepted_at_unix_ms FROM jobs WHERE id=?3
+                 ON CONFLICT(source_id, hash) DO NOTHING RETURNING id",
                 )
                 .map_err(before_commit)?;
             let mut original = tx
-                .prepare("INSERT INTO originals(revision_id, original) VALUES (?1, ?2)")
+                .prepare("INSERT INTO originals(revision_id, head, start, original) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(before_commit)?;
-            let mut membership = tx.prepare("INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT ?1, r.source_id, r.id FROM revisions r JOIN sources s ON s.id=r.source_id WHERE s.key=?2 AND r.hash=?3 RETURNING source_id").map_err(before_commit)?;
+            let mut membership = tx
+                .prepare(
+                    "INSERT INTO job_revisions(job_id, source_id, revision_id)
+                SELECT ?1, source_id, id FROM revisions WHERE source_id=?2 AND hash=?3",
+                )
+                .map_err(before_commit)?;
             let mut refresh = tx.prepare(lexical::REFRESH_ACTIVE).map_err(before_commit)?;
             for input in sources {
                 let key = input.key.as_str();
                 let hash = input.hash.as_bytes();
                 source
-                    .execute([key, SourceType::Markdown.as_str()])
+                    .execute([key, input.kind.as_str()])
                     .map_err(before_commit)?;
+                let (source_id, kind) = lookup
+                    .query_row([key], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(before_commit)?;
+                if kind != input.kind.as_str() {
+                    return Err(StoreError::submit(StoreFailure::SourceTypeMismatch(
+                        input.index,
+                    )));
+                }
                 let new_revision: Option<i64> = revision
-                    .query_row(params![key, hash, job_id.as_str()], |row| row.get(0))
+                    .query_row(params![source_id, hash, job_id.as_str()], |row| row.get(0))
                     .optional()
                     .map_err(before_commit)?;
                 if let Some(id) = new_revision {
+                    let head_len = if input.kind == SourceType::Session {
+                        input.head_len
+                    } else {
+                        0
+                    };
+                    let (head, body) = input
+                        .content
+                        .split_at_checked(head_len)
+                        .ok_or_else(|| StoreError::submit(StoreFailure::Constraint))?;
+                    let start = if input.kind == SourceType::Session {
+                        session_prefix(&tx, source_id, id, body, input.index)?
+                    } else {
+                        0
+                    };
                     original
-                        .execute(params![id, input.content])
+                        .execute(params![id, head, start, &body[start..]])
                         .map_err(before_commit)?;
                 }
-                let source_id: i64 = membership
-                    .query_row(params![job_id.as_str(), key, hash], |row| row.get(0))
-                    .optional()
+                if membership
+                    .execute(params![job_id.as_str(), source_id, hash])
                     .map_err(before_commit)?
-                    .ok_or_else(|| StoreError::submit(StoreFailure::Constraint))?;
-                refresh.execute([source_id]).map_err(before_commit)?;
+                    != 1
+                {
+                    return Err(StoreError::submit(StoreFailure::Constraint));
+                }
+                if input.kind == SourceType::Markdown {
+                    refresh.execute([source_id]).map_err(before_commit)?;
+                }
             }
         }
         let result = self.receipt(&tx, job_id.clone(), StoreError::submit)?;
@@ -260,7 +307,9 @@ impl IngestionStore for SqliteStore {
                     "UPDATE revisions
                  SET lexical=CASE WHEN lexical='failed' THEN 'pending' ELSE lexical END,
                      semantic='pending', retries=retries+1
-                 WHERE id IN (SELECT revision_id FROM job_revisions WHERE job_id=?1)
+                 WHERE id IN (SELECT p.id FROM job_revisions j
+                              JOIN revision_parts p ON p.revision_id=j.revision_id
+                              WHERE j.job_id=?1)
                    AND (lexical='failed' OR semantic='failed')
                  RETURNING id, retries",
                 )
@@ -280,8 +329,53 @@ impl IngestionStore for SqliteStore {
             tx.commit()
                 .map_err(|error| failure(error, StoreError::retry_commit))?;
         }
+        reset.sort_unstable_by_key(|attempt| attempt.id.get());
         Ok((receipt, reset))
     }
+}
+
+fn session_prefix(
+    db: &Connection,
+    source: i64,
+    revision: i64,
+    body: &[u8],
+    index: u8,
+) -> Result<usize, StoreError> {
+    let sql_error = |error| failure(error, StoreError::submit);
+    let mut statement = db
+        .prepare(
+            "SELECT o.start, o.original FROM revisions r
+         LEFT JOIN originals o ON o.revision_id=r.id
+         WHERE r.source_id=?1 AND r.id<?2 ORDER BY r.id",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement
+        .query(params![source, revision])
+        .map_err(sql_error)?;
+    let mut offset = 0;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let corrupt = |_| StoreError::submit(StoreFailure::Corrupt);
+        let start = row.get::<_, usize>(0).map_err(corrupt)?;
+        if start != offset {
+            return Err(StoreError::submit(StoreFailure::Corrupt));
+        }
+        let stored = row
+            .get_ref(1)
+            .map_err(corrupt)?
+            .as_blob()
+            .map_err(|_| StoreError::submit(StoreFailure::Corrupt))?;
+        let remaining = &body[offset..];
+        if !remaining.starts_with(stored) {
+            let cause = if stored.starts_with(remaining) {
+                StoreFailure::SessionShorterThanStored(index)
+            } else {
+                StoreFailure::SessionPrefixMismatch(index)
+            };
+            return Err(StoreError::submit(cause));
+        }
+        offset += stored.len();
+    }
+    Ok(offset)
 }
 
 fn failure(error: rusqlite::Error, stage: fn(StoreFailure) -> StoreError) -> StoreError {
@@ -382,6 +476,9 @@ mod tests {
                     key: SourceKey::new("note".into()).unwrap(),
                     hash: ContentHash::new([0; 32]),
                     content: vec![],
+                    kind: SourceType::Markdown,
+                    head_len: 0,
+                    index: 0,
                 }],
             )
             .unwrap();
@@ -413,6 +510,9 @@ mod tests {
             key: SourceKey::new("source".into()).unwrap(),
             hash: ContentHash::new([2; 32]),
             content: vec![],
+            kind: SourceType::Markdown,
+            head_len: 0,
+            index: 0,
         };
         thread::scope(|scope| {
             let held_search = store.search.lock().unwrap();

@@ -921,8 +921,9 @@ fn refuses_truncated_vault_with_partial_wal_without_rewriting() {
     let app = ingestion(open(&path));
     submit(&app, "committed", &[("a", &[42; 32 * 1024])]).unwrap();
     drop(app);
+    // Write a WAL frame without letting the schema check mask the truncated database.
     leave_pending_wal(&path)
-        .execute_batch("PRAGMA user_version=6")
+        .execute_batch("PRAGMA user_version=7")
         .unwrap();
     let pending = fs::read(&wal).unwrap();
     assert!(!pending.is_empty());
@@ -997,8 +998,12 @@ fn all_opens_succeed_during_commits_and_checkpoints() {
 #[test]
 fn refuses_incompatible_changes_in_wal_without_changing_main_or_wal() {
     for (change, cause) in [
+        ("PRAGMA user_version=1", "unsupported_vault_schema"),
         ("PRAGMA user_version=2", "unsupported_vault_schema"),
+        ("PRAGMA user_version=3", "unsupported_vault_schema"),
+        ("PRAGMA user_version=4", "unsupported_vault_schema"),
         ("PRAGMA user_version=5", "unsupported_vault_schema"),
+        ("PRAGMA user_version=6", "unsupported_vault_schema"),
         ("PRAGMA user_version=999", "unsupported_vault_schema"),
         ("UPDATE vault SET name='other'", "vault_identity_mismatch"),
         ("PRAGMA application_id=42", "foreign_vault"),

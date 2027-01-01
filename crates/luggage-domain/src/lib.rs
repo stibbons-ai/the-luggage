@@ -70,6 +70,7 @@ named_enum!(JobState {
 named_enum!(ErrorCode {
     InvalidRequest = "invalid_request",
     RequestConflict = "request_conflict",
+    SourceConflict = "source_conflict",
     JobNotFound = "job_not_found",
     StorageFailed = "storage_failed",
     Overloaded = "overloaded",
@@ -104,6 +105,7 @@ pub struct DomainError {
     pub effect: EffectStatus,
     pub request_id: Option<RequestId>,
     pub job_id: Option<JobId>,
+    pub source_index: Option<u8>,
     /// Private vault-local attribution; never serialize in a public reply.
     pub revision_id: Option<RevisionId>,
     /// Private adapter diagnostic; never serialize in a public reply.
@@ -126,6 +128,7 @@ impl DomainError {
             effect,
             request_id: None,
             job_id: None,
+            source_index: None,
             revision_id: None,
             diagnostic_code: None,
         }

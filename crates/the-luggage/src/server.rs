@@ -15,9 +15,12 @@ use axum::{
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use luggage_application::{
-    ExtractionStore, IngestionStore, SearchStore, SemanticPeers, SemanticStore,
+    ExtractionStore, IngestionStore, MemoryExtractor, SearchStore, SemanticPeers, SemanticStore,
 };
-use luggage_domain::{DomainError, EffectStatus, ErrorCode, JobId, RequestId, Retryability};
+use luggage_domain::{
+    DomainError, EffectStatus, ErrorCode, JobId, Memory, RequestId, Retryability, SourceKey,
+    SourceType,
+};
 use luggage_sqlite::SqliteStore;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -136,6 +139,17 @@ fn install_panic_hook() {
     }));
 }
 
+struct Extractor;
+
+impl MemoryExtractor for Extractor {
+    fn extract<'a>(&self, original: &'a str, kind: SourceType, key: &SourceKey) -> Vec<Memory<'a>> {
+        match kind {
+            SourceType::Markdown => luggage_markdown::Markdown.extract(original, kind, key),
+            SourceType::Session => luggage_session::Session.extract(original, kind, key),
+        }
+    }
+}
+
 fn startup(cause: &'static str) -> DomainError {
     wire::failure(ErrorCode::Internal, "serve", cause)
 }
@@ -163,7 +177,7 @@ async fn run<
     let launch = luggage_durare::Workflows::launch(
         vault,
         store.clone(),
-        luggage_markdown::Markdown,
+        Extractor,
         peers,
         abandoned.clone(),
         |error| wire::log_failure(Uuid::new_v4(), error),
@@ -1018,7 +1032,7 @@ mod tests {
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
             INSERT INTO sources(key, type) SELECT printf('%01000d', i), 'markdown' FROM n;
             INSERT INTO revisions(source_id, hash, recorded_at_unix_ms) SELECT id, zeroblob(32), 0 FROM sources;
-            INSERT INTO originals(revision_id, original) SELECT id, x'' FROM revisions;
+            INSERT INTO originals(revision_id, head, start, original) SELECT id, x'', 0, x'' FROM revisions;
             INSERT INTO job_revisions(job_id, source_id, revision_id) SELECT 'large', source_id, id FROM revisions;
         ").unwrap();
 

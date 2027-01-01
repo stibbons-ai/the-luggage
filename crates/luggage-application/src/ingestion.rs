@@ -1,6 +1,6 @@
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, JobId, LexicalState, RequestId,
-    Retryability, SourceKey,
+    Retryability, SourceKey, SourceType,
 };
 use sha2::{Digest, Sha256};
 
@@ -8,11 +8,48 @@ use crate::{IngestionStore, PreparedSource, RevisionAttempt};
 
 pub const MAX_JOB_SOURCES: usize = 16;
 
+pub enum SourceInput {
+    Markdown(SourceKey, String),
+    Session(String),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RecognizedSession {
+    pub key: SourceKey,
+    pub head_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionRecognitionError {
+    IncompleteRecord,
+    UnsupportedFormat,
+}
+
+impl From<SessionRecognitionError> for DomainError {
+    fn from(error: SessionRecognitionError) -> Self {
+        let cause = match error {
+            SessionRecognitionError::IncompleteRecord => "incomplete_session_record",
+            SessionRecognitionError::UnsupportedFormat => "unsupported_session_format",
+        };
+        Self::new(
+            ErrorCode::InvalidRequest,
+            "ingest",
+            cause,
+            Retryability::Permanent,
+            EffectStatus::NotApplied,
+        )
+    }
+}
+
+pub trait SessionRecognizer {
+    fn recognize(&self, original: &str) -> Result<RecognizedSession, SessionRecognitionError>;
+}
+
 /// Schedule durable work without blocking after acceptance or a retry reset.
 pub trait WorkflowStart {
     fn start_job(&self, job: &JobId);
-    /// Start only this revision attempt; `job` is for diagnostic attribution.
-    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt);
+    /// Start these revision attempts in order; `job` is for diagnostic attribution.
+    fn start_retries(&self, job: &JobId, attempts: Vec<RevisionAttempt>);
 }
 
 impl<W: WorkflowStart + ?Sized> WorkflowStart for Box<W> {
@@ -20,8 +57,8 @@ impl<W: WorkflowStart + ?Sized> WorkflowStart for Box<W> {
         (**self).start_job(job);
     }
 
-    fn start_retry(&self, job: &JobId, attempt: RevisionAttempt) {
-        (**self).start_retry(job, attempt);
+    fn start_retries(&self, job: &JobId, attempts: Vec<RevisionAttempt>) {
+        (**self).start_retries(job, attempts);
     }
 }
 
@@ -38,20 +75,49 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
     pub fn submit(
         &self,
         request_id: RequestId,
-        mut sources: Vec<(SourceKey, Vec<u8>)>,
+        sources: Vec<(SourceKey, Vec<u8>)>,
     ) -> Result<AcceptedJob, DomainError> {
-        let invalid = if sources.len() > MAX_JOB_SOURCES {
-            Some("too_many_sources")
-        } else if sources.is_empty() {
-            Some("empty_sources")
-        } else {
-            sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.accept(
+            request_id,
             sources
-                .windows(2)
-                .any(|pair| pair[0].0 == pair[1].0)
-                .then_some("duplicate_source")
-        };
-        if let Some(cause) = invalid {
+                .into_iter()
+                .map(|(key, content)| Ok((key, content, SourceType::Markdown, 0))),
+        )
+    }
+
+    pub fn submit_sources(
+        &self,
+        request_id: RequestId,
+        sources: Vec<SourceInput>,
+        sessions: &impl SessionRecognizer,
+    ) -> Result<AcceptedJob, DomainError> {
+        self.accept(
+            request_id,
+            sources.into_iter().map(|source| match source {
+                SourceInput::Markdown(key, text) => {
+                    Ok((key, text.into_bytes(), SourceType::Markdown, 0))
+                }
+                SourceInput::Session(text) => {
+                    let info = sessions.recognize(&text)?;
+                    Ok((
+                        info.key,
+                        text.into_bytes(),
+                        SourceType::Session,
+                        info.head_len,
+                    ))
+                }
+            }),
+        )
+    }
+
+    fn accept(
+        &self,
+        request_id: RequestId,
+        sources: impl ExactSizeIterator<
+            Item = Result<(SourceKey, Vec<u8>, SourceType, usize), SessionRecognitionError>,
+        >,
+    ) -> Result<AcceptedJob, DomainError> {
+        let invalid = |cause| {
             let mut error = DomainError::new(
                 ErrorCode::InvalidRequest,
                 "ingest",
@@ -59,17 +125,37 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
                 Retryability::Permanent,
                 EffectStatus::NotApplied,
             );
-            error.request_id = Some(request_id);
-            return Err(error);
+            error.request_id = Some(request_id.clone());
+            error
+        };
+        if sources.len() > MAX_JOB_SOURCES {
+            return Err(invalid("too_many_sources"));
         }
-        let prepared = sources
-            .into_iter()
-            .map(|(key, content)| PreparedSource {
+        if sources.len() == 0 {
+            return Err(invalid("empty_sources"));
+        }
+        let mut prepared = Vec::with_capacity(sources.len());
+        for (index, source) in sources.enumerate() {
+            let index = u8::try_from(index).expect("submission source count is bounded");
+            let (key, content, kind, head_len) = source.map_err(|error| {
+                let mut error = DomainError::from(error);
+                error.request_id = Some(request_id.clone());
+                error.source_index = Some(index);
+                error
+            })?;
+            prepared.push(PreparedSource {
                 key,
                 hash: ContentHash::new(Sha256::digest(&content).into()),
                 content,
-            })
-            .collect::<Vec<_>>();
+                kind,
+                head_len,
+                index,
+            });
+        }
+        prepared.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        if prepared.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(invalid("duplicate_source"));
+        }
         let job_id = JobId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is visible ASCII");
         let accepted = self
             .store
@@ -91,8 +177,8 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
             error.job_id = Some(job_id);
             error
         })?;
-        for retry in reset {
-            self.workflows.start_retry(&receipt.job_id, retry);
+        if !reset.is_empty() {
+            self.workflows.start_retries(&receipt.job_id, reset);
         }
         Ok(receipt)
     }

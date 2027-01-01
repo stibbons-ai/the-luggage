@@ -10,6 +10,8 @@ mod resilience;
 mod search_cases;
 #[path = "server/semantic.rs"]
 mod semantic;
+#[path = "server/session.rs"]
+mod session;
 mod support;
 
 #[test]
@@ -537,6 +539,9 @@ fn unknown_tool_arguments_are_refused_without_writes() {
         ("luggage_ingest", json!({
             "request_id": "extra-in-source", "sources": [{"key":"note","content":"original","extra": true}],
         })),
+        ("luggage_ingest", json!({
+            "request_id": "unknown-source-type", "sources": [{"type":"sesion","key":"note","content":"original"}],
+        })),
         ("luggage_job", json!({"job_id": "missing", "extra": true})),
     ].map(|(tool, args)| {
         let reply = server.tool(tool, args);
@@ -582,8 +587,12 @@ fn tools_list_exposes_all_input_schemas() {
             "properties":{
                 "request_id":{"type":"string"},
                 "sources":{"type":"array","minItems":1,"maxItems":16,"items":{
-                    "type":"object","required":["key","content"],"additionalProperties":false,
-                    "properties":{"key":{"type":"string"},"content":{"type":"string"}}
+                    "type":"object","required":["content"],"additionalProperties":false,
+                    "properties":{"type":{"type":"string","enum":["markdown","session"],"default":"markdown"},
+                                  "key":{"type":"string"},"content":{"type":"string"}},
+                    "if":{"required":["type"],"properties":{"type":{"const":"session"}}},
+                    "then":{"not":{"required":["key"]}},
+                    "else":{"required":["key"]}
                 }}
             }
         })

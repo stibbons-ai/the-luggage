@@ -1,17 +1,28 @@
-use luggage_application::{ExtractionStore, RevisionAttempt, StoreError, StoreFailure};
-use luggage_domain::{JobId, LexicalState, Memory, RevisionId, SemanticState};
+use luggage_application::{
+    ExtractionStore, OriginalPart, RevisionAttempt, StoreError, StoreFailure,
+};
+use luggage_domain::{
+    JobId, LexicalState, Memory, RevisionId, SemanticState, SourceKey, SourceType,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{SqliteStore, failure};
 
 mod first_match;
 
-pub(super) const REFRESH_ACTIVE: &str = "UPDATE sources SET active_revision_id = (
-    SELECT r.id FROM job_revisions jr
-    JOIN revisions r ON r.id=jr.revision_id AND r.source_id=jr.source_id
-    JOIN jobs j ON j.id=jr.job_id
-    WHERE jr.source_id=?1 AND r.lexical='ready' ORDER BY j.sequence DESC LIMIT 1
-) WHERE id=?1";
+pub(super) const REFRESH_ACTIVE: &str = "UPDATE sources SET active_revision_id = CASE type
+    WHEN 'session' THEN (
+        SELECT max(r.id) FROM revisions r WHERE r.source_id=?1 AND r.id<=coalesce((
+            SELECT min(id)-1 FROM revisions WHERE source_id=?1 AND lexical<>'ready'
+        ), 9223372036854775807)
+    )
+    ELSE (
+        SELECT r.id FROM job_revisions jr
+        JOIN revisions r ON r.id=jr.revision_id AND r.source_id=jr.source_id
+        JOIN jobs j ON j.id=jr.job_id
+        WHERE jr.source_id=?1 AND r.lexical='ready' ORDER BY j.sequence DESC LIMIT 1
+    )
+END WHERE id=?1";
 
 fn extraction_error(error: rusqlite::Error) -> StoreError {
     failure(error, StoreError::extract)
@@ -165,26 +176,46 @@ impl ExtractionStore for SqliteStore {
         u64::try_from(retries).map_err(|_| corrupt_extraction())
     }
 
-    fn pending_original(&self, attempt: RevisionAttempt) -> Result<Option<Vec<u8>>, StoreError> {
+    fn pending_original(
+        &self,
+        attempt: RevisionAttempt,
+    ) -> Result<Option<OriginalPart>, StoreError> {
         let db = self
             .extraction
             .lock()
             .map_err(|_| StoreError::extract(StoreFailure::Other))?;
         db.query_row(
-            "SELECT lexical, retries=?2, CASE WHEN lexical='pending' AND retries=?2 THEN o.original END
-            FROM revisions r JOIN originals o ON o.revision_id=r.id WHERE r.id=?1",
+            "SELECT r.lexical, r.retries=?2,
+                   CASE WHEN r.lexical='pending' AND r.retries=?2 THEN o.original END,
+                   s.type, s.key
+            FROM revisions r JOIN originals o ON o.revision_id=r.id
+            JOIN sources s ON s.id=r.source_id WHERE r.id=?1",
             params![attempt.id.get(), attempt.retries],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(extraction_error)?
-        .and_then(
-            |(state, same_attempt, bytes)| match (LexicalState::parse(&state)?, same_attempt, bytes) {
-                (LexicalState::Pending, true, Some(bytes)) => Some(Some(bytes)),
-                (LexicalState::Ready | LexicalState::Failed, _, None) | (_, false, None) => Some(None),
+        .and_then(|(state, same_attempt, bytes, kind, key)| {
+            match (LexicalState::parse(&state)?, same_attempt, bytes) {
+                (LexicalState::Pending, true, Some(body)) => Some(Some(OriginalPart {
+                    key: SourceKey::new(key)?,
+                    kind: SourceType::parse(&kind)?,
+                    body,
+                })),
+                (LexicalState::Ready | LexicalState::Failed, _, None) | (_, false, None) => {
+                    Some(None)
+                }
                 _ => None,
-            },
-        )
+            }
+        })
         .ok_or_else(corrupt_extraction)
     }
 
@@ -238,7 +269,7 @@ impl SqliteStore {
                     revision.get(),
                     position,
                     memory.heading,
-                    memory.text
+                    memory.text.as_ref()
                 ])
                 .map_err(extraction_error)?;
             }

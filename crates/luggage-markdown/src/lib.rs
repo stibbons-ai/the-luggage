@@ -1,17 +1,20 @@
 use luggage_application::MemoryExtractor;
-use luggage_domain::Memory;
+use luggage_domain::{Memory, SourceKey, SourceType};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 pub struct Markdown;
 
 impl MemoryExtractor for Markdown {
-    fn extract<'a>(&self, original: &'a str) -> Vec<Memory<'a>> {
+    fn extract<'a>(&self, original: &'a str, _: SourceType, _: &SourceKey) -> Vec<Memory<'a>> {
         let mut sections = Vec::new();
         let (mut depth, mut start, mut heading) = (0, 0, None::<String>);
         let mut in_heading = false;
         let mut push = |text: &'a str, heading| {
             if !text.trim().is_empty() {
-                sections.push(Memory { text, heading });
+                sections.push(Memory {
+                    text: text.into(),
+                    heading,
+                });
             }
         };
         let markdown = original.strip_prefix('\u{feff}').unwrap_or(original);

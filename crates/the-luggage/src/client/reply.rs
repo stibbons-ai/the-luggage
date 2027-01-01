@@ -82,6 +82,8 @@ struct FailureBody {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_index: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -240,7 +242,7 @@ fn search(
                 .heading
                 .as_ref()
                 .is_some_and(|heading| heading.len() > SearchHit::MAX_HEADING_BYTES)
-            || !keys.insert((&hit.source.key, hit.position))
+            || !keys.insert((&hit.source.key, &hit.source.sha256, hit.position))
         {
             return None;
         }
@@ -287,6 +289,33 @@ fn identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_distinguishes_session_parts_at_the_same_position() {
+        let hit = json!({
+            "source":{"key":"omp:notes","sha256":"ab".repeat(32),"type":"session"},
+            "heading":null,"position":0,"recorded_at_unix_ms":34,"excerpt":"passage",
+            "match_methods":["lexical"]
+        });
+        let decode_hits = |other: Value| {
+            let frame = json!({"jsonrpc":"2.0","id":1,"result":{
+                "isError":false,"structuredContent":{
+                    "schema_version":1,"vault":"work","mode":"lexical",
+                    "degraded":null,"hits":[hit,other],"omitted_hits":0
+                }
+            }});
+            decode(
+                frame.to_string().as_bytes(),
+                true,
+                Expected::Search(SearchMode::Lexical, SearchLimit::default()),
+                "secret",
+            )
+        };
+        let mut next = hit.clone();
+        next["source"]["sha256"] = json!("cd".repeat(32));
+        assert!(decode_hits(next).unwrap().0);
+        assert!(decode_hits(hit.clone()).is_none());
+    }
 
     #[test]
     fn search_tokens_matching_protocol_constants_are_not_echoes() {

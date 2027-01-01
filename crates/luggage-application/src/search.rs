@@ -14,6 +14,7 @@ use crate::{
 
 pub const SEARCH_CANDIDATES: usize = 50;
 
+/// Search scope includes the active revision and, for a session, all its earlier parts.
 pub trait SearchStore {
     fn vault_name(&self) -> &VaultName;
 
@@ -25,7 +26,7 @@ pub trait SearchStore {
         deadline: Instant,
     ) -> Result<Vec<MemoryId>, StoreError>;
 
-    /// Distinct hashes of eligible active revisions, regardless of semantic readiness.
+    /// Distinct hashes of eligible revisions in search scope, regardless of semantic readiness.
     fn semantic_scope(
         &self,
         filters: &SearchFilters,
