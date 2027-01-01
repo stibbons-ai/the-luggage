@@ -78,11 +78,7 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
 
     fs::write(root.join("changed.md"), "later synthetic note").unwrap();
     fs::write(root.join("new.markdown"), "new synthetic note").unwrap();
-    fs::write(
-        root.join("private-unsupported.jsonl"),
-        "{\"type\":\"unknown\"}\n",
-    )
-    .unwrap();
+    fs::write(root.join("private-unsupported.jsonl"), "{\"x\":1}\n{\"x\":2}").unwrap();
     fs::write(root.join("private-incomplete.jsonl"), SESSION.trim_end()).unwrap();
     fs::write(root.join("noise.txt"), "not a source").unwrap();
     let before = contents(&db);

@@ -312,7 +312,7 @@ fn text<'a>(content: Option<&'a RawValue>, extract: bool) -> Option<Option<Cow<'
     Some(combined.filter(|value| !value.trim().is_empty()))
 }
 
-fn recognize(original: &str) -> Option<RecognizedSession> {
+fn recognize(original: &str, require_message: bool) -> Option<RecognizedSession> {
     let records = || original.split_terminator('\n').map(object::<Record<'_>>);
     let mut iter = records();
     let first = iter.next()??;
@@ -327,6 +327,7 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
             return None;
         }
         let key = SourceKey::new(format!("omp:{}", id(header.id)?))?;
+        let mut has_message = false;
         for record in iter {
             let record = record?;
             if record.kind == "session" {
@@ -334,9 +335,10 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
             }
             if let Some(message) = message(&record, Format::Omp)? {
                 text(message.content, false)?;
+                has_message = true;
             }
         }
-        return Some(RecognizedSession { key, head_len });
+        return (!require_message || has_message).then_some(RecognizedSession { key, head_len });
     }
 
     let mut session = None;
@@ -382,9 +384,18 @@ fn recognize(original: &str) -> Option<RecognizedSession> {
 impl SessionRecognizer for Session {
     fn recognize(&self, original: &str) -> Result<RecognizedSession, SessionRecognitionError> {
         if !original.is_empty() && !original.ends_with('\n') {
-            return Err(SessionRecognitionError::IncompleteRecord);
+            // A header alone does not establish that an unfinished file is a session.
+            let recognized = recognize(original, true).is_some()
+                || original
+                    .rfind('\n')
+                    .is_some_and(|end| recognize(&original[..=end], true).is_some());
+            return Err(if recognized {
+                SessionRecognitionError::IncompleteRecord
+            } else {
+                SessionRecognitionError::UnsupportedFormat
+            });
         }
-        recognize(original).ok_or(SessionRecognitionError::UnsupportedFormat)
+        recognize(original, false).ok_or(SessionRecognitionError::UnsupportedFormat)
     }
 }
 
