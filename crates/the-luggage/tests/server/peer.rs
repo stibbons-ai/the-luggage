@@ -183,6 +183,109 @@ fn path_receipt(request: &Value) -> Value {
 }
 
 #[test]
+fn ingest_observation_retries_overload() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let mut receipt = Value::Null;
+    let (address, _calls) = ingest_peer(4, move |index, request| match index {
+        0 => path_preview(Value::Null),
+        1 => {
+            receipt = path_receipt(request);
+            ingest_reply(&receipt)
+        }
+        2 => (
+            503,
+            json!({"schema_version":1,"error":{
+                "code":"overloaded","operation":"http","cause":"body_pool_full",
+                "retryability":"retryable","effect":"not_applied"
+            }}),
+        ),
+        _ => {
+            receipt["state"] = json!("succeeded");
+            receipt["lexical"] = json!("ready");
+            receipt["semantic"] = json!("ready");
+            receipt["sources"][0]["lexical"] = json!("ready");
+            receipt["sources"][0]["semantic"] = json!("ready");
+            ingest_reply(&receipt)
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &[]), 0);
+    assert_eq!(reply["state"], "succeeded", "{reply}");
+}
+
+#[test]
+fn ingest_readable_output_reports_dry_run_counts() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(root.join(name), "synthetic").unwrap();
+    }
+    let (address, _calls) = ingest_peer(4, |index, _| {
+        let changes = [None, Some("new"), Some("new"), Some("modified")];
+        path_preview(json!(changes[index]))
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&root)
+            .args(["--dry-run", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Dry run: 2 new, 1 modified, 0 unchanged"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn ingest_readable_output_reports_state_and_escapes_job_path() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("line\nbreak.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, _calls) = ingest_peer(2, |index, request| match index {
+        0 => path_preview(Value::Null),
+        _ => ingest_reply(&path_receipt(request)),
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(note.canonicalize().unwrap())
+            .args(["--no-wait", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let path = format!(
+        "  {}/line\\nbreak.md",
+        fixture.path().canonicalize().unwrap().display()
+    );
+    assert!(
+        stdout.lines().any(|line| line == "Ingestion: accepted"),
+        "{stdout}"
+    );
+    assert!(stdout.lines().any(|line| line == path), "{stdout}");
+}
+
+#[test]
 fn ingest_observation_keeps_last_valid_receipt_on_immutable_field_changes() {
     use crate::paths::{cli, client_config, result};
 
