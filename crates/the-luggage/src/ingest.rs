@@ -67,7 +67,8 @@ fn target(path: &Path) -> Result<(PathBuf, bool), DomainError> {
     let path = normalized.as_path();
     let missing = |_| invalid("path_unresolvable");
     let metadata = path.symlink_metadata().map_err(missing)?;
-    if metadata.is_symlink() {
+    let directory = metadata.is_dir() || (metadata.is_symlink() && path.is_dir());
+    if metadata.is_symlink() && !directory {
         // Canonicalize the container, not the link we must exclude.
         let parent = path
             .parent()
@@ -81,7 +82,7 @@ fn target(path: &Path) -> Result<(PathBuf, bool), DomainError> {
             false,
         ));
     }
-    Ok((path.canonicalize().map_err(missing)?, metadata.is_dir()))
+    Ok((path.canonicalize().map_err(missing)?, directory))
 }
 
 async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Value), DomainError> {

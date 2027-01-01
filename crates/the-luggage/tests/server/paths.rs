@@ -352,13 +352,17 @@ fn git_selection_failures_stop_before_submission() {
 }
 
 #[test]
-fn directly_named_directory_link_is_excluded_with_or_without_trailing_components() {
+fn directly_named_directory_link_is_ingested_only_if_approved() {
+    use std::os::unix::fs::symlink;
+
     let fixture = Fixture::new();
     let directory = fixture.path().join("directory");
+    let link = fixture.path().join("link");
+    let note = directory.join("note.md");
     fs::create_dir(&directory).unwrap();
-    fs::write(directory.join("note.md"), "not selected through a link").unwrap();
-    std::os::unix::fs::symlink(&directory, fixture.path().join("link")).unwrap();
-    enable(&fixture, fixture.path());
+    fs::write(&note, "selected through a link").unwrap();
+    symlink(&directory, &link).unwrap();
+    enable(&fixture, &link);
     let server = fixture.start();
     let config = client_config(&fixture, server.address, "local-token");
     for name in ["link", "link/", "link/."] {
@@ -369,12 +373,48 @@ fn directly_named_directory_link_is_excluded_with_or_without_trailing_components
                 &fixture.path().join(name),
                 &["--no-wait"],
             ),
-            1,
+            3,
         );
         assert_eq!(reply["discovered"], 1);
+        assert_eq!(reply["excluded"], 0);
+        assert_eq!(reply["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            reply["jobs"][0]["path"],
+            json!(note.canonicalize().unwrap())
+        );
+    }
+
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("outside.md"), "not approved").unwrap();
+    symlink(&outside, directory.join("outside")).unwrap();
+    let reply = result(
+        &mut cli(
+            &fixture,
+            &config,
+            &directory.join("outside"),
+            &["--no-wait"],
+        ),
+        1,
+    );
+    assert_eq!(reply["error"]["cause"], "path_outside_approved_roots");
+
+    symlink(&note, directory.join("file-link.md")).unwrap();
+    symlink("missing.md", directory.join("dangling.md")).unwrap();
+    for name in ["file-link.md", "dangling.md"] {
+        let reply = result(
+            &mut cli(&fixture, &config, &directory.join(name), &["--no-wait"]),
+            1,
+        );
         assert_eq!(reply["excluded"], 1);
         assert_eq!(reply["jobs"], json!([]));
     }
+    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        3
+    );
 }
 
 fn upstream(address: std::net::SocketAddr, token: &str, call: &Value) -> String {
