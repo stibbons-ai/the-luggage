@@ -186,8 +186,7 @@ fn git_command(root: &Path, scope: &Path, ignored: bool) -> Command {
 
 async fn git_output(mut command: Command, limit: Duration) -> Result<Output, DomainError> {
     timeout(limit, async move {
-        // A late spawn result is dropped with the join handle; kill_on_drop
-        // still applies to that child.
+        // kill_on_drop covers a launched child, not a launch still pending at CLI exit.
         let child = spawn_blocking(move || command.spawn())
             .await
             .map_err(|_| invalid("git_unavailable"))?
