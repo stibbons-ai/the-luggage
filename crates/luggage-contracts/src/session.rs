@@ -53,6 +53,17 @@ pub fn preview_contract(store: &impl IngestionStore) {
     submit("three", markdown(1)).unwrap();
     assert_eq!(preview("unused", &markdown(1)).unwrap(), Unchanged);
 
+    let cross_type = || prepare("omp:cross-type", 7, b"line\n", SourceType::Session);
+    let original = submit(
+        "cross-type",
+        prepare("omp:cross-type", 7, b"line\n", SourceType::Markdown),
+    )
+    .unwrap();
+    assert_eq!(submit("cross-type", cross_type()).unwrap(), original);
+    assert_eq!(preview("cross-type", &cross_type()).unwrap(), Unchanged);
+    let refused = DomainError::from(preview("unused", &cross_type()).unwrap_err());
+    assert_eq!(refused.cause, "source_type_mismatch");
+
     submit("session", session(3, b"line\n")).unwrap();
     let extension = || session(4, b"line\nmore\n");
     assert_eq!(preview("unused", &extension()).unwrap(), Modified);

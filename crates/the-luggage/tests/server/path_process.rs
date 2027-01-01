@@ -155,7 +155,7 @@ fn cli_dry_run_and_successful_replay_do_not_confuse_acceptance_with_success() {
 }
 
 #[test]
-fn preview_refuses_conflicting_request_id_without_writing() {
+fn preview_matches_replayed_and_conflicting_submissions_without_writing() {
     let (fixture, embeddings, index) = local_pair();
     let (_ollama, _) = ollama(embeddings, None);
     let _qdrant = qdrant(index, Arc::new(Points::default()));
@@ -164,6 +164,8 @@ fn preview_refuses_conflicting_request_id_without_writing() {
     let other = fixture.path().join("private-other.md");
     fs::write(&note, "original").unwrap();
     fs::write(&other, "original").unwrap();
+    let session = fixture.path().join("private-replay.jsonl");
+    fs::write(&session, SESSION).unwrap();
     let server = fixture.start();
     let request = |path: &Path, dry| {
         local_tool(
@@ -173,8 +175,25 @@ fn preview_refuses_conflicting_request_id_without_writing() {
     };
     let accepted = request(&note, false);
     succeeded(&server, accepted["job_id"].as_str().unwrap());
+    let original = local_tool(
+        &server,
+        json!({"request_id":"cross-type","sources":[{"key":"omp:local-example","content":SESSION}]}),
+    );
+    let original_id = original["job_id"].as_str().unwrap();
+    succeeded(&server, original_id);
+    let session_call = |id, dry| {
+        local_tool(
+            &server,
+            json!({"request_id":id,"path":session,"dry_run":dry}),
+        )
+    };
     let db = Connection::open(&fixture.vault).unwrap();
     let before = contents(&db);
+    assert_eq!(session_call("cross-type", false)["job_id"], original_id);
+    assert_eq!(session_call("cross-type", true)["change"], "unchanged");
+    let wrong_type = session_call("fresh", true);
+    assert_eq!(wrong_type["error"]["cause"], "source_type_mismatch");
+    assert_eq!(wrong_type["error"]["effect"], "not_applied");
     assert_eq!(request(&note, true)["change"], "unchanged");
     let changed_key = request(&other, true);
     fs::write(&note, "changed").unwrap();
@@ -188,7 +207,11 @@ fn preview_refuses_conflicting_request_id_without_writing() {
     assert_eq!(contents(&db), before);
     crate::support::assert_attributed(
         &server.stop_and_logs(),
-        &[changed_key["error"].clone(), changed_hash["error"].clone()],
+        &[
+            wrong_type["error"].clone(),
+            changed_key["error"].clone(),
+            changed_hash["error"].clone(),
+        ],
     );
 }
 

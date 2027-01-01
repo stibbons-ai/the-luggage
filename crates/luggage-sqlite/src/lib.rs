@@ -290,7 +290,7 @@ impl IngestionStore for SqliteStore {
             .lock()
             .map_err(|_| StoreError::submit(StoreFailure::Other))?;
         let tx = db.transaction().map_err(sql_error)?;
-        self.replay(&tx, request_id, std::slice::from_ref(source))?;
+        let replayed = self.replay(&tx, request_id, std::slice::from_ref(source))?;
         let stored: Option<(i64, String)> = tx
             .query_row(
                 "SELECT id, type FROM sources WHERE key=?1",
@@ -302,7 +302,9 @@ impl IngestionStore for SqliteStore {
         let Some((id, kind)) = stored else {
             return Ok(SourceChange::New);
         };
-        check_source_type(&kind, source)?;
+        if replayed.is_none() {
+            check_source_type(&kind, source)?;
+        }
         let hash = source.hash.as_bytes();
         let same = match source.kind {
             SourceType::Markdown => tx
