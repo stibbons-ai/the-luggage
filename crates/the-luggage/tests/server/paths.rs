@@ -511,6 +511,78 @@ fn sparse_guard_recognizes_lowercase_skip_worktree_tag() {
 }
 
 #[test]
+fn every_git_call_disables_lazy_fetching() {
+    use std::{env, os::unix::fs::PermissionsExt};
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("checkout");
+    fs::create_dir(&root).unwrap();
+    git(&fixture, &root, &["init".as_ref()]);
+    fs::write(root.join("note.md"), "eligible").unwrap();
+
+    let real_git = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .expect("Git on the test PATH")
+        .canonicalize()
+        .unwrap();
+    let bin = fixture.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let recording_git = bin.join("git");
+    fs::write(
+        &recording_git,
+        r#"#!/bin/sh
+{
+    printf '%s\t' "${GIT_NO_LAZY_FETCH-unset}" "$@"
+    printf '\n'
+} >> "$TRACE_GIT_CALLS"
+exec "$REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&recording_git, fs::Permissions::from_mode(0o700)).unwrap();
+
+    enable(&fixture, &root);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let log = fixture.path().join("git-calls");
+    for (flag, code) in [("--dry-run", 0), ("--no-wait", 3)] {
+        fs::write(&log, "").unwrap();
+        result(
+            cli(&fixture, &config, &root, &[flag])
+                .env("PATH", &bin)
+                .env("REAL_GIT", &real_git)
+                .env("TRACE_GIT_CALLS", &log)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_NO_LAZY_FETCH", "0"),
+            code,
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        let observed: Vec<_> = calls
+            .lines()
+            .map(|line| {
+                let (value, args) = line.split_once('\t').unwrap();
+                let kind = match args.split_once("\tls-files\t") {
+                    Some((_, args)) if args.split('\t').any(|arg| arg == "-v") => "index",
+                    Some((_, args)) if args.split('\t').any(|arg| arg == "--ignored") => "ignored",
+                    Some((_, args)) if args.split('\t').any(|arg| arg == "--others") => "selection",
+                    _ => "unexpected",
+                };
+                (kind, value)
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [("index", "1"), ("selection", "1"), ("ignored", "1")],
+            "{flag}: {calls}"
+        );
+    }
+}
+
+#[test]
 fn git_selection_failures_stop_before_submission() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
