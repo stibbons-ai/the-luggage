@@ -1,9 +1,16 @@
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EffectStatus, ErrorCode, Retryability,
 };
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+pub fn supplied<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 pub fn receipt(job: &AcceptedJob) -> Value {
     let sources = job.sources.iter().map(|source| json!({

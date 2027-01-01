@@ -1,7 +1,9 @@
 mod client;
 mod config;
+mod ingest;
 mod search_wire;
 mod server;
+mod server_path;
 mod tools;
 mod wire;
 
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
         [arg, input, options @ ..] if !input.as_encoded_bytes().starts_with(b"--") => {
             match arg.to_str() {
                 Some("search") => search(input, options),
+                Some("ingest") => ingest::command(input, options).unwrap_or_else(usage),
                 Some("job") => match client_options(options, None) {
                     Some((json, path, retry)) => client::job(input, json, path, retry),
                     None => usage(),
@@ -46,7 +49,7 @@ fn search(query: &OsString, options: &[OsString]) -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: luggage --version | serve [--config P] | job <id> [--retry-failed] [--json] [--config P] | search [--] <query> [--mode hybrid|lexical|semantic] [--limit N] [--max-tokens N] [--source KEY] [--source-type markdown|session] [--recorded-from MS] [--recorded-until MS] [--json] [--config P]"
+        "Usage: luggage --version | serve [--config P] | ingest <path> [--dry-run | --no-wait] [--json] [--config P] | job <id> [--retry-failed] [--json] [--config P] | search [--] <query> [--mode hybrid|lexical|semantic] [--limit N] [--max-tokens N] [--source KEY] [--source-type markdown|session] [--recorded-from MS] [--recorded-until MS] [--json] [--config P]"
     );
     ExitCode::from(2)
 }

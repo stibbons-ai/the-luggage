@@ -87,9 +87,11 @@ struct FailureBody {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Expected<'a> {
+pub(crate) enum Expected<'a> {
     Job(&'a JobId),
     Search(SearchMode, SearchLimit),
+    Ingest(&'a RequestId),
+    Preview(&'a RequestId, bool),
 }
 
 /// Rebuilds a reply from validated peer fields.
@@ -125,10 +127,11 @@ pub(super) fn decode(
         return None;
     };
     let value = match (success, expected) {
-        (true, Expected::Job(id)) => receipt(object(payload)?, id, token)?,
+        (true, Expected::Job(id)) => receipt(object(payload)?, Some(id), None, token)?,
+        (true, Expected::Ingest(id)) => receipt(object(payload)?, None, Some(id), token)?,
+        (true, Expected::Preview(_, directory)) => preview(object(payload)?, directory, token)?,
         (true, Expected::Search(mode, limit)) => search(object(payload)?, mode, limit, token)?,
-        (false, Expected::Job(id)) => failure(object(payload)?, Some(id), token)?,
-        (false, Expected::Search(..)) => failure(object(payload)?, None, token)?,
+        (false, expected) => failure(object(payload)?, expected, token)?,
     };
     Some((success, value))
 }
@@ -140,9 +143,19 @@ fn object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
 
-fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
+fn receipt(
+    receipt: Receipt,
+    job: Option<&JobId>,
+    request: Option<&RequestId>,
+    token: &str,
+) -> Option<Value> {
     if receipt.schema_version != 1
-        || receipt.job_id != id.as_str()
+        || job.is_some_and(|id| receipt.job_id != id.as_str())
+        || request.is_some_and(|id| {
+            receipt.request_id != id.as_str()
+                || receipt.sources.len() != 1
+                || receipt.job_id.contains(token)
+        })
         || receipt.sources.is_empty()
         || receipt.request_id.contains(token)
         || receipt.vault.contains(token)
@@ -180,7 +193,7 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
         return None;
     }
     let job = AcceptedJob {
-        job_id: id.clone(),
+        job_id: JobId::new(receipt.job_id)?,
         request_id: RequestId::new(receipt.request_id)?,
         vault: VaultName::new(receipt.vault)?,
         accepted_at_unix_ms: receipt.accepted_at_unix_ms,
@@ -190,6 +203,27 @@ fn receipt(receipt: Receipt, id: &JobId, token: &str) -> Option<Value> {
         && receipt.semantic == job.semantic().as_str()
         && receipt.state == job.state().as_str())
     .then(|| wire::receipt(&job))
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    schema_version: u32,
+    vault: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    change: Option<String>,
+}
+
+fn preview(reply: Preview, directory: bool, token: &str) -> Option<Value> {
+    if reply.schema_version != 1 || reply.vault.contains(token) {
+        return None;
+    }
+    let vault = VaultName::new(reply.vault)?;
+    match (directory, reply.change.as_deref()) {
+        (true, None) | (false, Some("new" | "modified" | "unchanged")) => {
+            Some(json!({"schema_version":1,"vault":vault.as_str(),"change":reply.change}))
+        }
+        _ => None,
+    }
 }
 
 fn search(
@@ -258,10 +292,20 @@ fn failure(
         schema_version,
         error,
     }: Failure,
-    id: Option<&JobId>,
+    expected: Expected<'_>,
     token: &str,
 ) -> Option<Value> {
+    let request_id = match expected {
+        Expected::Ingest(id) | Expected::Preview(id, _) => Some(id),
+        _ => None,
+    };
     let valid = schema_version == 1
+        && (!matches!(expected, Expected::Preview(..)) || error.effect == "not_applied")
+        && (request_id.is_none()
+            || error.source_index.is_none_or(|index| {
+                usize::from(index) < luggage_application::MAX_JOB_SOURCES
+                    && token.parse::<u8>().ok().filter(|n| n.to_string() == token) != Some(index)
+            }))
         && ErrorCode::parse(&error.code).is_some()
         && Retryability::parse(&error.retryability).is_some()
         && EffectStatus::parse(&error.effect).is_some()
@@ -272,9 +316,11 @@ fn failure(
         && error
             .job_id
             .as_deref()
-            .is_none_or(|job| id.is_some_and(|id| job == id.as_str()))
+            .is_none_or(|job| matches!(expected, Expected::Job(id) if job == id.as_str()))
         && error.request_id.as_ref().is_none_or(|request| {
-            !request.contains(token) && RequestId::new(request.clone()).is_some()
+            !request.contains(token)
+                && request_id.is_none_or(|id| request == id.as_str())
+                && RequestId::new(request.clone()).is_some()
         });
     valid.then(|| json!({"schema_version": 1, "error": error}))
 }
@@ -289,6 +335,77 @@ fn identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ingest_replies_are_bound_to_the_attempt_and_never_echo_credentials() {
+        let request = RequestId::new("attempt".into()).unwrap();
+        let decode_reply = |expected, data, failed| {
+            let frame = json!({"jsonrpc":"2.0","id":1,"result":{
+                "isError":failed,"structuredContent":data
+            }});
+            decode(frame.to_string().as_bytes(), true, expected, "secret")
+        };
+        let ingest = Expected::Ingest(&request);
+        let receipt = json!({
+            "schema_version":1,"vault":"work","job_id":"job","request_id":"attempt",
+            "state":"accepted","lexical":"pending","semantic":"pending",
+            "accepted_at_unix_ms":1,"sources":[{
+                "key":"file:/note.md","sha256":"ab".repeat(32),"bytes":4,
+                "lexical":"pending","semantic":"pending"
+            }]
+        });
+        assert_eq!(
+            decode_reply(ingest, receipt.clone(), false),
+            Some((true, receipt.clone()))
+        );
+        for (field, invalid) in [
+            ("request_id", "other"),
+            ("job_id", "a-secret"),
+            ("state", "future_state"),
+        ] {
+            let mut receipt = receipt.clone();
+            receipt[field] = json!(invalid);
+            assert!(decode_reply(ingest, receipt, false).is_none());
+        }
+        let preview = Expected::Preview(&request, false);
+        assert!(
+            decode_reply(
+                preview,
+                json!({"schema_version":1,"vault":"work","change":"modified"}),
+                false
+            )
+            .is_some()
+        );
+        for body in [
+            json!({"schema_version":1,"vault":"work","change":"secret"}),
+            json!({"schema_version":1,"vault":"secret-vault","change":"new"}),
+            json!({"schema_version":1,"vault":"work","change":null}),
+            json!({"schema_version":1,"vault":"work"}),
+        ] {
+            assert!(decode_reply(preview, body, false).is_none());
+        }
+        let dir = Expected::Preview(&request, true);
+        let explicit = json!({"schema_version":1,"vault":"work","change":null});
+        assert_eq!(
+            decode_reply(dir, explicit.clone(), false),
+            Some((true, explicit))
+        );
+        assert!(decode_reply(dir, json!({"schema_version":1,"vault":"work"}), false).is_none());
+        let error = json!({"schema_version":1,"error":{
+            "code":"source_conflict","operation":"ingest","cause":"session_prefix_mismatch",
+            "effect":"not_applied","retryability":"permanent","source_index":1,"request_id":"attempt"
+        }});
+        assert_eq!(
+            decode_reply(ingest, error.clone(), true),
+            Some((false, error.clone()))
+        );
+        let mut wrong = error.clone();
+        wrong["error"]["request_id"] = json!("other");
+        assert!(decode_reply(ingest, wrong, true).is_none());
+        let mut unknown = error;
+        unknown["error"]["effect"] = json!("unknown");
+        assert!(decode_reply(preview, unknown, true).is_none());
+    }
 
     #[test]
     fn search_distinguishes_session_parts_at_the_same_position() {

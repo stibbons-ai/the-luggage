@@ -209,6 +209,7 @@ pub fn assert_attributed(logs: &[String], errors: &[Value]) {
             assert!(error[field].is_string(), "{error}");
             assert_eq!(event[field], error[field], "{event} {error}");
         }
+        assert_eq!(event.get("source_index"), error.get("source_index"));
         for field in ["request_id", "job_id"] {
             assert!(event.get(field).is_none());
             let fingerprint = format!("{field}_sha256");

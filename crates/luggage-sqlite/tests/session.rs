@@ -24,6 +24,18 @@ const TITLE: &str = "{\"type\":\"title\",\"title\":\"one\"}\n";
 const RETITLE: &str = "{\"type\":\"title\",\"title\":\"two\"}\n";
 
 #[test]
+fn sqlite_obeys_the_preview_contract() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &scratch.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    luggage_contracts::preview_contract(&store);
+}
+
+#[test]
 fn sqlite_obeys_the_session_custody_contract() {
     let scratch = tempfile::tempdir().unwrap();
     let (store, _) = SqliteStore::open(

@@ -8,6 +8,8 @@ use std::{
 use axum::http::uri::Authority;
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability, VaultName};
 use serde::{Deserialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7414";
 const DEFAULT_OLLAMA: &str = "http://127.0.0.1:11434";
@@ -43,10 +45,16 @@ impl ClientConfig {
     }
 }
 
+pub struct ServerPaths {
+    pub roots: Vec<PathBuf>,
+    pub token: [u8; 32],
+}
+
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub allowed_hosts: Option<Vec<String>>,
     pub token: String,
+    pub server_paths: Option<ServerPaths>,
     pub vault: VaultName,
     pub vault_path: PathBuf,
     pub ollama_url: reqwest::Url,
@@ -63,6 +71,43 @@ struct ServerFile {
     token_file: Option<PathBuf>,
     token_env: Option<String>,
     vaults: BTreeMap<String, VaultFile>,
+    server_paths: Option<ServerPathsFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerPathsFile {
+    roots: Vec<PathBuf>,
+    token_file: Option<PathBuf>,
+    token_env: Option<String>,
+}
+
+impl ServerPathsFile {
+    fn validate(self, main: &str) -> Result<ServerPaths, DomainError> {
+        if self.roots.is_empty() {
+            return Err(config_error("serve", "empty_server_path_roots"));
+        }
+        if self.roots.iter().any(|root| !root.is_absolute()) {
+            return Err(config_error("serve", "server_path_root_not_absolute"));
+        }
+        let token = load_token(
+            self.token_file.as_deref(),
+            self.token_env.as_deref(),
+            "serve",
+        )?;
+        let token = Sha256::digest(token.as_bytes());
+        if bool::from(
+            token
+                .as_slice()
+                .ct_eq(Sha256::digest(main.as_bytes()).as_slice()),
+        ) {
+            return Err(config_error("serve", "server_path_token_matches_main"));
+        }
+        Ok(ServerPaths {
+            roots: self.roots,
+            token: token.into(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,6 +152,10 @@ impl ServerConfig {
                 .listen
                 .unwrap_or_else(|| DEFAULT_LISTEN.parse().expect("valid default address")),
             allowed_hosts: file.allowed_hosts,
+            server_paths: file
+                .server_paths
+                .map(|paths| paths.validate(&token))
+                .transpose()?,
             token,
             vault: name,
             vault_path: vault.path,
@@ -235,6 +284,49 @@ mod tests {
             fs::write(&token_path, invalid).unwrap();
             assert_eq!(parse(&token_file).err().unwrap().cause, "invalid_token");
         }
+    }
+
+    #[test]
+    fn server_paths_require_absolute_roots_and_a_distinct_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let local = dir.path().join("local");
+        fs::write(&main, "main-token\n").unwrap();
+        fs::write(&local, "local-token\n").unwrap();
+        let parse = |roots: &str, token: &Path| {
+            parse_config::<ServerFile>(
+                &format!(
+                    "token_file='{}'\n[vaults.work]\npath='/tmp/vault'\n\
+                    [server_paths]\nroots={roots}\ntoken_file='{}'",
+                    main.display(),
+                    token.display()
+                ),
+                "serve",
+            )
+            .and_then(ServerConfig::validate)
+        };
+        for (roots, token, cause) in [
+            ("[]", &local, "empty_server_path_roots"),
+            (
+                "['private-relative']",
+                &local,
+                "server_path_root_not_absolute",
+            ),
+            (
+                "['/missing-mount']",
+                &main,
+                "server_path_token_matches_main",
+            ),
+        ] {
+            let error = parse(roots, token).err().unwrap();
+            assert_eq!(error.code, ErrorCode::ConfigurationFailed);
+            assert_eq!(error.cause, cause);
+        }
+        let config = parse("['/missing-mount']", &local).ok().unwrap();
+        assert_eq!(
+            config.server_paths.unwrap().roots,
+            [Path::new("/missing-mount")]
+        );
     }
 
     #[test]

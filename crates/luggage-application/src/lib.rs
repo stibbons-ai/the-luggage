@@ -25,4 +25,6 @@ pub use semantic::{
     SemanticPeers, SemanticStore, SemanticStoreError, VaultId, VectorError, VectorMatch,
     VectorReadError, VectorSearch, VectorStore,
 };
-pub use store::{IngestionStore, PreparedSource, RevisionAttempt, StoreError, StoreFailure};
+pub use store::{
+    IngestionStore, PreparedSource, RevisionAttempt, SourceChange, StoreError, StoreFailure,
+};

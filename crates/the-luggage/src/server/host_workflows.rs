@@ -695,6 +695,7 @@ fn server_keeps_vault_lock_until_process_exit() {
             listen: "127.0.0.1:0".parse().unwrap(),
             allowed_hosts: None,
             token: TOKEN.into(),
+            server_paths: None,
             vault: VaultName::new("work".into()).unwrap(),
             vault_path: path.into(),
             ollama_url: "http://127.0.0.1:0".parse().unwrap(),

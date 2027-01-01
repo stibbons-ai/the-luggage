@@ -4,13 +4,52 @@ use luggage_domain::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{IngestionStore, PreparedSource, RevisionAttempt};
+use crate::{IngestionStore, PreparedSource, RevisionAttempt, SourceChange};
 
 pub const MAX_JOB_SOURCES: usize = 16;
 
 pub enum SourceInput {
     Markdown(SourceKey, String),
     Session(String),
+}
+
+impl SourceInput {
+    fn into_parts(
+        self,
+        sessions: &impl SessionRecognizer,
+    ) -> Result<(SourceKey, Vec<u8>, SourceType, usize), SessionRecognitionError> {
+        match self {
+            Self::Markdown(key, text) => Ok((key, text.into_bytes(), SourceType::Markdown, 0)),
+            Self::Session(text) => {
+                let info = sessions.recognize(&text)?;
+                Ok((
+                    info.key,
+                    text.into_bytes(),
+                    SourceType::Session,
+                    info.head_len,
+                ))
+            }
+        }
+    }
+}
+
+fn prepare(
+    parts: Result<(SourceKey, Vec<u8>, SourceType, usize), SessionRecognitionError>,
+    index: u8,
+) -> Result<PreparedSource, DomainError> {
+    let (key, content, kind, head_len) = parts.map_err(|error| {
+        let mut error = DomainError::from(error);
+        error.source_index = Some(index);
+        error
+    })?;
+    Ok(PreparedSource {
+        key,
+        hash: ContentHash::new(Sha256::digest(&content).into()),
+        content,
+        kind,
+        head_len,
+        index,
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -93,21 +132,24 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
     ) -> Result<AcceptedJob, DomainError> {
         self.accept(
             request_id,
-            sources.into_iter().map(|source| match source {
-                SourceInput::Markdown(key, text) => {
-                    Ok((key, text.into_bytes(), SourceType::Markdown, 0))
-                }
-                SourceInput::Session(text) => {
-                    let info = sessions.recognize(&text)?;
-                    Ok((
-                        info.key,
-                        text.into_bytes(),
-                        SourceType::Session,
-                        info.head_len,
-                    ))
-                }
-            }),
+            sources
+                .into_iter()
+                .map(|source| source.into_parts(sessions)),
         )
+    }
+
+    pub fn preview(
+        &self,
+        request_id: RequestId,
+        source: SourceInput,
+        sessions: &impl SessionRecognizer,
+    ) -> Result<SourceChange, DomainError> {
+        prepare(source.into_parts(sessions), 0)
+            .and_then(|source| self.store.preview(&source).map_err(DomainError::from))
+            .map_err(|mut error| {
+                error.request_id = Some(request_id);
+                error
+            })
     }
 
     fn accept(
@@ -137,20 +179,10 @@ impl<S: IngestionStore, W: WorkflowStart> Ingestion<S, W> {
         let mut prepared = Vec::with_capacity(sources.len());
         for (index, source) in sources.enumerate() {
             let index = u8::try_from(index).expect("submission source count is bounded");
-            let (key, content, kind, head_len) = source.map_err(|error| {
-                let mut error = DomainError::from(error);
+            prepared.push(prepare(source, index).map_err(|mut error| {
                 error.request_id = Some(request_id.clone());
-                error.source_index = Some(index);
                 error
-            })?;
-            prepared.push(PreparedSource {
-                key,
-                hash: ContentHash::new(Sha256::digest(&content).into()),
-                content,
-                kind,
-                head_len,
-                index,
-            });
+            })?);
         }
         prepared.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         if prepared.windows(2).any(|pair| pair[0].key == pair[1].key) {

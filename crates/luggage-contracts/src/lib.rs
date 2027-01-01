@@ -18,7 +18,9 @@ pub mod http;
 mod search;
 pub use search::search_store_contract;
 mod session;
-pub use session::{session_custody_contract, session_readiness_contract, session_search_contract};
+pub use session::{
+    preview_contract, session_custody_contract, session_readiness_contract, session_search_contract,
+};
 
 pub struct NoWorkflowStart;
 

@@ -25,6 +25,13 @@ pub struct PreparedSource {
     pub index: u8,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceChange {
+    New,
+    Modified,
+    Unchanged,
+}
+
 /// Atomically retain every original and return its job. A repeated request ID
 /// replays the prior job only when the unordered set of keys and hashes matches.
 /// A source conflict refuses the whole request without writing anything.
@@ -35,6 +42,9 @@ pub trait IngestionStore {
         job_id: &JobId,
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError>;
+    /// Compare a prospective submission against one current snapshot without writing.
+    fn preview(&self, source: &PreparedSource) -> Result<SourceChange, StoreError>;
+
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError>;
     /// Reset only failed stages and return the committed receipt and new attempts.
     fn retry_failed(
@@ -51,6 +61,10 @@ impl<S: IngestionStore + ?Sized> IngestionStore for std::sync::Arc<S> {
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError> {
         (**self).submit(request_id, job_id, sources)
+    }
+
+    fn preview(&self, source: &PreparedSource) -> Result<SourceChange, StoreError> {
+        (**self).preview(source)
     }
 
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {

@@ -1,5 +1,7 @@
 #[path = "kill_matrix.rs"]
 mod kill_matrix;
+#[path = "path_process.rs"]
+mod path_process;
 #[path = "search_process.rs"]
 mod search_process;
 #[path = "session_process.rs"]

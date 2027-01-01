@@ -92,7 +92,10 @@ pub(super) fn read_call(reader: &mut BufReader<std::net::TcpStream>) -> Value {
     let call: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(call["method"], "tools/call");
     let tool = call["params"]["name"].as_str().unwrap();
-    assert!(["luggage_job", "luggage_search"].contains(&tool), "{tool}");
+    assert!(
+        ["luggage_job", "luggage_search", "luggage_ingest"].contains(&tool),
+        "{tool}"
+    );
     call
 }
 

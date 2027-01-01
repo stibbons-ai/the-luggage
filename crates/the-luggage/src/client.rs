@@ -15,10 +15,10 @@ use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 
 use crate::{config::ClientConfig, search_wire, wire};
-use reply::Expected;
+pub(crate) use reply::Expected;
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
-const CALL_DEADLINE: Duration = Duration::from_secs(12);
+pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(12);
 const MAX_JSON_RESPONSE: usize = 320 * 1024 * 1024;
 
 pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>, retry: bool) -> ExitCode {
@@ -41,33 +41,33 @@ pub fn job(id: &OsStr, json: bool, path: Option<PathBuf>, retry: bool) -> ExitCo
                 Expected::Job(&id),
             )
         });
-    print(result, json, |data| {
+    print(result, json, show_receipt)
+}
+
+pub(crate) fn show_receipt(data: &Value) {
+    println!(
+        "Job {}: {} in {} (lexical: {}; semantic: {})",
+        text(data, "job_id"),
+        text(data, "state"),
+        text(data, "vault"),
+        text(data, "lexical"),
+        text(data, "semantic")
+    );
+    println!(
+        "Request: {}; accepted at {} ms since Unix epoch",
+        text(data, "request_id"),
+        data["accepted_at_unix_ms"]
+    );
+    for source in data["sources"].as_array().expect("validated sources") {
         println!(
-            "Job {}: {} in {} (lexical: {}; semantic: {})",
-            text(data, "job_id"),
-            text(data, "state"),
-            text(data, "vault"),
-            text(data, "lexical"),
-            text(data, "semantic")
+            "  {} ({} bytes, SHA-256 {}; lexical: {}; semantic: {})",
+            text(source, "key"),
+            source["bytes"],
+            text(source, "sha256"),
+            text(source, "lexical"),
+            text(source, "semantic")
         );
-        println!(
-            "Request: {}; accepted at {} ms since Unix epoch",
-            text(data, "request_id"),
-            data["accepted_at_unix_ms"]
-        );
-        if let Some(sources) = data["sources"].as_array() {
-            for source in sources {
-                println!(
-                    "  {} ({} bytes, SHA-256 {}; lexical: {}; semantic: {})",
-                    text(source, "key"),
-                    source["bytes"],
-                    text(source, "sha256"),
-                    text(source, "lexical"),
-                    text(source, "semantic")
-                );
-            }
-        }
-    })
+    }
 }
 
 pub fn search(args: serde_json::Map<String, Value>, json: bool, path: Option<PathBuf>) -> ExitCode {
@@ -123,7 +123,7 @@ pub fn search(args: serde_json::Map<String, Value>, json: bool, path: Option<Pat
     })
 }
 
-fn print(
+pub(crate) fn print(
     result: Result<(bool, Value), DomainError>,
     json: bool,
     readable: impl FnOnce(&Value),
@@ -137,15 +137,7 @@ fn print(
     } else if success {
         readable(&data);
     } else {
-        let error = &data["error"];
-        eprintln!(
-            "{}: {} ({}, {}, {})",
-            text(error, "operation"),
-            text(error, "code"),
-            text(error, "cause"),
-            text(error, "retryability"),
-            text(error, "effect")
-        );
+        show_error(&data["error"]);
     }
     if success {
         ExitCode::SUCCESS
@@ -154,7 +146,18 @@ fn print(
     }
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn show_error(error: &Value) {
+    eprintln!(
+        "{}: {} ({}, {}, {})",
+        text(error, "operation"),
+        text(error, "code"),
+        text(error, "cause"),
+        text(error, "retryability"),
+        text(error, "effect")
+    );
+}
+
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
@@ -165,54 +168,110 @@ fn request(
     arguments: Value,
     expected: Expected<'_>,
 ) -> Result<(bool, Value), DomainError> {
-    let config = ClientConfig::load(path, operation)?;
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": tool, "arguments": arguments},
+    with_rpc(path, operation, async move |rpc| {
+        rpc.request(operation, tool, &arguments, expected, CALL_DEADLINE)
+            .await
     })
-    .to_string();
+}
+
+pub(crate) fn with_rpc<T>(
+    path: Option<PathBuf>,
+    operation: &'static str,
+    run: impl AsyncFnOnce(Rpc) -> Result<T, DomainError>,
+) -> Result<T, DomainError> {
+    let config = ClientConfig::load(path, operation)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| wire::failure(ErrorCode::Internal, operation, "runtime_unavailable"))?;
-    let result = runtime.block_on(call(config, operation, body, expected));
+    let result = runtime.block_on(async { run(Rpc::new(config, operation)?).await });
     runtime.shutdown_timeout(Duration::ZERO);
     result
 }
 
-async fn call(
+pub(crate) struct Rpc {
     config: ClientConfig,
-    operation: &'static str,
-    body: String,
-    expected: Expected<'_>,
-) -> Result<(bool, Value), DomainError> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(
-            "localhost",
-            &[
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-            ],
+    client: reqwest::Client,
+}
+
+impl Rpc {
+    fn new(config: ClientConfig, operation: &'static str) -> Result<Self, DomainError> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(
+                "localhost",
+                &[
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ],
+            )
+            .connect_timeout(CONNECT_DEADLINE)
+            .build()
+            .map_err(|_| {
+                wire::failure(ErrorCode::Internal, operation, "http_client_unavailable")
+            })?;
+        Ok(Self { config, client })
+    }
+
+    pub(crate) async fn request(
+        &self,
+        operation: &'static str,
+        tool: &str,
+        arguments: &Value,
+        expected: Expected<'_>,
+        budget: Duration,
+    ) -> Result<(bool, Value), DomainError> {
+        let result = self
+            .call(operation, tool, arguments, expected, budget)
+            .await;
+        result.map_err(|mut error| {
+            match expected {
+                Expected::Preview(id, _) => {
+                    error.effect = EffectStatus::NotApplied;
+                    error.request_id = Some(id.clone());
+                }
+                Expected::Ingest(id) => error.request_id = Some(id.clone()),
+                _ => (),
+            }
+            error
+        })
+    }
+
+    async fn call(
+        &self,
+        operation: &'static str,
+        tool: &str,
+        arguments: &Value,
+        expected: Expected<'_>,
+        budget: Duration,
+    ) -> Result<(bool, Value), DomainError> {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        })
+        .to_string();
+        let response = self
+            .client
+            .post(self.config.url.clone())
+            .bearer_auth(&self.config.token)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .timeout(budget.min(CALL_DEADLINE))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| transport_failure(operation, error))?;
+        let status = response.status();
+        let body = read_body(operation, response, MAX_JSON_RESPONSE).await?;
+        reply::decode(
+            &body,
+            status == StatusCode::OK,
+            expected,
+            &self.config.token,
         )
-        .connect_timeout(CONNECT_DEADLINE)
-        .timeout(CALL_DEADLINE)
-        .build()
-        .map_err(|_| wire::failure(ErrorCode::Internal, operation, "http_client_unavailable"))?;
-    let response = client
-        .post(config.url)
-        .bearer_auth(&config.token)
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| transport_failure(operation, error))?;
-    let status = response.status();
-    let body = read_body(operation, response, MAX_JSON_RESPONSE).await?;
-    reply::decode(&body, status == StatusCode::OK, expected, &config.token)
         .ok_or_else(|| refusal(operation, status))
+    }
 }
 
 async fn read_body(
@@ -225,6 +284,8 @@ async fn read_body(
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
             deadline(operation)
+        } else if operation == "ingest" && status == StatusCode::OK {
+            disconnected(operation)
         } else {
             refusal(operation, status)
         }
@@ -259,7 +320,7 @@ fn refusal(operation: &'static str, status: StatusCode) -> DomainError {
             "invalid_server_response",
         )
     };
-    if operation == "retry" {
+    if matches!(operation, "ingest" | "retry") {
         error.effect = EffectStatus::Unknown;
     }
     error
@@ -271,12 +332,16 @@ fn transport_failure(operation: &'static str, error: reqwest::Error) -> DomainEr
     } else if error.is_timeout() {
         deadline(operation)
     } else {
-        let mut failure = unavailable(operation, "mcp_transport_failed");
-        if operation == "retry" {
-            failure.effect = EffectStatus::Unknown;
-        }
-        failure
+        disconnected(operation)
     }
+}
+
+fn disconnected(operation: &'static str) -> DomainError {
+    let mut failure = unavailable(operation, "mcp_transport_failed");
+    if matches!(operation, "ingest" | "retry") {
+        failure.effect = EffectStatus::Unknown;
+    }
+    failure
 }
 
 fn unavailable(operation: &'static str, cause: &'static str) -> DomainError {
