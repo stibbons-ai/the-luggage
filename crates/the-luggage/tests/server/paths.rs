@@ -264,6 +264,10 @@ fn cli_selects_only_allowed_git_entries_before_submission() {
     assert_eq!(accepted(&reply), expected_paths(&root, &taken));
     assert_eq!(reply["excluded"], 14);
     assert_eq!(reply["discovered"], 19);
+    let direct_fifo = run(&root.join("not-listed.md"), 1);
+    assert_eq!(direct_fifo["discovered"], 1);
+    assert_eq!(direct_fifo["excluded"], 1);
+    assert_eq!(direct_fifo["jobs"], json!([]));
     assert_eq!(
         accepted(&run(&linked, 3)),
         expected_paths(&linked, &["linked.md"])

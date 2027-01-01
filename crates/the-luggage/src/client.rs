@@ -155,6 +155,9 @@ pub(crate) fn show_error(error: &Value) {
         text(error, "retryability"),
         text(error, "effect")
     );
+    if let Some(id) = error["request_id"].as_str() {
+        eprintln!("  request_id: {}", id.escape_debug());
+    }
 }
 
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {

@@ -383,11 +383,66 @@ fn ingest_distinguishes_fatal_stops_refusals_and_pending_acceptance() {
             .map(|entry| entry["error"]["code"].as_str().unwrap())
             .collect();
         assert_eq!(refused, expected_refusals);
+        let mut refusals = reply["refused"].as_array().unwrap().iter();
+        for (step, request) in steps.iter().zip(&sent[1..]) {
+            if matches!(*step, "conflict" | "size") {
+                assert_eq!(
+                    refusals.next().unwrap()["error"]["request_id"],
+                    request["params"]["arguments"]["request_id"]
+                );
+            }
+        }
         assert_eq!(reply["error"]["cause"].as_str(), fatal);
+        if fatal.is_some() {
+            assert_eq!(
+                reply["error"]["request_id"],
+                sent.last().unwrap()["params"]["arguments"]["request_id"]
+            );
+        }
         if steps == ["applied"] {
             assert_eq!(reply["error"]["effect"], "applied");
         }
     }
+}
+
+#[test]
+fn ingest_readable_applied_error_reports_the_sent_id_without_replaying() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(2, |index, _| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else {
+            ingest_reply(&path_failure(
+                "storage_failed",
+                "write_completed",
+                "retryable",
+                "applied",
+            ))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&note)
+            .args(["--no-wait", "--config"])
+            .arg(config),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sent = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let id = sent["params"]["arguments"]["request_id"].as_str().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("write_completed, retryable, applied"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("request_id: {id}")), "{stderr}");
+    assert!(calls.try_recv().is_err());
 }
 
 #[test]

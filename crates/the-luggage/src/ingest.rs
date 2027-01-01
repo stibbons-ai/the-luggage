@@ -104,7 +104,7 @@ async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Va
         return Ok((1, preflight));
     }
     let vault = &preflight["vault"];
-    let selection = walk::select(&target, directory)?;
+    let selection = walk::select(&target, directory).await?;
     let mut excluded = selection.excluded;
     let discovered = selection.files.len() + excluded;
     let (mut new, mut modified, mut unchanged) = (0, 0, 0);
@@ -223,11 +223,7 @@ async fn submit(
         ok = false;
         reply = json!({"schema_version":1,"error":invalid_reply(!dry)});
     }
-    if !ok
-        && reply["error"]["request_id"].is_null()
-        && (reply["error"]["effect"] == "unknown"
-            || reply["error"]["cause"] == "invalid_server_response")
-    {
+    if !ok && reply["error"]["request_id"].is_null() {
         reply["error"]["request_id"] = json!(request_id.as_str());
     }
     (ok, reply)
