@@ -993,6 +993,37 @@ fn server_approves_open_handles_and_cli_decodes_each_safe_refusal() {
 }
 
 #[test]
+fn named_directory_link_with_unsearchable_parent_is_unresolvable() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    let denied = fixture.path().join("denied");
+    let directory = denied.join("notes");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("note.md"), "eligible").unwrap();
+    let link = fixture.path().join("notes-link");
+    symlink(&directory, &link).unwrap();
+
+    enable(&fixture, fixture.path());
+    let server = Fixture::start_with(fixture.command().env("HOME", fixture.path()));
+    let config = client_config(&fixture, server.address, "local-token");
+    let mut command = cli(&fixture, &config, &link, &["--dry-run"]);
+
+    let old = denied.metadata().unwrap().permissions();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = run::output(&mut command);
+    fs::set_permissions(&denied, old).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["cause"], "path_unresolvable", "{reply}");
+
+    let reply = result(&mut command, 0);
+    assert_eq!(reply["new"], 1, "{reply}");
+    assert_eq!(reply["excluded"], 0, "{reply}");
+    assert_no_jobs(&fixture);
+}
+
+#[test]
 fn unreadable_directory_aborts_before_any_submission() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();

@@ -2,6 +2,7 @@ mod walk;
 
 use std::{
     ffi::{OsStr, OsString},
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -67,8 +68,17 @@ fn target(path: &Path) -> Result<(PathBuf, bool), DomainError> {
     let path = normalized.as_path();
     let missing = |_| invalid("path_unresolvable");
     let metadata = path.symlink_metadata().map_err(missing)?;
-    let directory = metadata.is_dir() || (metadata.is_symlink() && path.is_dir());
-    if metadata.is_symlink() && !directory {
+    let is_link = metadata.is_symlink();
+    let directory = if is_link {
+        match path.metadata() {
+            Ok(target) => target.is_dir(),
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(missing(error)),
+        }
+    } else {
+        metadata.is_dir()
+    };
+    if is_link && !directory {
         // Canonicalize the container, not the link we must exclude.
         let parent = path
             .parent()
@@ -93,7 +103,7 @@ async fn run(rpc: &Rpc, path: &Path, dry: bool, no_wait: bool) -> Result<(u8, Va
     if target.to_str().is_none() {
         return Err(invalid("path_not_utf8"));
     }
-    // Approval checks a directory, so an excluded file is never read, even for preflight.
+    // Preflight checks a directory so files excluded by selection are never read.
     let preflight = if directory {
         &target
     } else {
