@@ -286,6 +286,78 @@ fn ingest_readable_output_reports_state_and_escapes_job_path() {
 }
 
 #[test]
+fn ingest_readable_output_reports_counts_receipt_and_refusal() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    for name in ["accepted.md", "refused.jsonl", "excluded.txt"] {
+        fs::write(root.join(name), "synthetic").unwrap();
+    }
+    let job = receipt();
+    let job_id = job["job_id"].as_str().unwrap();
+    let (address, calls) = ingest_peer(3, |index, request| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else if request["params"]["arguments"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/refused.jsonl")
+        {
+            ingest_reply(&path_failure(
+                "source_conflict",
+                "session_prefix_mismatch",
+                "permanent",
+                "not_applied",
+            ))
+        } else {
+            ingest_reply(&path_receipt(request))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&root)
+            .args(["--no-wait", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refused = (0..3)
+        .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+        .find(|call| {
+            call["params"]["arguments"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/refused.jsonl")
+        })
+        .unwrap();
+    let id = refused["params"]["arguments"]["request_id"]
+        .as_str()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Vault work: 3 discovered, 1 excluded"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Job {job_id}: accepted")),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("source_conflict (session_prefix_mismatch,"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("request_id: {id}")), "{stderr}");
+}
+
+#[test]
 fn ingest_observation_keeps_last_valid_receipt_on_immutable_field_changes() {
     use crate::paths::{cli, client_config, result};
 
@@ -582,7 +654,7 @@ fn ingest_readable_applied_error_reports_the_sent_id_without_replaying() {
 }
 
 #[test]
-fn ingest_dry_run_retries_transport_without_unknown_effect_and_rejects_mismatched_vault() {
+fn ingest_dry_run_replays_request_without_unknown_effect() {
     use crate::paths::{cli, client_config, result};
 
     let fixture = Fixture::new();
@@ -591,7 +663,14 @@ fn ingest_dry_run_retries_transport_without_unknown_effect_and_rejects_mismatche
     let (address, calls) = ingest_peer(3, |index, _| match index {
         0 => path_preview(Value::Null),
         1 => (200, Value::Null),
-        _ => ingest_reply(&json!({"schema_version":1,"vault":"another","change":"new"})),
+        _ => (
+            401,
+            with(
+                path_failure("unauthorized", "invalid_bearer", "permanent", "not_applied"),
+                "/error/operation",
+                json!("http"),
+            ),
+        ),
     });
     let config = client_config(&fixture, address, "token");
     let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
@@ -605,6 +684,27 @@ fn ingest_dry_run_retries_transport_without_unknown_effect_and_rejects_mismatche
         first["params"]["arguments"]["request_id"],
         attempted["params"]["arguments"]["request_id"]
     );
+    assert_eq!(reply["error"]["effect"], "not_applied", "{reply}");
+    assert_eq!(reply["error"]["cause"], "invalid_bearer");
+    assert_eq!(reply["new"], 0);
+}
+
+#[test]
+fn ingest_dry_run_rejects_mismatched_vault() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, _calls) = ingest_peer(2, |index, _| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else {
+            ingest_reply(&json!({"schema_version":1,"vault":"another","change":"new"}))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
     assert_eq!(reply["error"]["effect"], "not_applied", "{reply}");
     assert_eq!(reply["error"]["cause"], "invalid_server_response");
     assert_eq!(reply["new"], 0);
