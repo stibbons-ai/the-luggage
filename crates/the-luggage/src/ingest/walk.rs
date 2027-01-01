@@ -10,10 +10,7 @@ use std::{
 };
 
 use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
-use tokio::{
-    process::{Child, Command},
-    time::timeout,
-};
+use tokio::{process::Command, task::spawn_blocking, time::timeout};
 
 use super::invalid;
 use crate::server_path;
@@ -141,10 +138,7 @@ fn present<T>(result: io::Result<T>) -> Result<Option<T>, DomainError> {
 const GIT_DEADLINE: Duration = Duration::from_secs(60);
 
 async fn git_entries(root: &Path, scope: &Path, ignored: bool) -> Result<Vec<u8>, DomainError> {
-    let child = git_command(root, scope, ignored)
-        .spawn()
-        .map_err(|_| invalid("git_unavailable"))?;
-    let output = git_output(child, GIT_DEADLINE).await?;
+    let output = git_output(git_command(root, scope, ignored), GIT_DEADLINE).await?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(invalid("git_selection_failed"));
     }
@@ -190,29 +184,136 @@ fn git_command(root: &Path, scope: &Path, ignored: bool) -> Command {
     command
 }
 
-async fn git_output(child: Child, limit: Duration) -> Result<Output, DomainError> {
-    timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::DeadlineExceeded,
-                "ingest",
-                "git_deadline",
-                Retryability::Retryable,
-                EffectStatus::NotApplied,
-            )
-        })?
-        .map_err(|_| invalid("git_unavailable"))
+async fn git_output(mut command: Command, limit: Duration) -> Result<Output, DomainError> {
+    timeout(limit, async move {
+        // A late spawn result is dropped with the join handle; kill_on_drop
+        // still applies to that child.
+        let child = spawn_blocking(move || command.spawn())
+            .await
+            .map_err(|_| invalid("git_unavailable"))?
+            .map_err(|_| invalid("git_unavailable"))?;
+        child
+            .wait_with_output()
+            .await
+            .map_err(|_| invalid("git_unavailable"))
+    })
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::DeadlineExceeded,
+            "ingest",
+            "git_deadline",
+            Retryability::Retryable,
+            EffectStatus::NotApplied,
+        )
+    })?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::CString, process::Command as StdCommand};
-    use tokio::time::sleep;
+    use std::{
+        ffi::CString,
+        net::Shutdown,
+        os::{fd::AsRawFd, unix::net::UnixStream},
+        process::Command as StdCommand,
+        time::Instant,
+    };
+    use tokio::{sync::Mutex, time::sleep};
+
+    // Concurrent forks can inherit each other's exec-error pipes before exec.
+    static FORK_FIXTURES: Mutex<()> = Mutex::const_new(());
+
+    #[tokio::test]
+    async fn git_deadline_expires_during_launch_and_kills_the_late_child() {
+        let _fixture = FORK_FIXTURES.lock().await;
+        let (release, gate) = UnixStream::pair().unwrap();
+        let mut command = sleeping_command();
+        let marker = mark_launch(&mut command, move || {
+            let mut fd = libc::pollfd {
+                fd: gate.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Only async-signal-safe calls before exec. The watchdog also releases a
+            // synchronous spawn so this test fails rather than hanging on regression.
+            unsafe { libc::poll(&mut fd, 1, 1500) };
+        });
+        let result = timeout(
+            Duration::from_secs(3),
+            git_output(command, Duration::from_millis(400)),
+        )
+        .await;
+        let launched_before_deadline = marker.as_file().metadata().unwrap().len() != 0;
+        let release_result = release.shutdown(Shutdown::Write);
+        assert_child_killed(&marker).await;
+
+        assert_eq!(result.unwrap().unwrap_err().cause, "git_deadline");
+        assert!(
+            !launched_before_deadline,
+            "Git deadline was set after launch"
+        );
+        release_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_launch_and_output_share_one_deadline() {
+        let _fixture = FORK_FIXTURES.lock().await;
+        let mut command = sleeping_command();
+        let marker = mark_launch(&mut command, || {
+            // Poll with no descriptors to spend part of the call budget before exec.
+            unsafe { libc::poll(std::ptr::null_mut(), 0, 500) };
+        });
+        let started = Instant::now();
+        let result = timeout(
+            Duration::from_secs(3),
+            git_output(command, Duration::from_millis(900)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let launched_before_deadline = marker.as_file().metadata().unwrap().len() != 0;
+        assert_child_killed(&marker).await;
+
+        assert_eq!(result.unwrap().unwrap_err().cause, "git_deadline");
+        assert!(
+            launched_before_deadline,
+            "Git did not start before the deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "Git took {elapsed:?}"
+        );
+    }
+
+    fn sleeping_command() -> Command {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").stdout(Stdio::piped()).kill_on_drop(true);
+        command
+    }
+
+    fn mark_launch(
+        command: &mut Command,
+        before_exec: impl Fn() + Send + Sync + 'static,
+    ) -> tempfile::NamedTempFile {
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let file = marker.reopen().unwrap();
+        // Fixtures use only async-signal-safe calls in the forked child.
+        unsafe {
+            command.pre_exec(move || {
+                before_exec();
+                let pid = libc::getpid().to_ne_bytes();
+                if libc::write(file.as_raw_fd(), pid.as_ptr().cast(), pid.len()) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        marker
+    }
 
     #[tokio::test]
     async fn git_deadline_kills_a_checkout_blocked_on_a_fifo_ignore_file() {
+        let _fixture = FORK_FIXTURES.lock().await;
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("checkout");
         let blocked = root.join("blocked");
@@ -231,27 +332,47 @@ mod tests {
         // The temporary checkout owns this NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(ignore.as_ptr(), 0o600) }, 0);
 
-        let child = git_command(&root, Path::new(""), false)
+        let mut command = git_command(&root, Path::new(""), false);
+        command
             .env("HOME", home.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap().try_into().unwrap();
-        let error = timeout(
-            Duration::from_secs(2),
-            git_output(child, Duration::from_millis(250)),
+            .env_remove("GIT_CONFIG_SYSTEM");
+        let marker = mark_launch(&mut command, || {});
+        let result = timeout(
+            Duration::from_secs(3),
+            git_output(command, Duration::from_millis(400)),
         )
-        .await
-        .expect("Git outlived its selection deadline")
-        .unwrap_err();
+        .await;
+        let launched_before_deadline = marker.as_file().metadata().unwrap().len() != 0;
+        assert_child_killed(&marker).await;
+
+        let error = result
+            .expect("Git outlived its selection deadline")
+            .unwrap_err();
+        assert!(
+            launched_before_deadline,
+            "Git did not start before the deadline"
+        );
         assert_eq!(error.cause, "git_deadline");
         assert_eq!(error.code, ErrorCode::DeadlineExceeded);
         assert_eq!(error.retryability, Retryability::Retryable);
         assert_eq!(error.effect, EffectStatus::NotApplied);
+    }
 
+    async fn assert_child_killed(marker: &tempfile::NamedTempFile) {
+        let pid = timeout(Duration::from_secs(2), async {
+            loop {
+                let bytes = fs::read(marker.path()).unwrap();
+                if let Ok(bytes) = bytes.as_slice().try_into() {
+                    break libc::pid_t::from_ne_bytes(bytes);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Git never reported its PID");
         let status = timeout(Duration::from_secs(2), async {
             loop {
                 let mut status = 0;
