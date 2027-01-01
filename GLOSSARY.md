@@ -27,6 +27,9 @@ The rule that selects a destination vault for incoming sources. A route grants n
 **Approved root**:
 A server-configured directory under which the path token permits local file ingestion.
 
+**Path token**:
+A separate credential that permits server-local file ingestion under approved roots and ordinary MCP operations.
+
 **Exclusion**:
 An ingestion rule that skips matching inputs unless a later inclusion reverses it. Ingestion also counts links and unsupported files as excluded.
 

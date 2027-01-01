@@ -8,7 +8,7 @@ Keep `/mcp`, `luggage_ingest` and its published tool definition. Decode either `
 
 Canonicalize the path and each available root per call. Check containment by path components, then open the canonical path on macOS with `O_NOFOLLOW_ANY | O_NONBLOCK`. Check the opened handle for a regular file, read no more than 32 MiB plus one byte, and require UTF-8. Hard links count where they lie; this check does not detect a real directory moved during the operation. Derive type from the canonical filename, ASCII case-insensitively: `.md` and `.markdown` use `file:<canonical path>` as the key; `.jsonl` uses the session recognizer and its key. Return a distinct safe cause for each refusal. Server errors and private diagnostic events do not include the path, key, content or credential.
 
-Defer Git source identity (repository plus relative path) and default-branch selection from ADR 0016 to [issue #19](https://github.com/stibbons-ai/the-luggage/issues/19). Until then, Markdown files in checkouts use `file:<canonical path>`, so the same file in two worktrees is two sources.
+Defer Git source identity (repository plus relative path) and default-branch selection from ADR 0016 to [issue #19](https://github.com/stibbons-ai/the-luggage/issues/19). Until then, Markdown files in checkouts use `file:<canonical path>`, so the same file in two worktrees is two sources. Ingesting a moved or renamed Markdown file by path creates a second source; the old source stays searchable.
 
 ADR 0038's 32 MiB request limit applies to encoded supplied content. By path, the 32 MiB limit applies to the raw file. A session too large to send as supplied content can still be updated by path until the file itself exceeds 32 MiB.
 
