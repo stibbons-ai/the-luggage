@@ -85,8 +85,9 @@ impl Selection {
         target: &Path,
         directory: bool,
     ) -> Result<(), DomainError> {
+        check_index_rules(root).await?;
         let scope = target.strip_prefix(root).expect("target within checkout");
-        let selected = git_entries(root, scope, false).await?;
+        let selected = git_entries(selection_command(root, scope, false)).await?;
         if !directory && selected.is_empty() {
             self.excluded += 1;
         }
@@ -102,7 +103,7 @@ impl Selection {
             }
         }
         if directory {
-            let ignored = git_entries(root, scope, true).await?;
+            let ignored = git_entries(selection_command(root, scope, true)).await?;
             let mut list = entries(&ignored).peekable();
             while let Some(entry) = list.next() {
                 // Git also prints a directory heading before individually ignored children.
@@ -137,15 +138,45 @@ fn present<T>(result: io::Result<T>) -> Result<Option<T>, DomainError> {
 
 const GIT_DEADLINE: Duration = Duration::from_secs(60);
 
-async fn git_entries(root: &Path, scope: &Path, ignored: bool) -> Result<Vec<u8>, DomainError> {
-    let output = git_output(git_command(root, scope, ignored), GIT_DEADLINE).await?;
+async fn check_index_rules(root: &Path) -> Result<(), DomainError> {
+    let mut command = git_command(root);
+    command.args([
+        "-c",
+        "advice.sparseIndexExpanded=false",
+        "ls-files",
+        "-v",
+        "-z",
+    ]);
+    let index = git_entries(command).await?;
+    // The empty selection index cannot supply rules from missing skip-worktree files.
+    for entry in entries(&index) {
+        let [b'S' | b's', b' ', name @ ..] = entry else {
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(name));
+        if path.file_name() != Some(OsStr::new(".gitignore")) {
+            continue;
+        }
+        let path = root.join(path);
+        if present(path.symlink_metadata())?.is_none()
+            && let Some(parent) = path.parent()
+            && present(parent.symlink_metadata())?.is_some_and(|meta| meta.is_dir())
+        {
+            return Err(invalid("git_selection_failed"));
+        }
+    }
+    Ok(())
+}
+
+async fn git_entries(command: Command) -> Result<Vec<u8>, DomainError> {
+    let output = git_output(command, GIT_DEADLINE).await?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(invalid("git_selection_failed"));
     }
     Ok(output.stdout)
 }
 
-fn git_command(root: &Path, scope: &Path, ignored: bool) -> Command {
+fn git_command(root: &Path) -> Command {
     let mut git_dir = OsString::from("--git-dir=");
     git_dir.push(root.join(".git"));
     let mut work_tree = OsString::from("--work-tree=");
@@ -158,7 +189,6 @@ fn git_command(root: &Path, scope: &Path, ignored: bool) -> Command {
         }
     }
     command
-        .env("GIT_INDEX_FILE", "/var/empty/index")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -167,14 +197,18 @@ fn git_command(root: &Path, scope: &Path, ignored: bool) -> Command {
         .args([git_dir, work_tree])
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "ls-files",
-            "-z",
-            "--others",
-            "--exclude-standard",
-        ]);
+        .args(["-c", "core.fsmonitor=false"]);
+    command
+}
+
+fn selection_command(root: &Path, scope: &Path, ignored: bool) -> Command {
+    let mut command = git_command(root);
+    command.env("GIT_INDEX_FILE", "/var/empty/index").args([
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+    ]);
     if ignored {
         command.args(["--ignored", "--directory"]);
     }
@@ -331,7 +365,7 @@ mod tests {
         // The temporary checkout owns this NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(ignore.as_ptr(), 0o600) }, 0);
 
-        let mut command = git_command(&root, Path::new(""), false);
+        let mut command = selection_command(&root, Path::new(""), false);
         command
             .env("HOME", home.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")

@@ -120,7 +120,7 @@ fn ordinary_mcp_cannot_open_paths_and_mixed_inputs_are_invalid() {
     assert_attributed(&logs, &errors);
 }
 
-fn git(fixture: &Fixture, root: &Path, args: &[&std::ffi::OsStr]) {
+fn git(fixture: &Fixture, root: &Path, args: &[&std::ffi::OsStr]) -> Vec<u8> {
     let output = Command::new("git")
         .args(["-c", "commit.gpgsign=false", "-C"])
         .arg(root)
@@ -137,6 +137,7 @@ fn git(fixture: &Fixture, root: &Path, args: &[&std::ffi::OsStr]) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    output.stdout
 }
 
 #[test]
@@ -331,6 +332,185 @@ fn plain_directory_walk_applies_rules_in_a_nested_checkout() {
 }
 
 #[test]
+fn innermost_named_checkout_controls_selection() {
+    let fixture = Fixture::new();
+    let outer = fixture.path().join("outer");
+    let inner = outer.join("inner");
+    let subdir = inner.join("subdir");
+    fs::create_dir_all(&subdir).unwrap();
+    git(&fixture, &outer, &["init".as_ref()]);
+    git(&fixture, &inner, &["init".as_ref()]);
+    fs::write(outer.join(".gitignore"), "inner/\n").unwrap();
+    let note = subdir.join("note.md");
+    fs::write(&note, "eligible").unwrap();
+    enable(&fixture, &outer);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let preview = |target: &Path| result(&mut cli(&fixture, &config, target, &["--dry-run"]), 0);
+    let repository = preview(&inner);
+    let file = preview(&note);
+    fs::remove_file(outer.join(".gitignore")).unwrap();
+    let directory = preview(&subdir);
+    for (target, reply) in [(&inner, repository), (&note, file), (&subdir, directory)] {
+        assert_eq!(reply["new"], 1, "{target:?}: {reply}");
+    }
+}
+
+#[test]
+fn plain_walk_excludes_file_and_directory_links() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let plain = fixture.path().join("plain");
+    let checkout = fixture.path().join("checkout");
+    let ignored = checkout.join("private");
+    fs::create_dir_all(plain.join("dir")).unwrap();
+    fs::create_dir_all(&ignored).unwrap();
+    git(&fixture, &checkout, &["init".as_ref()]);
+    fs::write(checkout.join(".gitignore"), "private/\n").unwrap();
+    fs::write(ignored.join("note.md"), "ignored").unwrap();
+    fs::write(plain.join("dir/note.md"), "eligible").unwrap();
+    symlink("dir/note.md", plain.join("link.md")).unwrap();
+    symlink("dir", plain.join("dirlink")).unwrap();
+    symlink(ignored, plain.join("private-link")).unwrap();
+    enable(&fixture, fixture.path());
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let reply = result(&mut cli(&fixture, &config, &plain, &["--dry-run"]), 0);
+    assert_eq!(reply["new"], 1, "{reply}");
+    assert_eq!(reply["excluded"], 3, "{reply}");
+}
+
+fn assert_no_jobs(fixture: &Fixture) {
+    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn sparse_non_cone_refuses_missing_rules_for_directory_file_and_nested_checkout() {
+    let fixture = Fixture::new();
+    let outer = fixture.path().join("outer");
+    let root = outer.join("nested");
+    let docs = root.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    git(&fixture, &outer, &["init".as_ref()]);
+    let setup = |args: &[&str]| {
+        git(
+            &fixture,
+            &root,
+            &args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )
+    };
+    setup(&["init"]);
+    fs::write(root.join(".gitignore"), "private.md\n").unwrap();
+    fs::write(docs.join("tracked.txt"), "keep the directory").unwrap();
+    setup(&["add", "."]);
+    setup(&["commit", "-m", "fixture"]);
+    setup(&["sparse-checkout", "set", "--no-cone", "/docs/"]);
+    assert!(!root.join(".gitignore").exists());
+    let note = docs.join("private.md");
+    fs::write(&note, "ignored").unwrap();
+
+    enable(&fixture, &outer);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let outputs = [&docs, &note, &outer].map(|target| {
+        run::output(
+            cli(&fixture, &config, target, &["--no-wait"])
+                .env("GIT_INDEX_FILE", root.join("missing-index")),
+        )
+    });
+    let exits = outputs.each_ref().map(|output| output.status.code());
+    assert_eq!(exits, [Some(1); 3], "{outputs:?}");
+    for output in outputs {
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["error"]["cause"], "git_selection_failed", "{reply}");
+    }
+    assert_no_jobs(&fixture);
+}
+
+#[test]
+fn sparse_cone_refuses_missing_rules_only_when_the_directory_exists() {
+    let fixture = Fixture::new();
+    let root = fixture.path().join("checkout");
+    let docs = root.join("docs");
+    let y = root.join("y");
+    fs::create_dir_all(&docs).unwrap();
+    fs::create_dir(&y).unwrap();
+    let setup = |args: &[&str]| {
+        git(
+            &fixture,
+            &root,
+            &args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )
+    };
+    setup(&["init"]);
+    fs::write(docs.join(".gitignore"), "local.md\n").unwrap();
+    fs::write(y.join(".gitignore"), "ignored.md\n").unwrap();
+    setup(&["add", "."]);
+    setup(&["commit", "-m", "fixture"]);
+    setup(&["sparse-checkout", "set", "--cone", "--sparse-index", "y"]);
+    assert!(!docs.exists());
+
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("local.md"), "ignored").unwrap();
+    let kept = y.join("keep.md");
+    fs::write(&kept, "eligible").unwrap();
+    fs::write(y.join("ignored.md"), "ignored").unwrap();
+
+    enable(&fixture, &root);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let command = || cli(&fixture, &config, &root, &["--no-wait"]);
+    let reply = result(&mut command(), 1);
+    assert_eq!(reply["error"]["cause"], "git_selection_failed", "{reply}");
+    assert_no_jobs(&fixture);
+
+    fs::remove_dir_all(&docs).unwrap();
+    let reply = result(&mut command(), 3);
+    assert_eq!(reply["jobs"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(
+        reply["jobs"][0]["path"],
+        json!(kept.canonicalize().unwrap())
+    );
+    assert_eq!(reply["excluded"], 2, "{reply}");
+}
+
+#[test]
+fn sparse_guard_recognizes_lowercase_skip_worktree_tag() {
+    let fixture = Fixture::new();
+    let root = fixture.path().join("checkout");
+    fs::create_dir(&root).unwrap();
+    let setup = |args: &[&str]| {
+        git(
+            &fixture,
+            &root,
+            &args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )
+    };
+    setup(&["init"]);
+    let ignore = root.join(".gitignore");
+    fs::write(&ignore, "private.md\n").unwrap();
+    setup(&["add", ".gitignore"]);
+    setup(&["update-index", "--skip-worktree", ".gitignore"]);
+    setup(&["update-index", "--assume-unchanged", ".gitignore"]);
+    assert_eq!(setup(&["ls-files", "-v"]), b"s .gitignore\n");
+    fs::remove_file(&ignore).unwrap();
+    fs::write(root.join("private.md"), "ignored").unwrap();
+
+    enable(&fixture, &root);
+    let server = fixture.start();
+    let config = client_config(&fixture, server.address, "local-token");
+    let reply = result(&mut cli(&fixture, &config, &root, &["--no-wait"]), 1);
+    assert_eq!(reply["error"]["cause"], "git_selection_failed", "{reply}");
+    assert_no_jobs(&fixture);
+}
+
+#[test]
 fn git_selection_failures_stop_before_submission() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -373,6 +553,10 @@ fn git_selection_failures_stop_before_submission() {
     check(&mut command(&root), "git_selection_failed");
     fs::remove_file(&ignore).unwrap();
     let metadata = root.join(".git");
+    let index = metadata.join("index");
+    fs::write(&index, "not an index").unwrap();
+    check(&mut command(&root), "git_selection_failed");
+    fs::remove_file(index).unwrap();
     let git_config = metadata.join("config");
     fs::write(&git_config, "[invalid\n").unwrap();
     check(&mut command(&root), "git_selection_failed");
@@ -382,13 +566,14 @@ fn git_selection_failures_stop_before_submission() {
     fs::remove_file(&metadata).unwrap();
     fs::rename(root.join("hidden-metadata"), &metadata).unwrap();
     check(command(&root).env("PATH", &plain), "git_unavailable");
+    let bin = fixture.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let silent_git = bin.join("git");
+    fs::write(&silent_git, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&silent_git, fs::Permissions::from_mode(0o700)).unwrap();
+    check(command(&root).env("PATH", &bin), "git_selection_failed");
 
-    let db = rusqlite::Connection::open(&fixture.vault).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
-            .unwrap(),
-        0
-    );
+    assert_no_jobs(&fixture);
     let reply = result(command(&plain).env("PATH", &plain), 3);
     assert_eq!(
         reply["jobs"][0]["path"],
