@@ -1494,3 +1494,45 @@ fn malformed_or_bearer_echoing_search_replies_are_refused() {
         }
     }
 }
+
+#[test]
+fn ingest_refusal_after_a_lost_reply_stops_with_unknown_effect() {
+    use crate::paths::{cli, client_config};
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.jsonl"), "synthetic").unwrap();
+    fs::write(root.join("b.md"), "synthetic").unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let (address, _calls) = ingest_peer(4, move |index, request| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match index {
+            0 => path_preview(Value::Null),
+            1 => (200, Value::Null),
+            2 => ingest_reply(&path_failure(
+                "invalid_request",
+                "unsupported_session_format",
+                "permanent",
+                "not_applied",
+            )),
+            _ => {
+                let mut receipt = path_receipt(request);
+                receipt["state"] = json!("succeeded");
+                receipt["lexical"] = json!("ready");
+                receipt["semantic"] = json!("ready");
+                receipt["sources"][0]["lexical"] = json!("ready");
+                receipt["sources"][0]["semantic"] = json!("ready");
+                ingest_reply(&receipt)
+            }
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(&mut cli(&fixture, &config, &root, &["--no-wait"]));
+    assert_eq!(output.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["effect"], "unknown");
+    assert_eq!(reply["jobs"], json!([]));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}

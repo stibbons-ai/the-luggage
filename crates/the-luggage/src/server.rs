@@ -1061,6 +1061,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn full_path_queue_leaves_every_other_queue_its_small_permits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &temp.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
+        let state = http(
+            Credentials {
+                main: Sha256::digest("main").into(),
+                paths: Some((Sha256::digest("paths").into(), ApprovedRoots(vec![].into()))),
+            },
+            &Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            ),
+            CancellationToken::new(),
+            None,
+            BODY_DEADLINE,
+        );
+        let _paths = state
+            .small
+            .clone()
+            .try_acquire_many_owned(tools::OPERATION_CAPACITY as u32)
+            .unwrap();
+        // Submissions, status, search and semantic search admit eight calls each.
+        for index in 0..4 * tools::OPERATION_CAPACITY {
+            match state.small.clone().try_acquire_owned() {
+                Ok(permit) => std::mem::forget(permit),
+                Err(_) => panic!("ordinary call {index} refused: body_pool_full"),
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn chunked_path_call_refuses_when_no_small_permit_is_free() {
         let temp = tempfile::tempdir().unwrap();
