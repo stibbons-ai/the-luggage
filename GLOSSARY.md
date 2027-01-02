@@ -24,8 +24,14 @@ _Avoid_: Wing, tenant
 **Ingestion route**:
 The rule that selects a destination vault for incoming sources. A route grants no access and does not move previously stored content.
 
+**Approved root**:
+A server-configured directory under which the path token permits local file ingestion.
+
+**Path token**:
+A separate credential that permits server-local file ingestion under approved roots and ordinary MCP operations.
+
 **Exclusion**:
-An ingestion rule that skips matching inputs unless a later inclusion reverses it.
+An ingestion rule that skips matching inputs unless a later inclusion reverses it. Ingestion also counts links and unsupported files as excluded.
 
 **Denial**:
 A mandatory rule that bars matching inputs from ingestion regardless of inclusion rules.

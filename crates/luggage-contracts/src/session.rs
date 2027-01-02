@@ -6,6 +6,103 @@ use luggage_domain::{
     SourceType,
 };
 
+pub fn preview_contract(store: &impl IngestionStore) {
+    use luggage_application::SourceChange::{Modified, New, Unchanged};
+    use luggage_domain::{DomainError, EffectStatus};
+
+    let prepare = |key: &str, hash, text: &[u8], kind| PreparedSource {
+        key: SourceKey::new(key.into()).unwrap(),
+        hash: ContentHash::new([hash; 32]),
+        content: text.to_vec(),
+        kind,
+        head_len: 0,
+        index: 1,
+    };
+    let markdown = |hash| prepare("notes", hash, b"notes", SourceType::Markdown);
+    let session = |hash, body: &[u8]| prepare("omp:id", hash, body, SourceType::Session);
+    let submit = |id: &str, source: PreparedSource| {
+        store.submit(
+            &RequestId::new(id.into()).unwrap(),
+            &JobId::new(id.into()).unwrap(),
+            &[source],
+        )
+    };
+    let preview = |id: &str, source: &PreparedSource| {
+        store.preview(&RequestId::new(id.into()).unwrap(), source)
+    };
+    for _ in 0..2 {
+        assert_eq!(preview("unused", &markdown(1)).unwrap(), New);
+        assert_eq!(preview("unused", &session(3, b"line\n")).unwrap(), New);
+    }
+    submit("one", markdown(1)).unwrap();
+    assert_eq!(preview("one", &markdown(1)).unwrap(), Unchanged);
+    submit("two", markdown(2)).unwrap();
+    for input in [
+        markdown(2),
+        prepare("changed-key", 1, b"notes", SourceType::Markdown),
+    ] {
+        let refused = DomainError::from(preview("one", &input).unwrap_err());
+        let submit = DomainError::from(submit("one", input).unwrap_err());
+        assert_eq!(
+            (refused.code, refused.cause, refused.effect),
+            (submit.code, "source_set_changed", EffectStatus::NotApplied)
+        );
+    }
+    assert_eq!(preview("one", &markdown(1)).unwrap(), Modified);
+    assert_eq!(preview("unused", &markdown(2)).unwrap(), Unchanged);
+    submit("three", markdown(1)).unwrap();
+    assert_eq!(preview("unused", &markdown(1)).unwrap(), Unchanged);
+
+    let cross_type = || prepare("omp:cross-type", 7, b"line\n", SourceType::Session);
+    let original = submit(
+        "cross-type",
+        prepare("omp:cross-type", 7, b"line\n", SourceType::Markdown),
+    )
+    .unwrap();
+    assert_eq!(submit("cross-type", cross_type()).unwrap(), original);
+    assert_eq!(preview("cross-type", &cross_type()).unwrap(), Unchanged);
+    let refused = DomainError::from(preview("unused", &cross_type()).unwrap_err());
+    assert_eq!(refused.cause, "source_type_mismatch");
+
+    let original = || PreparedSource {
+        head_len: b"first\n".len(),
+        ..session(3, b"first\nline\n")
+    };
+    submit("session", original()).unwrap();
+    let extension = || session(4, b"line\nmore\n");
+    assert_eq!(preview("unused", &extension()).unwrap(), Modified);
+    assert_eq!(preview("unused", &extension()).unwrap(), Modified);
+    submit("extension", extension()).unwrap();
+    let retitled = PreparedSource {
+        head_len: b"later\n".len(),
+        ..session(8, b"later\nline\nmore\nnext\n")
+    };
+    assert_eq!(preview("retitled", &retitled).unwrap(), Modified);
+    submit("retitled", retitled).unwrap();
+    assert_eq!(preview("session", &original()).unwrap(), Unchanged);
+    for (input, cause) in [
+        (session(5, b"wrong\n"), "session_prefix_mismatch"),
+        (session(6, b"line\n"), "session_shorter_than_stored"),
+        (
+            prepare("omp:id", 3, b"line\n", SourceType::Markdown),
+            "source_type_mismatch",
+        ),
+    ] {
+        let preview = DomainError::from(preview("unused", &input).unwrap_err());
+        let submit = DomainError::from(submit("refused", input).unwrap_err());
+        assert_eq!(
+            (
+                preview.code,
+                preview.cause,
+                preview.effect,
+                preview.source_index
+            ),
+            (submit.code, cause, EffectStatus::NotApplied, Some(1))
+        );
+        assert_eq!(preview.cause, submit.cause);
+    }
+}
+
 pub fn session_custody_contract(store: &impl IngestionStore) {
     use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
 

@@ -6,6 +6,14 @@ struct FailingStore(StoreFailure);
 const ADAPTER_DIAGNOSTIC: i32 = 1234;
 
 impl IngestionStore for FailingStore {
+    fn preview(
+        &self,
+        _: &RequestId,
+        _: &PreparedSource,
+    ) -> Result<luggage_application::SourceChange, StoreError> {
+        Err(StoreError::submit(self.0).with_diagnostic_code(Some(ADAPTER_DIAGNOSTIC)))
+    }
+
     fn submit(
         &self,
         _: &RequestId,

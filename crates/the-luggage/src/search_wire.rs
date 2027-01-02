@@ -8,7 +8,7 @@ use luggage_domain::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::wire;
+use crate::wire::{self, supplied};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +28,6 @@ struct Arguments {
     recorded_from_unix_ms: Option<i64>,
     #[serde(default, deserialize_with = "supplied")]
     recorded_until_unix_ms: Option<i64>,
-}
-
-fn supplied<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
 }
 
 fn invalid(cause: &'static str) -> DomainError {

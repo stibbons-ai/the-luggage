@@ -1,6 +1,6 @@
 # Ingest append-only harness sessions
 
-Status: Accepted; amends [ADR 0015](0015-separate-source-identity-from-content.md), [ADR 0035](0035-confirm-semantic-indexing-before-success.md), [ADR 0036](0036-implement-scoped-hybrid-search.md) and [ADR 0037](0037-retry-failed-source-revisions.md).
+Status: Accepted; amends [ADR 0015](0015-separate-source-identity-from-content.md), [ADR 0035](0035-confirm-semantic-indexing-before-success.md), [ADR 0036](0036-implement-scoped-hybrid-search.md) and [ADR 0037](0037-retry-failed-source-revisions.md); amended by [ADR 0039](0039-ingest-approved-server-paths.md).
 
 MCP `luggage_ingest` takes complete supplied text. Each source can specify `type: markdown` (the default, with a required `key`) or `type: session` (with no `key`). Markdown and session revisions cannot share a key. The server recognizes sessions through a synchronous application port implemented in `luggage-session`, which also extracts memories. The binary selects the extractor by the stored source type. The session adapter derives `omp:<id>`, `claude-code:<sessionId>` or `claude-code:<sessionId>:<agentId>`, following [ADR 0016](0016-let-source-adapters-define-identity.md). The first Claude Code message determines whether the file is a subagent session, using `isSidechain` and `agentId`. It does not depend on when or where the file was read. A Claude Code `sessionId` containing `:` is unsupported: otherwise a main session could share a subagent's key.
 

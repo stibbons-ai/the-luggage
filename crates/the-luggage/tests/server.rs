@@ -1,5 +1,7 @@
 #[path = "server/corpus.rs"]
 mod corpus;
+#[path = "server/paths.rs"]
+mod paths;
 #[path = "server/peer.rs"]
 mod peer;
 #[path = "server/refusals.rs"]

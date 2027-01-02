@@ -23,6 +23,22 @@ pub(crate) fn decoded_job_error(
     decoded["error"].clone()
 }
 
+pub(crate) fn decode_ingest_failure(error: &DomainError) -> serde_json::Value {
+    let id = luggage_domain::RequestId::new("attempt".into()).unwrap();
+    let reply = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+        "isError":true,"structuredContent":crate::wire::error(error)
+    }});
+    let (success, decoded) = super::reply::decode(
+        reply.to_string().as_bytes(),
+        true,
+        super::Expected::Ingest(&id),
+        "example-credential",
+    )
+    .unwrap();
+    assert!(!success);
+    decoded["error"].clone()
+}
+
 const CHUNKED: &str = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n2\r\nef\r\n0\r\n\r\n";
 const PARTIAL: &str =
     "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 6\r\n\r\nab";

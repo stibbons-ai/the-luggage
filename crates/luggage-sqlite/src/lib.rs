@@ -10,7 +10,8 @@ use std::{
 };
 
 use luggage_application::{
-    IngestionStore, PreparedSource, RevisionAttempt, StoreError, StoreFailure, VaultId,
+    IngestionStore, PreparedSource, RevisionAttempt, SourceChange, StoreError, StoreFailure,
+    VaultId,
 };
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EmbeddingModel, JobId, LexicalState, RequestId,
@@ -151,6 +152,37 @@ impl SqliteStore {
             sources,
         })
     }
+
+    fn replay(
+        &self,
+        db: &Connection,
+        request_id: &RequestId,
+        sources: &[PreparedSource],
+    ) -> Result<Option<AcceptedJob>, StoreError> {
+        let prior: Option<String> = db
+            .query_row(
+                "SELECT id FROM jobs WHERE request_id=?1",
+                [request_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| failure(error, StoreError::submit))?;
+        let Some(prior) = prior else {
+            return Ok(None);
+        };
+        let prior = JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
+        let job = self.receipt(db, prior, StoreError::submit)?;
+        if sources.len() != job.sources.len()
+            || job.sources.iter().any(|stored| {
+                !sources
+                    .iter()
+                    .any(|input| input.key == stored.key && input.hash == stored.hash)
+            })
+        {
+            return Err(StoreError::submit(StoreFailure::Conflict));
+        }
+        Ok(Some(job))
+    }
 }
 
 impl IngestionStore for SqliteStore {
@@ -168,28 +200,7 @@ impl IngestionStore for SqliteStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(before_commit)?;
-        let prior: Option<String> = tx
-            .query_row(
-                "SELECT id FROM jobs WHERE request_id=?1",
-                [request_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(before_commit)?;
-        if let Some(prior) = prior {
-            let prior =
-                JobId::new(prior).ok_or_else(|| StoreError::submit(StoreFailure::Corrupt))?;
-            let job = self.receipt(&tx, prior, StoreError::submit)?;
-            let mut submitted = sources.iter().collect::<Vec<_>>();
-            submitted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            if submitted.len() != job.sources.len()
-                || submitted
-                    .iter()
-                    .zip(&job.sources)
-                    .any(|(a, b)| a.key != b.key || a.hash != b.hash)
-            {
-                return Err(StoreError::submit(StoreFailure::Conflict));
-            }
+        if let Some(job) = self.replay(&tx, request_id, sources)? {
             return Ok(job);
         }
         tx.execute(
@@ -234,27 +245,15 @@ impl IngestionStore for SqliteStore {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
                     .map_err(before_commit)?;
-                if kind != input.kind.as_str() {
-                    return Err(StoreError::submit(StoreFailure::SourceTypeMismatch(
-                        input.index,
-                    )));
-                }
+                check_source_type(&kind, input)?;
                 let new_revision: Option<i64> = revision
                     .query_row(params![source_id, hash, job_id.as_str()], |row| row.get(0))
                     .optional()
                     .map_err(before_commit)?;
                 if let Some(id) = new_revision {
-                    let head_len = if input.kind == SourceType::Session {
-                        input.head_len
-                    } else {
-                        0
-                    };
-                    let (head, body) = input
-                        .content
-                        .split_at_checked(head_len)
-                        .ok_or_else(|| StoreError::submit(StoreFailure::Constraint))?;
+                    let (head, body) = split_original(input)?;
                     let start = if input.kind == SourceType::Session {
-                        session_prefix(&tx, source_id, id, body, input.index)?
+                        session_prefix(&tx, source_id, Some(id), body, input.index)?
                     } else {
                         0
                     };
@@ -278,6 +277,65 @@ impl IngestionStore for SqliteStore {
         tx.commit()
             .map_err(|error| failure(error, StoreError::commit))?;
         Ok(result)
+    }
+
+    fn preview(
+        &self,
+        request_id: &RequestId,
+        source: &PreparedSource,
+    ) -> Result<SourceChange, StoreError> {
+        let sql_error = |error| failure(error, StoreError::submit);
+        let mut db = self
+            .read
+            .lock()
+            .map_err(|_| StoreError::submit(StoreFailure::Other))?;
+        let tx = db.transaction().map_err(sql_error)?;
+        let replayed = self.replay(&tx, request_id, std::slice::from_ref(source))?;
+        let stored: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, type FROM sources WHERE key=?1",
+                [source.key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((id, kind)) = stored else {
+            return Ok(SourceChange::New);
+        };
+        if replayed.is_none() {
+            check_source_type(&kind, source)?;
+        }
+        let hash = source.hash.as_bytes();
+        let same = match source.kind {
+            SourceType::Markdown => tx
+                .query_row(
+                    "SELECT r.hash=?2 FROM job_revisions jr
+                     JOIN jobs j ON j.id=jr.job_id JOIN revisions r ON r.id=jr.revision_id
+                     WHERE jr.source_id=?1 ORDER BY j.sequence DESC LIMIT 1",
+                    params![id, hash],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error)?,
+            SourceType::Session => {
+                let known = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM revisions WHERE source_id=?1 AND hash=?2)",
+                        params![id, hash],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error)?;
+                if !known {
+                    let (_, body) = split_original(source)?;
+                    session_prefix(&tx, id, None, body, source.index)?;
+                }
+                known
+            }
+        };
+        Ok(if same {
+            SourceChange::Unchanged
+        } else {
+            SourceChange::Modified
+        })
     }
 
     fn job(&self, job_id: &JobId) -> Result<AcceptedJob, StoreError> {
@@ -334,10 +392,31 @@ impl IngestionStore for SqliteStore {
     }
 }
 
+fn check_source_type(kind: &str, input: &PreparedSource) -> Result<(), StoreError> {
+    if kind != input.kind.as_str() {
+        return Err(StoreError::submit(StoreFailure::SourceTypeMismatch(
+            input.index,
+        )));
+    }
+    Ok(())
+}
+
+fn split_original(input: &PreparedSource) -> Result<(&[u8], &[u8]), StoreError> {
+    let head_len = if input.kind == SourceType::Session {
+        input.head_len
+    } else {
+        0
+    };
+    input
+        .content
+        .split_at_checked(head_len)
+        .ok_or_else(|| StoreError::submit(StoreFailure::Constraint))
+}
+
 fn session_prefix(
     db: &Connection,
     source: i64,
-    revision: i64,
+    revision: Option<i64>,
     body: &[u8],
     index: u8,
 ) -> Result<usize, StoreError> {
@@ -346,7 +425,7 @@ fn session_prefix(
         .prepare(
             "SELECT o.start, o.original FROM revisions r
          LEFT JOIN originals o ON o.revision_id=r.id
-         WHERE r.source_id=?1 AND r.id<?2 ORDER BY r.id",
+         WHERE r.source_id=?1 AND (?2 IS NULL OR r.id<?2) ORDER BY r.id",
         )
         .map_err(sql_error)?;
     let mut rows = statement

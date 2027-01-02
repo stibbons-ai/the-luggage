@@ -1,5 +1,7 @@
 # Keep V1 ingestion and destructive operations within explicit boundaries
 
+Status: Amended by [ADR 0039](0039-ingest-approved-server-paths.md).
+
 Ollama or Qdrant outages do not block acceptance if all required originals are durably stored. Never acknowledge acceptance if the vault is unavailable, storage cannot commit or the source set is incomplete. Agent-triggered file and session ingestion counts as automatic: require trusted routing or an explicitly authorized destination, not a profile default. Remote MCP cannot read server files by default. Allow server-local ingestion only under explicitly approved roots.
 
 Collections can span projects, never vaults. Deletion granularity follows [ADR 0025](0025-limit-forgetting-to-managed-data.md).

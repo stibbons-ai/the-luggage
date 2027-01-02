@@ -92,7 +92,10 @@ pub(super) fn read_call(reader: &mut BufReader<std::net::TcpStream>) -> Value {
     let call: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(call["method"], "tools/call");
     let tool = call["params"]["name"].as_str().unwrap();
-    assert!(["luggage_job", "luggage_search"].contains(&tool), "{tool}");
+    assert!(
+        ["luggage_job", "luggage_search", "luggage_ingest"].contains(&tool),
+        "{tool}"
+    );
     call
 }
 
@@ -134,6 +137,723 @@ fn without(mut value: Value, parent: &str, field: &str) -> Value {
     let parent = value.pointer_mut(parent).unwrap().as_object_mut().unwrap();
     assert!(parent.remove(field).is_some());
     value
+}
+
+fn ingest_peer(
+    count: usize,
+    mut respond: impl FnMut(usize, &Value) -> (u16, Value) + Send + 'static,
+) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Value>) {
+    let listener = run::with_spawn_lock(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    let address = listener.local_addr().unwrap();
+    let (send, calls) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for index in 0..count {
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = BufReader::new(socket);
+            let request = read_call(&mut socket);
+            let (status, reply) = respond(index, &request);
+            send.send(request).unwrap();
+            let body = reply.to_string();
+            let (body, length) = if reply.is_null() {
+                ("{", 20) // 200 dropped partway through its body
+            } else {
+                (body.as_str(), body.len())
+            };
+            write!(socket.get_mut(), "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        }
+    });
+    (address, calls)
+}
+
+fn ingest_reply(reply: &Value) -> (u16, Value) {
+    (
+        200,
+        envelope(structured(reply.get("error").is_some(), reply)),
+    )
+}
+
+fn path_preview(change: Value) -> (u16, Value) {
+    ingest_reply(&json!({"schema_version":1,"vault":"work","change":change}))
+}
+
+fn path_receipt(request: &Value) -> Value {
+    let mut reply = receipt();
+    reply["request_id"] = request["params"]["arguments"]["request_id"].clone();
+    reply
+}
+
+#[test]
+fn ingest_stalled_submissions_stop_at_retry_deadline() {
+    use std::{io::ErrorKind, process::Stdio, sync::mpsc, time::Instant};
+
+    use crate::paths::{cli, client_config};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let listener = run::with_spawn_lock(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let config = client_config(&fixture, listener.local_addr().unwrap(), "token");
+
+    let (stop, stopped) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(43);
+        let mut calls = Vec::new();
+        let mut held = Vec::new();
+        while Instant::now() < deadline {
+            let socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if stopped.recv_timeout(Duration::from_millis(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            let mut socket = BufReader::new(socket);
+            calls.push(read_call(&mut socket));
+            if calls.len() == 1 {
+                socket
+                    .get_mut()
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let (status, reply) = path_preview(Value::Null);
+                let body = reply.to_string();
+                write!(socket.get_mut(), "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                held.push(socket);
+            }
+        }
+        calls
+    });
+
+    let started = Instant::now();
+    let mut child = run::spawn(
+        cli(&fixture, &config, &note, &["--no-wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    run::wait(&mut child, Duration::from_secs(40));
+    let elapsed = started.elapsed();
+    let output = child.wait_with_output().unwrap();
+    drop(stop);
+    let calls = peer.join().unwrap();
+
+    assert!(
+        (Duration::from_secs(29)..=Duration::from_secs(34)).contains(&elapsed),
+        "CLI ended after {elapsed:?}, {} calls: {output:?}",
+        calls.len()
+    );
+    let [preflight, first, second, third] = calls.as_slice() else {
+        panic!("expected preflight and three submissions, got {calls:?}");
+    };
+    assert_eq!(preflight["params"]["arguments"]["dry_run"], true);
+    let args = &first["params"]["arguments"];
+    assert_eq!(args["path"], json!(note.canonicalize().unwrap()));
+    assert_eq!(args["dry_run"], false);
+    assert_eq!(second["params"]["arguments"], *args);
+    assert_eq!(third["params"]["arguments"], *args);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["jobs"], json!([]), "{reply}");
+    assert_eq!(reply["error"]["cause"], "client_deadline", "{reply}");
+    assert_eq!(reply["error"]["effect"], "unknown", "{reply}");
+    assert_eq!(reply["error"]["request_id"], args["request_id"], "{reply}");
+}
+
+#[test]
+fn ingest_observation_retries_overload() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let mut receipt = Value::Null;
+    let (address, _calls) = ingest_peer(4, move |index, request| match index {
+        0 => path_preview(Value::Null),
+        1 => {
+            receipt = path_receipt(request);
+            ingest_reply(&receipt)
+        }
+        2 => (
+            503,
+            json!({"schema_version":1,"error":{
+                "code":"overloaded","operation":"http","cause":"body_pool_full",
+                "retryability":"retryable","effect":"not_applied"
+            }}),
+        ),
+        _ => {
+            receipt["state"] = json!("succeeded");
+            receipt["lexical"] = json!("ready");
+            receipt["semantic"] = json!("ready");
+            receipt["sources"][0]["lexical"] = json!("ready");
+            receipt["sources"][0]["semantic"] = json!("ready");
+            ingest_reply(&receipt)
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &[]), 0);
+    assert_eq!(reply["state"], "succeeded", "{reply}");
+}
+
+#[test]
+fn ingest_readable_output_reports_dry_run_counts() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(root.join(name), "synthetic").unwrap();
+    }
+    let (address, _calls) = ingest_peer(4, |index, _| {
+        let changes = [None, Some("new"), Some("new"), Some("modified")];
+        path_preview(json!(changes[index]))
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&root)
+            .args(["--dry-run", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Dry run: 2 new, 1 modified, 0 unchanged"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn ingest_readable_output_reports_state_and_escapes_job_path() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("line\nbreak.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, _calls) = ingest_peer(2, |index, request| match index {
+        0 => path_preview(Value::Null),
+        _ => ingest_reply(&path_receipt(request)),
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(note.canonicalize().unwrap())
+            .args(["--no-wait", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let path = format!(
+        "  {}/line\\nbreak.md",
+        fixture.path().canonicalize().unwrap().display()
+    );
+    assert!(
+        stdout.lines().any(|line| line == "Ingestion: accepted"),
+        "{stdout}"
+    );
+    assert!(stdout.lines().any(|line| line == path), "{stdout}");
+}
+
+#[test]
+fn ingest_readable_output_reports_counts_receipt_and_refusal() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    for name in ["accepted.md", "refused.jsonl", "excluded.txt"] {
+        fs::write(root.join(name), "synthetic").unwrap();
+    }
+    let job = receipt();
+    let job_id = job["job_id"].as_str().unwrap();
+    let (address, calls) = ingest_peer(3, |index, request| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else if request["params"]["arguments"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/refused.jsonl")
+        {
+            ingest_reply(&path_failure(
+                "source_conflict",
+                "session_prefix_mismatch",
+                "permanent",
+                "not_applied",
+            ))
+        } else {
+            ingest_reply(&path_receipt(request))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&root)
+            .args(["--no-wait", "--config"])
+            .arg(config)
+            .env("HOME", fixture.path())
+            .env_remove("XDG_CONFIG_HOME"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refused = (0..3)
+        .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+        .find(|call| {
+            call["params"]["arguments"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/refused.jsonl")
+        })
+        .unwrap();
+    let id = refused["params"]["arguments"]["request_id"]
+        .as_str()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Vault work: 3 discovered, 1 excluded"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Job {job_id}: accepted")),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("source_conflict (session_prefix_mismatch,"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("request_id: {id}")), "{stderr}");
+}
+
+#[test]
+fn ingest_observation_keeps_last_valid_receipt_on_immutable_field_changes() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let mut extra_source = receipt()["sources"][0].clone();
+    extra_source["key"] = json!("another");
+    for (field, value) in [
+        ("/accepted_at_unix_ms", json!(2)),
+        ("/sources/0/key", json!("different")),
+        ("/sources/0/sha256", json!("cd".repeat(32))),
+        ("/sources/0/bytes", json!(4)),
+        ("/sources", json!([receipt()["sources"][0], extra_source])),
+    ] {
+        let mut original = Value::Null;
+        let (address, calls) = ingest_peer(3, move |index, request| match index {
+            0 => path_preview(Value::Null),
+            1 => {
+                original = path_receipt(request);
+                ingest_reply(&original)
+            }
+            _ => {
+                assert_eq!(request["params"]["arguments"]["job_id"], original["job_id"]);
+                let mut changed = with(original.clone(), field, value.clone());
+                changed["state"] = json!("succeeded");
+                changed["lexical"] = json!("ready");
+                changed["semantic"] = json!("ready");
+                for source in changed["sources"].as_array_mut().unwrap() {
+                    source["lexical"] = json!("ready");
+                    source["semantic"] = json!("ready");
+                }
+                ingest_reply(&changed)
+            }
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &note, &[]), 3);
+        let sent: Vec<_> = (0..3)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        assert_eq!(
+            reply["jobs"][0]["receipt"],
+            path_receipt(&sent[1]),
+            "{field}"
+        );
+        assert_eq!(reply["state"], "accepted", "{field}");
+        assert_eq!(
+            reply["error"]["cause"], "invalid_server_response",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn ingest_uncertain_writes_keep_the_original_request_id() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    for scenario in ["truncated", "wrong_vault", "invalid_reply"] {
+        let lost_response = scenario == "truncated";
+        let count = if lost_response { 3 } else { 2 };
+        let (address, calls) = ingest_peer(count, move |index, request| match index {
+            0 => path_preview(Value::Null),
+            1 if lost_response => (200, Value::Null),
+            1 if scenario == "invalid_reply" => (200, json!({})),
+            1 => ingest_reply(&with(path_receipt(request), "/vault", json!("wrong"))),
+            _ => (
+                401,
+                json!({"schema_version":1,"error":{
+                    "code":"unauthorized","operation":"http","cause":"invalid_bearer",
+                    "retryability":"permanent","effect":"not_applied"
+                }}),
+            ),
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &note, &["--no-wait"]), 1);
+        let sent: Vec<_> = (0..count)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        let id = &sent[1]["params"]["arguments"]["request_id"];
+        assert_ne!(*id, sent[0]["params"]["arguments"]["request_id"]);
+        assert_eq!(reply["error"]["effect"], "unknown");
+        assert_eq!(reply["error"]["request_id"], *id);
+        assert_eq!(
+            reply["error"]["cause"],
+            if lost_response {
+                "invalid_bearer"
+            } else {
+                "invalid_server_response"
+            }
+        );
+        assert_eq!(reply["jobs"], json!([]));
+        if lost_response {
+            assert_eq!(
+                sent[2]["params"]["arguments"],
+                sent[1]["params"]["arguments"]
+            );
+        }
+    }
+}
+
+fn path_failure(code: &str, cause: &str, retryability: &str, effect: &str) -> Value {
+    json!({"schema_version":1,"error":{
+        "code":code,"operation":"ingest","cause":cause,"retryability":retryability,"effect":effect
+    }})
+}
+
+#[test]
+fn ingest_distinguishes_fatal_stops_refusals_and_pending_acceptance() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    let paths = ["a.md", "b.md", "c.md"].map(|name| root.join(name));
+    for path in &paths {
+        fs::write(path, "synthetic").unwrap();
+    }
+    for (steps, expected_jobs, expected_refusals, fatal, flags) in [
+        (
+            &["fatal"][..],
+            0,
+            &[][..],
+            Some("storage_other"),
+            &["--no-wait"][..],
+        ),
+        (
+            &["accept", "fatal"][..],
+            1,
+            &[][..],
+            Some("storage_other"),
+            &["--no-wait"][..],
+        ),
+        (
+            &["accept", "fatal"][..],
+            1,
+            &[][..],
+            Some("storage_other"),
+            &[][..],
+        ),
+        (
+            &["accept", "conflict", "size"][..],
+            1,
+            &["source_conflict", "payload_too_large"][..],
+            None,
+            &["--no-wait"][..],
+        ),
+        (
+            &["conflict", "size", "accept"][..],
+            1,
+            &["source_conflict", "payload_too_large"][..],
+            None,
+            &["--no-wait"][..],
+        ),
+        (
+            &["applied"][..],
+            0,
+            &[][..],
+            Some("write_completed"),
+            &["--no-wait"][..],
+        ),
+    ] {
+        let count = steps.len() + 1;
+        let (address, calls) = ingest_peer(count, move |index, request| {
+            if index == 0 {
+                return path_preview(Value::Null);
+            }
+            ingest_reply(&match steps[index - 1] {
+                "accept" => path_receipt(request),
+                "conflict" => path_failure(
+                    "source_conflict",
+                    "session_prefix_mismatch",
+                    "permanent",
+                    "not_applied",
+                ),
+                "size" => path_failure(
+                    "payload_too_large",
+                    "path_too_large",
+                    "permanent",
+                    "not_applied",
+                ),
+                "applied" => {
+                    path_failure("storage_failed", "write_completed", "retryable", "applied")
+                }
+                _ => path_failure(
+                    "storage_failed",
+                    "storage_other",
+                    "permanent",
+                    "not_applied",
+                ),
+            })
+        });
+        let config = client_config(&fixture, address, "token");
+        let reply = result(&mut cli(&fixture, &config, &root, flags), 1);
+        let sent: Vec<_> = (0..count)
+            .map(|_| calls.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        assert!(
+            sent.iter()
+                .all(|call| call["params"]["name"] == "luggage_ingest")
+        );
+        for (request, wanted) in sent[1..].iter().zip(&paths) {
+            assert_eq!(
+                request["params"]["arguments"]["path"],
+                json!(wanted.canonicalize().unwrap())
+            );
+        }
+        let jobs = reply["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), expected_jobs, "{reply}");
+        for (index, _) in steps
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| **action == "accept")
+        {
+            assert_eq!(jobs[0]["receipt"], path_receipt(&sent[index + 1]));
+        }
+        assert_eq!(
+            reply["state"],
+            if expected_jobs == 0 {
+                "nothing_accepted"
+            } else {
+                "accepted"
+            }
+        );
+        let refused: Vec<_> = reply["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["error"]["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(refused, expected_refusals);
+        let mut refusals = reply["refused"].as_array().unwrap().iter();
+        for (step, request) in steps.iter().zip(&sent[1..]) {
+            if matches!(*step, "conflict" | "size") {
+                assert_eq!(
+                    refusals.next().unwrap()["error"]["request_id"],
+                    request["params"]["arguments"]["request_id"]
+                );
+            }
+        }
+        assert_eq!(reply["error"]["cause"].as_str(), fatal);
+        if fatal.is_some() {
+            assert_eq!(
+                reply["error"]["request_id"],
+                sent.last().unwrap()["params"]["arguments"]["request_id"]
+            );
+        }
+        if steps == ["applied"] {
+            assert_eq!(reply["error"]["effect"], "applied");
+        }
+    }
+}
+
+#[test]
+fn ingest_readable_applied_error_reports_the_sent_id_without_replaying() {
+    use crate::paths::client_config;
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(2, |index, _| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else {
+            ingest_reply(&path_failure(
+                "storage_failed",
+                "write_completed",
+                "retryable",
+                "applied",
+            ))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&note)
+            .args(["--no-wait", "--config"])
+            .arg(config),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sent = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let id = sent["params"]["arguments"]["request_id"].as_str().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("write_completed, retryable, applied"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("request_id: {id}")), "{stderr}");
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn ingest_dry_run_replays_request_without_unknown_effect() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(3, |index, _| match index {
+        0 => path_preview(Value::Null),
+        1 => (200, Value::Null),
+        _ => (
+            401,
+            with(
+                path_failure("unauthorized", "invalid_bearer", "permanent", "not_applied"),
+                "/error/operation",
+                json!("http"),
+            ),
+        ),
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
+    let first = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let attempted = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        calls.recv_timeout(Duration::from_secs(2)).unwrap(),
+        attempted
+    );
+    assert_ne!(
+        first["params"]["arguments"]["request_id"],
+        attempted["params"]["arguments"]["request_id"]
+    );
+    assert_eq!(reply["error"]["effect"], "not_applied", "{reply}");
+    assert_eq!(reply["error"]["cause"], "invalid_bearer");
+    assert_eq!(reply["new"], 0);
+}
+
+#[test]
+fn ingest_dry_run_rejects_mismatched_vault() {
+    use crate::paths::{cli, client_config, result};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("note.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, _calls) = ingest_peer(2, |index, _| {
+        if index == 0 {
+            path_preview(Value::Null)
+        } else {
+            ingest_reply(&json!({"schema_version":1,"vault":"another","change":"new"}))
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let reply = result(&mut cli(&fixture, &config, &note, &["--dry-run"]), 1);
+    assert_eq!(reply["error"]["effect"], "not_applied", "{reply}");
+    assert_eq!(reply["error"]["cause"], "invalid_server_response");
+    assert_eq!(reply["new"], 0);
+}
+
+#[test]
+fn ingest_readable_output_escapes_paths_and_bad_targets_fail_before_the_peer() {
+    use crate::paths::{cli, client_config, result};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let fixture = Fixture::new();
+    let note = fixture.path().join("private-line\nbreak.md");
+    fs::write(&note, "synthetic").unwrap();
+    let (address, calls) = ingest_peer(2, |index, _| match index {
+        0 => path_preview(Value::Null),
+        _ => ingest_reply(&path_failure(
+            "source_conflict",
+            "session_prefix_mismatch",
+            "permanent",
+            "not_applied",
+        )),
+    });
+    let config = client_config(&fixture, address, "token");
+
+    for args in [
+        ["--dry-run", "--dry-run"].as_slice(),
+        &["--unknown"],
+        &["--config"],
+    ] {
+        let output = run::output(
+            Command::new(env!("CARGO_BIN_EXE_luggage"))
+                .arg("ingest")
+                .arg(&note)
+                .args(args),
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    for (path, cause) in [
+        (fixture.path().join("missing.md"), "path_unresolvable"),
+        (
+            Path::new(OsStr::from_bytes(b"invalid-\xff.md")).to_owned(),
+            "path_not_utf8",
+        ),
+    ] {
+        let reply = result(&mut cli(&fixture, &config, &path, &["--dry-run"]), 1);
+        assert_eq!(reply["error"]["cause"], cause);
+    }
+    let output = run::output(
+        Command::new(env!("CARGO_BIN_EXE_luggage"))
+            .arg("ingest")
+            .arg(&note)
+            .args(["--no-wait", "--config"])
+            .arg(&config),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("private-line\\nbreak.md: refused"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("private-line\nbreak.md"), "{stdout}");
+    for _ in 0..2 {
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
 }
 
 #[test]
@@ -773,4 +1493,46 @@ fn malformed_or_bearer_echoing_search_replies_are_refused() {
             assert!(!printed.to_string().contains(token));
         }
     }
+}
+
+#[test]
+fn ingest_refusal_after_a_lost_reply_stops_with_unknown_effect() {
+    use crate::paths::{cli, client_config};
+
+    let fixture = Fixture::new();
+    let root = fixture.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.jsonl"), "synthetic").unwrap();
+    fs::write(root.join("b.md"), "synthetic").unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let (address, _calls) = ingest_peer(4, move |index, request| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match index {
+            0 => path_preview(Value::Null),
+            1 => (200, Value::Null),
+            2 => ingest_reply(&path_failure(
+                "invalid_request",
+                "unsupported_session_format",
+                "permanent",
+                "not_applied",
+            )),
+            _ => {
+                let mut receipt = path_receipt(request);
+                receipt["state"] = json!("succeeded");
+                receipt["lexical"] = json!("ready");
+                receipt["semantic"] = json!("ready");
+                receipt["sources"][0]["lexical"] = json!("ready");
+                receipt["sources"][0]["semantic"] = json!("ready");
+                ingest_reply(&receipt)
+            }
+        }
+    });
+    let config = client_config(&fixture, address, "token");
+    let output = run::output(&mut cli(&fixture, &config, &root, &["--no-wait"]));
+    assert_eq!(output.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["effect"], "unknown");
+    assert_eq!(reply["jobs"], json!([]));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

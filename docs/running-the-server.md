@@ -30,7 +30,7 @@ In version 7, read `originals.head` for the selected revision. For Markdown, app
 
 Keep normal clients disconnected from the new server until the old jobs are recreated and checked. Recreate them in ascending `jobs.sequence` order for versions 2–7, or `jobs.rowid` for version 1. Reuse each job's original `jobs.request_id`; receipts get new job IDs and acceptance times. Recovered memories therefore get new recording times too: the recording filters see the recovery, not the original dates. If a historical job exceeds today's 16-source limit, divide it into consecutive batches. Use its original request ID for the first batch and stable new IDs that do not collide with any saved request ID for the others. Never put two revisions of the same source in the same request. After ingesting, compare each receipt's `sha256` to `lower(hex(revisions.hash))`. [Run the semantic indexing peers](#run-the-semantic-indexing-peers) and wait until neither `lexical` nor `semantic` is `pending`, then check each receipt for failed sources. Replaying jobs out of order can make an older Markdown revision active or prevent accepting a session prefix. Do not sort by `revisions.id` (returning content reuses its revision) or `accepted_at_unix_ms` (times can tie or go backwards).
 
-Configure exactly one vault and one token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. `localhost`, `127.0.0.1` and `::1` remain allowed for the local CLI; any other loopback address, such as `127.0.0.2`, needs its own entry. Requests with an `Origin` header are refused.
+Configure exactly one vault and one ordinary token reference (`token_file` or `token_env`, which names an environment variable). No inline tokens. Restart after config changes. For network access, terminate HTTPS at a reverse proxy and set `allowed_hosts` before `[vaults.*]` in `server.toml` to the hostnames the proxy forwards. `localhost`, `127.0.0.1` and `::1` remain allowed for the local CLI; any other loopback address, such as `127.0.0.2`, needs its own entry. Requests with an `Origin` header are refused.
 
 Save `$HOME/.config/luggage/client.toml`:
 
@@ -39,7 +39,7 @@ url = "http://127.0.0.1:7414/mcp" # default
 token_file = "/Users/me/.config/luggage/token"
 ```
 
-The CLI only connects to plain HTTP on loopback. `serve`, `job` and `search` accept `--config P` to select a different file.
+The CLI only connects to plain HTTP on loopback. `serve`, `ingest`, `job` and `search` accept `--config P` to select a different file.
 
 ## Run the semantic indexing peers
 
@@ -68,11 +68,11 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/luggage/token")" |
 
 A receipt in `result.structuredContent` confirms custody of the listed originals, not search readiness. Keep the request ID across retries: identical keys and content return the same job and its current readiness; different input returns `request_conflict`. Submit at most 16 sources per job. Larger lists return `invalid_request` with cause `too_many_sources`, permanent and not applied. The separate 32 MiB request body limit returns `payload_too_large`.
 
-For Markdown, supply a `key` and `content`; `type: markdown` is optional. For Claude Code and omp, send the complete newline-terminated JSONL file as `{"type":"session","content":"…"}` with no `key`. The server returns its key (`omp:<id>`, `claude-code:<sessionId>` or `claude-code:<sessionId>:<agentId>`). Submit the complete file again under a new request ID when the session grows. The encoded request must fit the 32 MiB limit, so JSON escaping reduces the usable file size. Once it exceeds that limit even when sent alone, the session can no longer be updated (`payload_too_large`). The server verifies the saved prefix, excluding omp's mutable title line, and retains and indexes only the new body bytes. The receipt gives the byte count and SHA-256 of the entire submitted original.
+For Markdown, supply a `key` and `content`; `type: markdown` is optional. For Claude Code and omp, send the complete newline-terminated JSONL file as `{"type":"session","content":"…"}` with no `key`. The server returns its key (`omp:<id>`, `claude-code:<sessionId>` or `claude-code:<sessionId>:<agentId>`). Submit the complete file again under a new request ID when the session grows. The encoded request must fit the 32 MiB limit, so JSON escaping reduces the usable file size. If the encoded request exceeds that limit even when sent alone, use [server-local ingestion](#ingest-server-local-files) to update the session until the raw file itself exceeds 32 MiB. The server verifies the saved prefix, excluding omp's mutable title line, and retains and indexes only the new body bytes. The receipt gives the byte count and SHA-256 of the entire submitted original.
 
 Search indexes text from user and assistant messages and from human prompts queued while Claude Code works (stored as attachments). It skips thinking, tools and their results, images, other roles, and messages marked as metadata, summaries, synthetic, or task notifications. Unmarked harness text, such as local command output and interruption notes, can still be indexed. See [ADR 0038](adr/0038-ingest-append-only-sessions.md) for the exact rules.
 
-A missing Markdown key or any session key returns `invalid_request` / `invalid_source_key`. If the file's last record is incomplete (`incomplete_session_record`), read it again before submitting. `unsupported_session_format` means the content is not a Claude Code or omp session, or one of its records is malformed or has conflicting IDs. A `source_conflict` means the body differs from its stored prefix (`session_prefix_mismatch`), is a shorter prefix not previously accepted (`session_shorter_than_stored`), or the key already belongs to another source type (`source_type_mismatch`). These refusals do not accept any source in the request. `error.source_index` and the matching failure event identify the source's zero-based position in the submitted list.
+A missing Markdown key or any session key returns `invalid_request` / `invalid_source_key`. Read a session with an incomplete last record (`incomplete_session_record`) again before submitting. Without a final newline, the server reports this cause only if the whole text or its complete prefix is a recognized session with at least one complete message. Other unrecognized text, including a session cut before its first complete message, returns `unsupported_session_format`. Malformed records and conflicting IDs can also cause that refusal. A `source_conflict` means the body differs from its stored prefix (`session_prefix_mismatch`), is a shorter prefix not previously accepted (`session_shorter_than_stored`), or the key already belongs to another source type (`source_type_mismatch`). These refusals do not accept any source in the request. `error.source_index` and the matching failure event identify the source's zero-based position in the submitted list.
 
 An HTTP/1.x refusal that leaves an unread request body closes the connection. Open a new connection if the response carries `Connection: close`. If you keep uploading more than 64 MiB or for more than 2 seconds after the refusal, you may see a connection error instead of the status. Check the bearer token and request size before retrying; replaying the same input with the same request ID is safe.
 
@@ -89,6 +89,60 @@ When Ollama or Qdrant is unavailable, the server still starts, accepts originals
 The server attempts to recreate the Qdrant collection if it is still missing on a second check. It checks for recorded collection loss before writing each batch and again before marking a revision ready. If a check finds a new recorded loss, indexing restarts at the first batch. If the vault already has ready revisions with memories, the server logs `vector_collection_missing` for recorded loss, and losses in quick succession can share one event; those ready revisions are not indexed again. The same cause with operation `search` means only that the collection was absent during that search, for example because nothing has been indexed yet; it is not a recorded loss. The checks do not detect individual point loss or collection loss after the final check. Copies of the vault share the same collection. If another server recreates a missing collection, this server may not record the loss, even if one of its own requests returned 404. Newly ready and already-ready revisions can then be missing points without a `vector_collection_missing` event from this server. Account for copies before deleting or rebuilding the collection. [Issue #58](https://github.com/stibbons-ai/the-luggage/issues/58) tracks a rebuild command.
 
 Indexing a file with many Markdown sections can block new submissions. In one measurement, indexing 200,000 sections delayed a submission by 4.2 s; at 1.6 million sections a submission returned `deadline_exceeded` with effect `unknown` after 10 s. Replay the identical request with the same request ID afterwards. Use session ingestion for continuing Claude Code and omp transcripts so earlier text is not extracted or embedded again. If one extraction holds the vault's write lock long enough, Durare can exhaust its recovery claim retries, causing the server to exit as abandoned and the supervisor's restart to recover accepted work. [Issue #11](https://github.com/stibbons-ai/the-luggage/issues/11) tracks batched extraction.
+
+## Ingest server-local files
+
+Create a path token on the server machine:
+
+```sh
+umask 077
+openssl rand -hex 32 > "$HOME/.config/luggage/server-path-token"
+```
+
+Add these settings to `server.toml` and restart:
+
+```toml
+[server_paths]
+roots = ["/Users/me/notes", "/Users/me/session-exports"]
+token_file = "/Users/me/.config/luggage/server-path-token"
+```
+
+Use `token_env` instead of `token_file` if the server gets the path token from the environment. Roots must be absolute and at least one must be listed. Keep credentials and vault files outside the approved roots. Missing or unmounted roots do not prevent startup; they approve no paths while unavailable.
+
+Make a separate CLI client config, such as `$HOME/.config/luggage/local-client.toml`, using the same loopback URL and the path token file. Retain the ordinary token for network clients. The path token also grants ordinary MCP access; don't give it to a client unless it should be able to submit files on the server. `Host` and remote address don't affect that permission.
+
+```sh
+luggage ingest /Users/me/notes --dry-run --json --config "$HOME/.config/luggage/local-client.toml"
+luggage ingest /Users/me/notes --config "$HOME/.config/luggage/local-client.toml"
+luggage ingest /Users/me/notes/draft.md --no-wait --json --config "$HOME/.config/luggage/local-client.toml"
+```
+
+The path can be a file or directory. The CLI resolves a directory link named as the argument, then checks approval before selection. Named file links and links encountered during selection are excluded. Inside a checkout, `git` must be on `PATH`: Git applies its own rules, including `.gitignore`, `.git/info/exclude` (also for linked worktrees) and the configured excludes file. Tracked entries that match a rule are excluded too. For a named path inside a checkout, the innermost repository's rules apply. Naming a repository that an outer repository ignores still ingests it. Outside checkouts, the walk applies no ignore rules, but any checkouts it meets below the named path apply their own. Hidden entries are eligible and `.git` metadata is skipped.
+
+The CLI sets `GIT_NO_LAZY_FETCH=1` to prevent Git from fetching missing objects. This requires Git 2.45.0 or later, or a maintenance release in the 2.39 through 2.44 series starting at 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 or 2.44.1, respectively. Older versions ignore the setting without warning, so a prepared repository could run its own command. Update Git before ingesting checkouts you did not create.
+
+Selection stops before the first submission if Git cannot start (`git_unavailable`), Git fails or warns (`git_selection_failed`), or the filesystem walk fails (`walk_unreadable`). An unreadable or symlinked `.gitignore` is an example of a Git warning. Entries that vanish during the walk are skipped. Each Git call has 60 seconds for launch, output and exit together. On expiry, the CLI reports `git_deadline` and kills the Git process it started, not helpers started by a wrapper named `git` or by an older Git that ignores `GIT_NO_LAZY_FETCH`. A launch still pending when the CLI exits can survive.
+
+In a sparse checkout, selection stops with `git_selection_failed` if a tracked `.gitignore` is marked skip-worktree and missing from a directory that exists on disk. This applies anywhere in the same checkout, even outside the named path. Git can read its rules from the real index, but the empty selection index hides them. Restore the file by including it in the sparse patterns, or use a full checkout.
+
+Eligible originals are UTF-8 `.md`, `.markdown` and supported session `.jsonl` files, case-insensitively. The 32 MiB limit applies to the raw file, not the encoded request. The server verifies the resolved path is inside an approved root and opens it without following any symlink in the resolved path. A hard link counts as a file where it lies. Moving a real directory during a read is not detected. Markdown uses `file:<canonical absolute path>` as its source key; sessions keep their own identity. Ingesting a moved or renamed Markdown file by path creates a second source; the old source stays searchable.
+
+`discovered` counts files, links and special entries met, plus one per ignored directory. An ignored directory's contents aren't counted. Inside a checkout Git does not list special entries like FIFOs or sockets, so they don't count unless named directly, in which case they count as one discovered and one excluded. `excluded` includes entries skipped by rules, links, counted special files, other extensions and JSONL the server doesn't recognize as a supported session. A session that conflicts with the stored original or a session with an incomplete last record is refused rather than excluded. The CLI still submits the other selected files. If submission stops early, the discovery count still covers the walk, including selected files not reached.
+
+Dry runs don't modify the vault or start workflows. They report the vault, `discovered`, `excluded`, `new`, `modified`, `unchanged` and `refused`. If a dry run stops during file previews, it reports `error` and partial counts. Markdown is unchanged if it matches the newest accepted job for that key. A session is unchanged if it matches a retained revision. A dry run compares each file with the vault, not with other files in the run. Two versions of one new session both count as new, but a real run can refuse one of them.
+
+A real run submits one job per selected source, even unchanged ones, and reports `jobs` (path and last receipt), `refused` (path and error), aggregate `state`, and `error` if interrupted by a failure. A failure before submission uses the usual error object. A failed ingestion call reports its request ID even if no receipt was returned. The CLI gives each file up to 30 seconds for submission and retries, then stops the run if retryable errors persist. `--json` writes one object with `schema_version: 1`; summaries also have `dry_run`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Completed dry run without refusals; or at least one job accepted, all jobs reported `succeeded`, no refusals. |
+| `1` | Refused input, a failed source, any failure that stops a dry or real run before observation, or nothing accepted in a real run. |
+| `2` | Invalid usage, including `--no-wait` with `--dry-run`. |
+| `3` | Work accepted but success unconfirmed; for example, `--no-wait` returned pending receipts or the server stopped during observation. A known failure still exits `1`. |
+
+The aggregate state is `nothing_accepted` with no jobs, `accepted` while any job is pending, then `succeeded`, `partially_succeeded` or `failed`. A refusal counts as a failure. After an early stop, `state` reflects only jobs submitted and refusals already reported, so `succeeded` can appear beside `error` even though some files were never sent. The default wait may last hours if a peer is unavailable. With `--no-wait` or if submission stopped early, the CLI reports the receipts returned at submission without observing the jobs. Use `luggage job` to check later. Exiting the CLI doesn't cancel jobs.
+
+The same `/mcp` tool accepts `{"request_id":"…","path":"/absolute/file.md","dry_run":true}` with the path token. Omit `dry_run` for a real submission. Do not mix `path` with `sources` or use `dry_run` with supplied content. A path call's request body must fit in 64 KiB or the server returns `path_body_too_large`; the raw file limit is still 32 MiB. A path preview returns `{"schema_version":1,"vault":"personal","change":"new"}` (or `"modified"` or `"unchanged"`); an approved directory returns `change: null` for preflight only. Ordinary tokens receive `unauthorized` / `server_path_not_allowed`. A `key` in supplied content is never a request to read a file. The `path` form is not in the published tool schema, so an MCP client that validates arguments against the schema will reject it.
 
 ## Search
 

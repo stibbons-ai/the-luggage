@@ -262,9 +262,23 @@ fn refuses_a_colon_in_a_claude_session_id() {
 fn refuses_incomplete_ambiguous_and_malformed_sessions() {
     use SessionRecognitionError::{IncompleteRecord, UnsupportedFormat};
     let omp = "{\"type\":\"session\",\"version\":3,\"id\":\"a\"}\n";
+    let omp_message =
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"message\"}}\n";
     let claude = "{\"type\":\"user\",\"sessionId\":\"a\",\"message\":{\"role\":\"user\",\"content\":\"message\"}}\n";
-    assert_eq!(Session.recognize(claude.trim_end()), Err(IncompleteRecord));
+    let cut = |message: &'static str| message.split_once("\"content\":").unwrap().0;
     for input in [
+        claude.trim_end().into(),
+        format!("{omp}{}", omp_message.trim_end()),
+        format!("{claude}{}", cut(claude)),
+        format!("{omp}{omp_message}{}", cut(omp_message)),
+    ] {
+        assert_eq!(Session.recognize(&input), Err(IncompleteRecord), "{input}");
+    }
+    for input in [
+        "{\"x\":1}\n{\"x\":2}".into(),
+        omp.trim_end().into(),
+        cut(claude).into(),
+        format!("{omp}{}", cut(omp_message)),
         "".into(),
         "\n".into(),
         "[]\n".into(),

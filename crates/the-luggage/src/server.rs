@@ -40,11 +40,12 @@ use uuid::Uuid;
 
 use crate::{
     config::ServerConfig,
-    tools::{self, Tools},
+    server_path::ApprovedRoots,
+    tools::{self, PathAccess, Tools},
     wire,
 };
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 32 * 1024 * 1024;
 const SMALL_BODY: usize = 64 * 1024;
 const SMALL_BODY_CAPACITY: u32 = 4 * tools::OPERATION_CAPACITY as u32;
 const BODY_WAIT: Duration = Duration::from_secs(1);
@@ -52,8 +53,13 @@ const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
+struct Credentials {
+    main: [u8; 32],
+    paths: Option<([u8; 32], ApprovedRoots)>,
+}
+
 struct Http<S> {
-    token: [u8; 32],
+    credentials: Credentials,
     mcp: StreamableHttpService<Tools<S>, NeverSessionManager>,
     small: Arc<Semaphore>,
     large: Arc<Semaphore>,
@@ -62,7 +68,12 @@ struct Http<S> {
 }
 
 pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), DomainError> {
-    let token = Sha256::digest(config.token.as_bytes()).into();
+    let credentials = Credentials {
+        main: Sha256::digest(config.token.as_bytes()).into(),
+        paths: config
+            .server_paths
+            .map(|paths| (paths.token, ApprovedRoots(paths.roots.into()))),
+    };
     drop(config.token);
     let model = luggage_ollama::model();
     let (store, created) = SqliteStore::open(&config.vault_path, config.vault, model)?;
@@ -88,7 +99,7 @@ pub fn serve(config: ServerConfig, abandoned: CancellationToken) -> Result<(), D
     host(
         config.listen,
         config.allowed_hosts,
-        token,
+        credentials,
         store,
         vault,
         &peers,
@@ -101,7 +112,7 @@ fn host<
 >(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
-    token: [u8; 32],
+    credentials: Credentials,
     store: S,
     vault: (PathBuf, (u64, u64)),
     peers: &Arc<SemanticPeers>,
@@ -116,7 +127,7 @@ fn host<
     let result = runtime.block_on(run(
         listen,
         hosts,
-        token,
+        credentials,
         Arc::new(store),
         vault,
         peers,
@@ -159,7 +170,7 @@ async fn run<
 >(
     listen: std::net::SocketAddr,
     hosts: Option<Vec<String>>,
-    token: [u8; 32],
+    credentials: Credentials,
     store: Arc<S>,
     vault: (PathBuf, (u64, u64)),
     peers: &Arc<SemanticPeers>,
@@ -192,7 +203,13 @@ async fn run<
     let stop = CancellationToken::new();
     let scheduler = workflows.start_port();
     let tools = Tools::new(store, Arc::downgrade(peers), scheduler);
-    let app = router(http(token, &tools, stop.clone(), hosts, BODY_DEADLINE));
+    let app = router(http(
+        credentials,
+        &tools,
+        stop.clone(),
+        hosts,
+        BODY_DEADLINE,
+    ));
     let serving = axum::serve(egress::TimedListener(listener, WRITE_DEADLINE), app)
         .with_graceful_shutdown(stop.clone().cancelled_owned())
         .into_future();
@@ -241,7 +258,7 @@ pub(crate) async fn finish<S: IngestionStore, T>(
 }
 
 fn http<S: IngestionStore + SearchStore + Send + Sync + 'static>(
-    token: [u8; 32],
+    credentials: Credentials,
     tools: &Tools<S>,
     stop: CancellationToken,
     hosts: Option<Vec<String>>,
@@ -261,13 +278,15 @@ fn http<S: IngestionStore + SearchStore + Send + Sync + 'static>(
         Arc::new(NeverSessionManager::default()),
         config,
     );
+    // Each enabled operation queue must fit without consuming another's body permits.
+    let small_capacity = SMALL_BODY_CAPACITY as usize
+        + usize::from(credentials.paths.is_some()) * tools::OPERATION_CAPACITY;
     Arc::new(Http {
-        token,
+        credentials,
         mcp,
         stop,
         body_deadline,
-        // Each operation queue must fit without consuming another's body permits.
-        small: Arc::new(Semaphore::new(SMALL_BODY_CAPACITY as usize)),
+        small: Arc::new(Semaphore::new(small_capacity)),
         large: Arc::new(Semaphore::new(2)),
     })
 }
@@ -302,7 +321,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
 ) -> Result<Response, Response> {
     let correlation = Uuid::new_v4();
     // The fallback is the sole entry point, including unknown paths and methods.
-    if !authorized(&request, &state.token) {
+    let Some(roots) = authorized(&request, &state.credentials) else {
         let mut response = refuse(
             correlation,
             StatusCode::UNAUTHORIZED,
@@ -314,7 +333,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return Err(response);
-    }
+    };
     request.headers_mut().remove(header::AUTHORIZATION);
     if request.uri().path() != "/mcp" {
         return Err(refuse(
@@ -347,7 +366,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
             Retryability::Retryable,
         )
     };
-    let permit = tokio::select! {
+    let mut permit = tokio::select! {
         biased;
         _ = state.stop.cancelled() => return Err(overloaded("server_stopping")),
         result = timeout(BODY_WAIT, pool.clone().acquire_owned()) => match result {
@@ -355,7 +374,7 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
             Err(_) => return Err(overloaded("body_pool_full")),
         },
     };
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let body = tokio::select! {
         biased;
         _ = state.stop.cancelled() => Err(overloaded("server_stopping")),
@@ -370,7 +389,24 @@ async fn receive<S: IngestionStore + SearchStore + Send + Sync + 'static>(
     let response = match body {
         Err(refusal) => refusal,
         Ok(_) if state.stop.is_cancelled() => overloaded("server_stopping"),
-        Ok(bytes) => admitted(state, parts, correlation, bytes).await,
+        Ok(bytes) => {
+            if let Some(roots) = roots {
+                let access = if bytes.len() > SMALL_BODY {
+                    PathAccess::OversizedBody
+                } else {
+                    if limit != SMALL_BODY {
+                        // Acquire before releasing so retained bodies remain bounded.
+                        permit = match state.small.clone().try_acquire_owned() {
+                            Ok(small) => small,
+                            Err(_) => return Ok(overloaded("body_pool_full")),
+                        };
+                    }
+                    PathAccess::Allowed(roots.clone())
+                };
+                parts.extensions.insert(access);
+            }
+            admitted(state, parts, correlation, bytes).await
+        }
     };
     let (parts, body) = response.into_parts();
     let data = body
@@ -547,7 +583,11 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
                     "ingest",
                     cause,
                     Retryability::Retryable,
-                    EffectStatus::Unknown,
+                    if args["dry_run"] == true && args.get("sources").is_none() {
+                        EffectStatus::NotApplied
+                    } else {
+                        EffectStatus::Unknown
+                    },
                 );
                 error.request_id = args["request_id"]
                     .as_str()
@@ -578,24 +618,30 @@ fn sdk_failure(operation: &'static str, cause: &'static str, body: &[u8]) -> Dom
     wire::failure(ErrorCode::Internal, operation, cause)
 }
 
-fn authorized(request: &Request, expected: &[u8; 32]) -> bool {
+fn authorized<'a>(
+    request: &Request,
+    expected: &'a Credentials,
+) -> Option<Option<&'a ApprovedRoots>> {
     let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
-    let Some((scheme, token)) = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-    else {
-        return false;
-    };
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     if values.next().is_some()
         || !scheme.eq_ignore_ascii_case("Bearer")
         || token.is_empty()
         || !token.bytes().all(|byte| byte.is_ascii_graphic())
     {
-        return false;
+        return None;
     }
     let provided: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    bool::from(expected.ct_eq(&provided))
+    let main = expected.main.ct_eq(&provided);
+    let paths = expected
+        .paths
+        .as_ref()
+        .map(|(token, roots)| (token.ct_eq(&provided), roots));
+    match paths {
+        Some((matches, roots)) if bool::from(matches) => Some(Some(roots)),
+        _ if bool::from(main) => Some(None),
+        _ => None,
+    }
 }
 
 fn body_limit(correlation: Uuid) -> Response {
@@ -857,7 +903,10 @@ mod tests {
         );
         let token = "upload-timeout";
         let app = router(http(
-            Sha256::digest(token).into(),
+            Credentials {
+                main: Sha256::digest(token).into(),
+                paths: None,
+            },
             &tools,
             CancellationToken::new(),
             None,
@@ -929,7 +978,10 @@ mod tests {
         .unwrap();
         let stop = CancellationToken::new();
         let state = http(
-            Sha256::digest("token").into(),
+            Credentials {
+                main: Sha256::digest("token").into(),
+                paths: None,
+            },
             &Tools::new(
                 Arc::new(store),
                 std::sync::Weak::new(),
@@ -1009,6 +1061,130 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn full_path_queue_leaves_every_other_queue_its_small_permits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, _) = SqliteStore::open(
+            &temp.path().join("vault"),
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
+        let state = http(
+            Credentials {
+                main: Sha256::digest("main").into(),
+                paths: Some((Sha256::digest("paths").into(), ApprovedRoots(vec![].into()))),
+            },
+            &Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            ),
+            CancellationToken::new(),
+            None,
+            BODY_DEADLINE,
+        );
+        let _paths = state
+            .small
+            .clone()
+            .try_acquire_many_owned(tools::OPERATION_CAPACITY as u32)
+            .unwrap();
+        // Submissions, status, search and semantic search admit eight calls each.
+        for index in 0..4 * tools::OPERATION_CAPACITY {
+            match state.small.clone().try_acquire_owned() {
+                Ok(permit) => std::mem::forget(permit),
+                Err(_) => panic!("ordinary call {index} refused: body_pool_full"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunked_path_call_refuses_when_no_small_permit_is_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("events");
+        let file = std::fs::File::create(&log).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || file.try_clone().unwrap())
+            .finish();
+        let _tracing = tracing::subscriber::set_default(subscriber);
+        let path = temp.path().join("private-path.md");
+        std::fs::write(&path, "private-content").unwrap();
+        let vault = temp.path().join("vault");
+        let (store, _) = SqliteStore::open(
+            &vault,
+            VaultName::new("work".into()).unwrap(),
+            luggage_ollama::model(),
+        )
+        .unwrap();
+        let state = http(
+            Credentials {
+                main: Sha256::digest("main-token").into(),
+                paths: Some((
+                    Sha256::digest("private-path-token").into(),
+                    ApprovedRoots(vec![temp.path().to_owned()].into()),
+                )),
+            },
+            &Tools::new(
+                Arc::new(store),
+                std::sync::Weak::new(),
+                luggage_contracts::NoWorkflowStart,
+            ),
+            CancellationToken::new(),
+            None,
+            BODY_DEADLINE,
+        );
+        let _held = state
+            .small
+            .try_acquire_many(state.small.available_permits().try_into().unwrap())
+            .unwrap();
+        assert_eq!(state.large.available_permits(), 2);
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"luggage_ingest","arguments":{"request_id":"private-attempt","path":path}
+        }});
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "localhost")
+            .header("authorization", "Bearer private-path-token")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("transfer-encoding", "chunked")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let reply = receive(&state, request).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.large.available_permits(), 2);
+        let body = to_bytes(reply.into_body(), SMALL_BODY).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            reply,
+            json!({"schema_version":1,"error":{
+                "code":"overloaded","operation":"http","cause":"body_pool_full",
+                "retryability":"retryable","effect":"not_applied"
+            }})
+        );
+        let logs = std::fs::read_to_string(log).unwrap();
+        assert!(!logs.contains("private-"), "{logs}");
+        assert!(!String::from_utf8_lossy(&body).contains("private-"));
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        let event: Value = serde_json::from_str(logs.trim_end()).unwrap();
+        let fields = &event["fields"];
+        assert_eq!(fields["message"], "operation_failed");
+        assert!(Uuid::parse_str(fields["correlation_id"].as_str().unwrap()).is_ok());
+        for field in ["code", "operation", "cause", "retryability", "effect"] {
+            assert_eq!(fields[field], reply["error"][field]);
+        }
+        let db = Connection::open(vault).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     struct ReceiptPeer {
         url: String,
         client: reqwest::Client,
@@ -1043,7 +1219,10 @@ mod tests {
             );
             let token = "stalled-receipt-test";
             let state = http(
-                Sha256::digest(token).into(),
+                Credentials {
+                    main: Sha256::digest(token).into(),
+                    paths: None,
+                },
                 &tools,
                 CancellationToken::new(),
                 None,
