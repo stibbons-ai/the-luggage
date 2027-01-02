@@ -3747,7 +3747,7 @@ async fn lost_failure_cleanup_acknowledgement_repeats_without_writing() {
     let (path, identity) = store.location();
     let pool = open_pool(path, identity, 1).await.unwrap();
     sqlx::query(
-        "CREATE TRIGGER refuse_second_failure_write BEFORE UPDATE OF lexical ON revisions
+        "CREATE TRIGGER refuse_second_failure_write BEFORE UPDATE ON revisions
          WHEN OLD.lexical='failed'
          BEGIN SELECT RAISE(ABORT, 'a repeated cleanup must not write'); END",
     )

@@ -116,38 +116,46 @@ mod tests {
 
     #[test]
     fn repeated_wakeups_do_not_extend_the_background_yield_limit() {
-        let (entering, entered) = mpsc::channel();
-        let turns = Turns::new(Duration::from_millis(500)).with_wait_observer(move || {
-            let _ = entering.send(());
-        });
-        let interactive = turns.interactive();
-        thread::scope(|scope| {
-            let (done, completed) = mpsc::channel();
-            let turns = &turns;
-            scope.spawn(move || {
-                turns.background();
-                done.send(()).unwrap();
+        for _ in 0..3 {
+            let (entering, entered) = mpsc::channel();
+            let turns = Turns::new(Duration::from_millis(500)).with_wait_observer(move || {
+                let _ = entering.send(());
             });
-            // Synchronize with the first wait so the first notification is not lost.
-            let started = entered.recv_timeout(Duration::from_secs(5)).is_ok();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let finished = started
-                && loop {
-                    {
-                        let _pending = turns.interactive.lock().unwrap();
-                        turns.idle.notify_all();
-                    }
-                    if completed.recv_timeout(Duration::from_millis(5)).is_ok() {
-                        break true;
-                    }
-                    if Instant::now() >= deadline {
-                        break false;
-                    }
-                };
-            drop(interactive);
-            assert!(finished, "repeated wake-ups kept background work waiting");
-            assert!(entered.try_recv().is_ok(), "observer did not see a wake-up");
-        });
+            let interactive = turns.interactive();
+            let woke_before_expiry = thread::scope(|scope| {
+                let (done, completed) = mpsc::channel();
+                let turns = &turns;
+                scope.spawn(move || {
+                    turns.background();
+                    done.send(()).unwrap();
+                });
+                // Synchronize with the first wait so the first notification is not lost.
+                let started = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let finished = started
+                    && loop {
+                        {
+                            let _pending = turns.interactive.lock().unwrap();
+                            turns.idle.notify_all();
+                        }
+                        if completed.recv_timeout(Duration::from_millis(5)).is_ok() {
+                            break true;
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                    };
+                drop(interactive);
+                assert!(finished, "repeated wake-ups kept background work waiting");
+                // The first call precedes waiting; a second alone may be the timeout.
+                entered.try_iter().take(2).count() == 2
+            });
+            if woke_before_expiry {
+                return;
+            }
+            // Scheduling can consume the whole wait window before a notification arrives.
+        }
+        panic!("observer did not see a wake-up before expiry");
     }
 
     #[test]
