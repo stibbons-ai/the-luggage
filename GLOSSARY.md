@@ -66,7 +66,7 @@ The point at which the vault has durably taken custody of all required original 
 _Avoid_: Completion, submission
 
 **Lexical readiness**:
-Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. For an append-only source, readiness also requires all earlier parts to be lexically ready. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
+Whether a source revision's verbatim memories are available to exact-text search: pending, ready or failed. A revision remains pending until extraction finishes, even if some memories have been stored. For an append-only source, readiness also requires all earlier parts to be lexically ready. A job stays pending while any of its sources is pending; otherwise it is failed if any source failed, and ready if all sources are ready.
 
 **Semantic readiness**:
 Whether a source revision's required chunks have been confirmed in the vector index: pending, ready or failed. For an append-only source, readiness also requires all earlier parts to be semantically ready. A job aggregates semantic readiness the same way it aggregates lexical readiness.
@@ -80,6 +80,12 @@ An ingestion outcome in which some sources succeeded and others failed. The fail
 
 **Ingestion failure**:
 An ingestion outcome in which every source failed. The failed sources remain individually identifiable for retry.
+
+**Interactive work**:
+An operation a client is waiting for. Submissions, failed-job retries and query embeddings are preferred over the next competing background batch.
+
+**Background work**:
+Extraction and indexing of accepted jobs, including recording failure and cleaning up partial extraction. It yields briefly to interactive work before starting a competing batch.
 
 **Revision attempt**:
 The first effort to extract and index a source revision, or a later one started by an explicit retry of its failed stages. Recovery after a restart continues the same attempt.

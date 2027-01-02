@@ -1,6 +1,6 @@
 # Drive ingestion with events, recover from current state
 
-Status: Amended by [ADR 0034](0034-adopt-durare-after-vault-acceptance.md).
+Status: Amended by [ADR 0034](0034-adopt-durare-after-vault-acceptance.md) and [ADR 0040](0040-bound-ingestion-batches-and-prefer-interactive-work.md).
 
 Use typed events for ingestion, not event sourcing. In one local transaction, record a completed step and the follow-up work it requires (transactional outbox). A missed wake-up must not lose work. Keep the workflow version on each job; migrate incompatible pending work or block it visibly. This decision does not select a workflow engine.
 
