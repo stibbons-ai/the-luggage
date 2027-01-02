@@ -1,4 +1,8 @@
-use std::{process::Command, sync::Barrier};
+use std::{
+    process::Command,
+    sync::Barrier,
+    thread::{Scope, ScopedJoinHandle},
+};
 
 use super::super::support::tool_request;
 use super::*;
@@ -112,26 +116,59 @@ fn rss_kib(pid: u32) -> u64 {
         .unwrap()
 }
 
+fn sample_rss<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    pid: u32,
+) -> (mpsc::Sender<()>, ScopedJoinHandle<'scope, u64>) {
+    let (stop, finished) = mpsc::channel::<()>();
+    let (started, ready) = mpsc::sync_channel(0);
+    let sampler = scope.spawn(move || {
+        let mut peak = rss_kib(pid);
+        started.send(()).unwrap();
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            finished.recv_timeout(Duration::from_millis(50))
+        {
+            peak = peak.max(rss_kib(pid));
+        }
+        peak.max(rss_kib(pid))
+    });
+    ready.recv().unwrap();
+    (stop, sampler)
+}
+
 fn measure<T>(server: &Server, enabled: bool, load: impl FnOnce() -> T) -> (T, u64) {
     if !enabled {
         return (load(), 0);
     }
-    let pid = server.child.id();
     thread::scope(|scope| {
-        let (stop, finished) = mpsc::channel::<()>();
-        let sampler = scope.spawn(move || {
-            let mut peak = rss_kib(pid);
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                finished.recv_timeout(Duration::from_millis(50))
-            {
-                peak = peak.max(rss_kib(pid));
-            }
-            peak
-        });
+        let (stop, sampler) = sample_rss(scope, server.child.id());
         let result = load();
         drop(stop);
         (result, sampler.join().unwrap())
     })
+}
+
+fn corpus_drained(path: &std::path::Path, started: Instant) -> Duration {
+    let db = Connection::open(path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut pending = db
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM jobs j JOIN job_revisions jr ON jr.job_id=j.id
+         JOIN revisions r ON r.id=jr.revision_id
+         WHERE j.request_id GLOB 'load-*' AND (r.lexical<>'ready' OR r.semantic<>'ready'))",
+        )
+        .unwrap();
+    loop {
+        if !pending.query_row([], |row| row.get::<_, bool>(0)).unwrap() {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "corpus did not drain"
+        );
+        // Sample durable state independently of the MCP probe waves.
+        thread::park_timeout(Duration::from_millis(10));
+    }
 }
 
 fn print_latency(samples: &mut [Vec<Duration>; 4]) {
@@ -165,27 +202,35 @@ fn backlog_load(job_count: usize, measured: bool) {
     succeeded(&server, &witness);
     let db = Connection::open(&fixture.vault).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    let jobs = (0..job_count)
-        .map(|i| {
-            let text = format!("# First\n\nload witness {i}\n\n# Next\n\ncontinued {i}\n");
-            submit(
-                &server,
-                &format!("load-{i}"),
-                &[(&format!("load-{i}"), &text)],
-            )
-        })
-        .collect::<Vec<_>>();
-    let held = [(); 2].map(|()| writes.recv_timeout(WAIT).unwrap());
-    wait_for_backlog(&db, job_count as i64 - 2);
-    assert_eq!(status(&server, &jobs[0])["state"], "accepted");
+    let ((jobs, held), first_peak) = measure(&server, measured, || {
+        let jobs = (0..job_count)
+            .map(|i| {
+                let text = format!("# First\n\nload witness {i}\n\n# Next\n\ncontinued {i}\n");
+                submit(
+                    &server,
+                    &format!("load-{i}"),
+                    &[(&format!("load-{i}"), &text)],
+                )
+            })
+            .collect::<Vec<_>>();
+        let held = [(); 2].map(|()| writes.recv_timeout(WAIT).unwrap());
+        wait_for_backlog(&db, job_count as i64 - 2);
+        assert_eq!(status(&server, &jobs[0])["state"], "accepted");
+        (jobs, held)
+    });
 
     server.child.kill().unwrap();
     assert!(!run::wait(&mut server.child, Duration::from_secs(3)).success());
     drop(held);
-    let server = fixture.start();
-    let held = [(); 2].map(|()| writes.recv_timeout(WAIT).unwrap());
-    wait_for_backlog(&db, job_count as i64 - 2);
-    let ((finish, mut samples), peak) = measure(&server, measured, || {
+    thread::scope(|scope| {
+        let mut rss = None;
+        let server = Fixture::start_observed(&mut fixture.command(), |pid| {
+            if measured {
+                rss = Some(sample_rss(scope, pid));
+            }
+        });
+        let held = [(); 2].map(|()| writes.recv_timeout(WAIT).unwrap());
+        wait_for_backlog(&db, job_count as i64 - 2);
         let mut samples: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         let observe = |samples: &mut [Vec<Duration>; 4], i| {
             let observations = wave(&server, i, jobs.last().unwrap());
@@ -196,9 +241,15 @@ fn backlog_load(job_count: usize, measured: bool) {
         };
         let first = observe(&mut samples, 0);
         assert_eq!(status(&server, jobs.last().unwrap())["state"], "accepted");
-        let elapsed = thread::scope(|scope| {
-            let started = Instant::now();
+        let (finish, probes) = thread::scope(|scope| {
+            let (released, start) = mpsc::channel();
+            let vault = &fixture.vault;
+            let drain =
+                measured.then(|| scope.spawn(move || corpus_drained(vault, start.recv().unwrap())));
             let release = scope.spawn(move || {
+                if measured {
+                    released.send(Instant::now()).unwrap();
+                }
                 let mut delivered = held
                     .into_iter()
                     .filter_map(|call| call.release.send(()).ok())
@@ -213,26 +264,28 @@ fn backlog_load(job_count: usize, measured: bool) {
                 probes.extend((1..32).map(|i| observe(&mut samples, i)));
             }
             release.join().unwrap();
-            for job in jobs.iter().chain(&probes) {
-                assert_eq!(terminal(&server, job)["state"], "succeeded");
-            }
-            started.elapsed()
+            (drain.map(|task| task.join().unwrap()), probes)
         });
-        (elapsed, samples)
+        for job in jobs.iter().chain(&probes) {
+            assert_eq!(terminal(&server, job)["state"], "succeeded");
+        }
+        let memories: usize = db
+            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(memories, 1 + job_count * 2);
+        assert_eq!(peer.saved.lock().unwrap().len(), memories);
+        if let Some((stop, sampler)) = rss.take() {
+            drop(stop);
+            let restart_peak = sampler.join().unwrap();
+            let seconds = finish.unwrap().as_secs_f64();
+            eprintln!(
+                "backlog={job_count} initial_peak_rss_kib={first_peak} restarted_peak_rss_kib={restart_peak} release_to_corpus_ready_seconds={seconds:.3} jobs_per_second={:.2}",
+                job_count as f64 / seconds
+            );
+            print_latency(&mut samples);
+        }
+        server.stop_and_logs();
     });
-    let memories: usize = db
-        .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(memories, 1 + job_count * 2);
-    assert_eq!(peer.saved.lock().unwrap().len(), memories);
-    if measured {
-        eprintln!(
-            "backlog={job_count} server_peak_rss_kib={peak} jobs_per_second={:.2}",
-            job_count as f64 / finish.as_secs_f64()
-        );
-        print_latency(&mut samples);
-    }
-    server.stop_and_logs();
 }
 
 #[test]

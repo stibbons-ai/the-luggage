@@ -67,7 +67,12 @@ impl Fixture {
     }
 
     pub fn start_with(command: &mut Command) -> Server {
+        Self::start_observed(command, |_| ())
+    }
+
+    pub fn start_observed(command: &mut Command, spawned: impl FnOnce(u32)) -> Server {
         let mut child = run::spawn(command.stdout(Stdio::null()).stderr(Stdio::piped()));
+        spawned(child.id());
         let stderr = child.stderr.take().unwrap();
         let (send, logs) = mpsc::channel();
         thread::spawn(move || {
