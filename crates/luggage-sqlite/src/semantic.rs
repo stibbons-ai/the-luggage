@@ -176,7 +176,7 @@ impl SqliteStore {
         semantic: SemanticState,
     ) -> Result<(), SemanticStoreError> {
         let id = attempt.id;
-        self.write_turns.background(crate::WRITE_TURN_LIMIT);
+        self.write_turns.background();
         let mut db = self
             .write
             .lock()

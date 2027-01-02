@@ -27,6 +27,15 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+fn before_interactive_write() {
+    BEFORE_INTERACTIVE_WRITE.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+}
+
 pub struct SqliteStore {
     vault: VaultName,
     vault_id: VaultId,
@@ -54,7 +63,7 @@ impl SqliteStore {
                 vault_id,
                 location,
                 write: Mutex::new(write),
-                write_turns: Turns::default(),
+                write_turns: Turns::new(WRITE_TURN_LIMIT),
                 read: Mutex::new(read),
                 extraction: Mutex::new(extraction),
                 semantic: Mutex::new(semantic),
@@ -174,11 +183,7 @@ impl IngestionStore for SqliteStore {
         let before_commit = |error| failure(error, StoreError::submit);
         let _interactive = self.write_turns.interactive();
         #[cfg(test)]
-        BEFORE_INTERACTIVE_WRITE.with(|hook| {
-            if let Some(hook) = hook.take() {
-                hook();
-            }
-        });
+        before_interactive_write();
         let mut db = self
             .write
             .lock()
@@ -313,11 +318,7 @@ impl IngestionStore for SqliteStore {
         let before_commit = |error| failure(error, StoreError::retry);
         let _interactive = self.write_turns.interactive();
         #[cfg(test)]
-        BEFORE_INTERACTIVE_WRITE.with(|hook| {
-            if let Some(hook) = hook.take() {
-                hook();
-            }
-        });
+        before_interactive_write();
         let mut db = self
             .write
             .lock()

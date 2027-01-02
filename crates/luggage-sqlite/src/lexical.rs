@@ -7,7 +7,7 @@ use luggage_domain::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, WRITE_TURN_LIMIT, failure};
+use crate::{SqliteStore, failure};
 
 mod first_match;
 
@@ -86,7 +86,7 @@ fn reconciliation_plan_starts_with_pending_revisions_and_seeks_membership_and_jo
 
 #[cfg(test)]
 #[test]
-fn waiting_submission_can_pass_the_next_extraction_batch() {
+fn extraction_batch_finishes_while_an_interactive_turn_remains_registered() {
     use std::{sync::mpsc, thread, time::Duration};
 
     use luggage_application::{IngestionStore, PreparedSource};
@@ -99,72 +99,33 @@ fn waiting_submission_can_pass_the_next_extraction_batch() {
         luggage_contracts::model(),
     )
     .unwrap();
-    let submit = |name: &str| {
-        store
-            .submit(
-                &RequestId::new(name.into()).unwrap(),
-                &JobId::new(name.into()).unwrap(),
-                &[PreparedSource {
-                    key: SourceKey::new(name.into()).unwrap(),
-                    hash: ContentHash::new([1; 32]),
-                    content: b"needle".to_vec(),
-                    kind: SourceType::Markdown,
-                    head_len: 0,
-                    index: 0,
-                }],
-            )
-            .unwrap()
-    };
-    let old = submit("background");
-    let attempt = RevisionAttempt::first(store.job_revisions(&old.job_id).unwrap()[0]);
-    let interactive = store.write_turns.interactive();
+    let job = JobId::new("background".into()).unwrap();
+    store
+        .submit(
+            &RequestId::new("background".into()).unwrap(),
+            &job,
+            &[PreparedSource {
+                key: SourceKey::new("background".into()).unwrap(),
+                hash: ContentHash::new([1; 32]),
+                content: b"needle".to_vec(),
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
+            }],
+        )
+        .unwrap();
+    let attempt = RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]);
+    let persistent = store.write_turns.interactive();
     thread::scope(|scope| {
-        let (dispatched, dispatch) = mpsc::channel();
         let (completed, complete) = mpsc::channel();
         let store = &store;
-        scope.spawn(move || {
-            dispatched.send(()).unwrap();
-            let result = store.append_memories(
-                attempt,
-                0,
-                &[Memory {
-                    text: "needle".into(),
-                    heading: None,
-                }],
-                true,
-            );
-            let _ = completed.send(result);
-        });
-        dispatch.recv().unwrap();
-        let order = complete.recv_timeout(Duration::from_millis(60));
-        let next = submit("interactive");
-        drop(interactive);
-        assert!(matches!(order, Err(mpsc::RecvTimeoutError::Timeout)));
-        assert_eq!(next.lexical(), LexicalState::Pending);
-        assert!(
-            complete
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .unwrap()
-        );
-        assert_eq!(
-            store.job(&old.job_id).unwrap().lexical(),
-            LexicalState::Ready
-        );
-
-        let persistent = store.write_turns.interactive();
-        let attempt = RevisionAttempt::first(store.job_revisions(&next.job_id).unwrap()[0]);
-        let (completed, complete) = mpsc::channel();
         scope.spawn(move || {
             let _ = completed.send(store.append_memories(attempt, 0, &[], true));
         });
         let progress = complete.recv_timeout(Duration::from_secs(3));
         drop(persistent);
         assert!(progress.unwrap().unwrap());
-        assert_eq!(
-            store.job(&next.job_id).unwrap().lexical(),
-            LexicalState::Ready
-        );
+        assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Ready);
     });
 }
 
@@ -173,17 +134,19 @@ fn waiting_submission_can_pass_the_next_extraction_batch() {
 fn registered_submission_and_retry_go_before_background_writes() {
     use std::{sync::mpsc, thread, time::Duration};
 
-    use luggage_application::{IngestionStore, PreparedSource, SemanticStore};
+    use luggage_application::{IngestionStore, PreparedSource, SemanticStore, Turns};
     use luggage_domain::{ContentHash, RequestId, VaultName};
 
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
     let dir = tempfile::tempdir().unwrap();
-    let (store, _) = SqliteStore::open(
+    let (mut store, _) = SqliteStore::open(
         &dir.path().join("vault"),
         VaultName::new("work".into()).unwrap(),
         luggage_contracts::model(),
     )
     .unwrap();
-    let submit = |name: &str| {
+    let submit = |store: &SqliteStore, name: &str| {
         let job = JobId::new(name.into()).unwrap();
         store
             .submit(
@@ -210,15 +173,14 @@ fn registered_submission_and_retry_go_before_background_writes() {
     }];
     for retry in [false, true] {
         for background in ["append", "cleanup", "semantic"] {
-            let (job, attempt) = submit(&format!("{retry}-{background}-fixture"));
+            let (job, attempt) = submit(&store, &format!("{retry}-{background}-fixture"));
             store
                 .append_memories(attempt, 0, &memory, background == "semantic")
                 .unwrap();
-            let (failed, failed_attempt) = submit(&format!("{retry}-{background}-failed"));
+            let (failed, failed_attempt) = submit(&store, &format!("{retry}-{background}-failed"));
             store.fail_revision(failed_attempt).unwrap();
             let client = format!("{retry}-{background}-submit");
 
-            let writer = store.write.lock().unwrap();
             let not_committed = if retry {
                 format!(
                     "NOT EXISTS(SELECT 1 FROM revisions WHERE id={} AND retries=1)",
@@ -227,7 +189,10 @@ fn registered_submission_and_retry_go_before_background_writes() {
             } else {
                 format!("NOT EXISTS(SELECT 1 FROM jobs WHERE id='{client}')")
             };
-            writer
+            store
+                .write
+                .lock()
+                .unwrap()
                 .execute_batch(&format!(
                     "CREATE TEMP TRIGGER check_interactive_order BEFORE UPDATE ON revisions
                  WHEN OLD.id={} AND {not_committed}
@@ -235,46 +200,51 @@ fn registered_submission_and_retry_go_before_background_writes() {
                     attempt.id.get(),
                 ))
                 .unwrap();
+            let (permit, release) = mpsc::channel();
+            let observed = permit.clone();
+            store.write_turns = Turns::new(Duration::from_secs(60)).with_wait_observer(move || {
+                let _ = observed.send(true);
+            });
             thread::scope(|scope| {
+                let store = &store;
                 let (registered, registration) = mpsc::channel();
-                let (release, permit) = mpsc::channel();
-                let (done, completion) = mpsc::channel();
-                scope.spawn({
-                    let store = &store;
-                    let submit = &submit;
-                    move || {
-                        crate::BEFORE_INTERACTIVE_WRITE.with(|hook| {
-                            hook.set(Some(Box::new(move || {
-                                registered.send(()).unwrap();
-                                permit.recv().unwrap();
-                            })));
-                        });
-                        if retry {
-                            assert_eq!(store.retry_failed(&failed).unwrap().1.len(), 1);
-                        } else {
-                            submit(&client);
-                        }
+                let client = scope.spawn(move || {
+                    crate::BEFORE_INTERACTIVE_WRITE.with(|hook| {
+                        hook.set(Some(Box::new(move || {
+                            registered.send(()).unwrap();
+                            assert_eq!(
+                                release.recv_timeout(WATCHDOG),
+                                Ok(true),
+                                "gate did not release client"
+                            );
+                        })));
+                    });
+                    if retry {
+                        assert_eq!(store.retry_failed(&failed).unwrap().1.len(), 1);
+                    } else {
+                        submit(store, &client);
                     }
                 });
-                registration.recv_timeout(Duration::from_secs(3)).unwrap();
-                scope.spawn({
-                    let store = &store;
-                    move || {
-                        match background {
-                            "append" => {
-                                assert!(store.append_memories(attempt, 1, &[], true).unwrap())
-                            }
-                            "cleanup" => store.fail_revision(attempt).unwrap(),
-                            "semantic" => store.mark_semantic_ready(attempt).unwrap(),
-                            _ => unreachable!(),
-                        }
-                        let _ = done.send(());
-                    }
+                registration.recv_timeout(WATCHDOG).unwrap();
+                let writer = scope.spawn(move || match background {
+                    "append" => assert!(
+                        store
+                            .append_memories(attempt, 1, &[], true)
+                            .expect("append must follow the interactive commit")
+                    ),
+                    "cleanup" => store
+                        .fail_revision(attempt)
+                        .expect("cleanup must follow the interactive commit"),
+                    "semantic" => store
+                        .mark_semantic_ready(attempt)
+                        .expect("semantic write must follow the interactive commit"),
+                    _ => unreachable!(),
                 });
-                // Keep the registered client parked to expose a background call bypassing its turn.
-                drop(writer);
-                let _ = completion.recv_timeout(Duration::from_millis(80));
-                release.send(()).unwrap();
+                let result = writer.join();
+                // Unpark a client whose background writer failed before observing it.
+                let _ = permit.send(false);
+                result.unwrap();
+                client.join().unwrap();
             });
             store
                 .write
@@ -458,7 +428,7 @@ impl ExtractionStore for SqliteStore {
         memories: &[Memory<'_>],
         last: bool,
     ) -> Result<bool, StoreError> {
-        self.write_turns.background(WRITE_TURN_LIMIT);
+        self.write_turns.background();
         let mut db = self
             .write
             .lock()
@@ -509,7 +479,7 @@ impl ExtractionStore for SqliteStore {
 
     fn fail_revision(&self, attempt: RevisionAttempt) -> Result<(), StoreError> {
         loop {
-            self.write_turns.background(WRITE_TURN_LIMIT);
+            self.write_turns.background();
             let mut db = self
                 .write
                 .lock()

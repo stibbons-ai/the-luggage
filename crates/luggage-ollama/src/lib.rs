@@ -44,7 +44,7 @@ impl Ollama {
     pub fn new(url: &str) -> Result<Self, HttpError> {
         Ok(Self {
             http: LocalHttp::new(url)?,
-            turns: Turns::default(),
+            turns: Turns::new(EMBEDDING_TURN_LIMIT),
         })
     }
 }
@@ -154,7 +154,7 @@ impl Ollama {
         .expect("embedding request is serializable");
         self.verify_model(deadline)?;
         if deadline.is_none() {
-            self.turns.background(EMBEDDING_TURN_LIMIT);
+            self.turns.background();
         }
         let reply = self
             .http
