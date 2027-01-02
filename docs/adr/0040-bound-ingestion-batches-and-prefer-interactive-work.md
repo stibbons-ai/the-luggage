@@ -44,7 +44,7 @@ Markdown rows measure submit to observed lexical readiness, not vector indexing.
 | | Status | 0.38 | 0.51 | 0.69 | 1.23 |
 | | Submission | 11.57 | 38.03 | 175.41 | 609.34 |
 
-The fourfold backlog increase raised peak RSS by 2.4 MiB in the initial process and 0.14 MiB in the restarted process. Each backlog original is about 50 bytes, so this comparison cannot show whether originals are kept in memory. Queued work holds job IDs only by design. These samples do not establish an RSS ceiling.
+The fourfold backlog increase raised peak RSS by 2.4 MiB in the initial process and 0.14 MiB in the restarted process. Each backlog original is about 50 bytes, so this comparison cannot show whether originals are kept in memory. Queued workflows carry job or revision IDs, not originals. These samples do not establish an RSS ceiling.
 
 The unmodified baseline (`185eeaf84cfd2653aab8adfc81d6fd224798f9c3`) was measured in a separate run. It reached lexical readiness faster: 133,800 and 135,807 sections/s, respectively. Worst observed submission was 1,329.56 ms against 37.44 ms at 200,000 sections; at 1.6 million it hit a 10,003.19 ms deadline against 609.34 ms without error. These are sample maxima, not guaranteed upper bounds. The single long baseline write also suppresses the number of samples that can finish before extraction completes (4 and 12).
 

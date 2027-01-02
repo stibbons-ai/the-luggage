@@ -149,6 +149,6 @@ Inspect the stderr log if restarts repeat. `workflow_abandoned` means recovery m
 
 For failures, inspect `error.code` and `error.cause`, then decide using `error.retryability` and `error.effect`. `not_applied` means this attempt did not write; an earlier attempt with the same request ID may still commit. If `luggage_ingest` reports `unknown` or you get no reply, replay the identical request with the same request ID: when it succeeds, you get the existing job or a new acceptance, never two jobs. If retry reports `unknown` or you get no reply, look up the job first: the reset may have committed. If it stays pending without progress, restart the server. Repeating retry leaves pending and ready revisions alone. Job lookup without the retry flag and search never write. Never repeat an applied write under a new ID.
 
-For background extraction events, `error.effect` describes publication of the revision: hidden batches may already be committed even with `not_applied`, and the work is safe to repeat.
+For background extraction events, `effect` describes publication of the revision: hidden batches may already be committed even with `not_applied`, and the work is safe to repeat.
 
 Failure events carry `request_id_sha256`, `job_id_sha256` or `revision_id_sha256` when those IDs are known. Look up a revision ID as `revisions.id` in a copy of the vault; use `printf %s "$ID" | shasum -a 256` to find an ID's events.
