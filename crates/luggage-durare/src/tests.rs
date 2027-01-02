@@ -985,6 +985,146 @@ async fn only_two_revisions_extract_at_once() {
 }
 
 #[tokio::test]
+async fn native_job_and_extraction_claims_stay_bounded_across_restart() {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    const BACKLOG: i64 = 6;
+    const CHILD: &str = "LUGGAGE_TEST_NATIVE_CLAIM_VAULT";
+    const QUEUE: &str = "LUGGAGE_TEST_NATIVE_CLAIM_QUEUE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = open_store(Path::new(&path));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Some(Mutex::new(gate));
+        let (member_gate, extraction_gate) = if std::env::var(QUEUE).unwrap() == JOBS {
+            (gate, None)
+        } else {
+            (None, gate)
+        };
+        std::thread::spawn(move || {
+            // The parent closes stdin to drain; SIGKILL leaves durable claims untouched.
+            let _ = std::io::stdin().read_exact(&mut [0]);
+            drop(release);
+        });
+        let held = Arc::new(Faulty {
+            member_gate,
+            extraction_gate,
+            ..Faulty::new(store.clone())
+        });
+        let peers = test_peers();
+        let workflows = Workflows::launch(
+            location(&store),
+            held,
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !store.unfinished_jobs(0, 128).unwrap().jobs.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held native backlog did not drain");
+        workflows.shutdown().await;
+        return;
+    }
+
+    for (queue, workers) in [(JOBS, 1), (REVISIONS, 2)] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open_store(&root.path().join("vault"));
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        let (seed, _) = seed_engine(&pool).await;
+        let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+        let mut jobs = Vec::new();
+        for i in 0..BACKLOG {
+            let key = format!("held-{i}");
+            let job = ingestion
+                .submit(
+                    RequestId::new(key.clone()).unwrap(),
+                    vec![(SourceKey::new(key).unwrap(), b"needle".to_vec())],
+                )
+                .unwrap()
+                .job_id;
+            if queue == JOBS {
+                seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+                    .await
+                    .unwrap();
+            } else {
+                let id = store.job_revisions(&job).unwrap()[0];
+                seed.start::<_, ()>(
+                    REVISIONS,
+                    id.get(),
+                    revision_options(RevisionAttempt::first(id)),
+                )
+                .await
+                .unwrap();
+            }
+            jobs.push(job);
+        }
+        drop(seed);
+
+        let launch = || {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::native_job_and_extraction_claims_stay_bounded_across_restart",
+                ])
+                .env(CHILD, path)
+                .env(QUEUE, queue)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let pool = &pool;
+        let wait_for_claims = |after| async move {
+            let mut observed: (i64, i64, i64) = (0, 0, 0);
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    observed = sqlx::query_as(
+                        "SELECT count(*) FILTER (WHERE status='PENDING'),
+                                count(*) FILTER (WHERE status='ENQUEUED'),
+                                coalesce(sum(recovery_attempts), 0)
+                         FROM workflow_status WHERE queue_name=?",
+                    )
+                    .bind(queue).fetch_one(pool).await.unwrap();
+                    assert!(observed.0 <= workers, "{queue}: {observed:?}, cap {workers}");
+                    if (observed.0, observed.1) == (workers, BACKLOG - workers)
+                        && observed.2 >= after
+                    {
+                        return observed.2;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap_or_else(|_| panic!(
+                "{queue}: expected ({workers}, {}) with recovery count >= {after}, saw {observed:?}",
+                BACKLOG - workers,
+            ))
+        };
+
+        let mut child = launch();
+        let before = wait_for_claims(0).await;
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let mut child = launch();
+        wait_for_claims(before + workers).await;
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(
+            jobs.iter()
+                .all(|job| store.job(job).unwrap().state() == luggage_domain::JobState::Succeeded)
+        );
+    }
+}
+
+#[tokio::test]
 async fn stopped_native_dispatch_signals_abandonment() {
     let run = scripted(b"text", vec![], vec![], vec![]).await;
     assert_eq!(readiness(&run.store, &run.job).await, LexicalState::Ready);
@@ -2873,6 +3013,7 @@ struct Faulty {
     scans: std::sync::atomic::AtomicUsize,
     scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    extraction_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
     retry_reads: Mutex<Vec<Option<StoreFailure>>>,
@@ -2895,6 +3036,7 @@ impl Faulty {
             scans: std::sync::atomic::AtomicUsize::new(0),
             scan_gate: None,
             member_gate: None,
+            extraction_gate: None,
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
             retry_reads: Mutex::default(),
@@ -3006,6 +3148,86 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     );
 }
 
+#[tokio::test]
+async fn reconciliation_repairs_jobs_beyond_a_split_page_while_earlier_work_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+    let submit = |i, rows| {
+        ingestion
+            .submit(
+                RequestId::new(format!("page-{i}")).unwrap(),
+                (0..rows)
+                    .map(|j| (SourceKey::new(format!("note-{i}-{j}")).unwrap(), Vec::new()))
+                    .collect(),
+            )
+            .unwrap()
+            .job_id
+    };
+    let first = submit(0, 16);
+    for i in 1..7 {
+        submit(i, 16);
+    }
+    submit(7, 15);
+    let split = submit(8, 2);
+    let last = submit(9, 1);
+    let page = store.unfinished_jobs(0, 128).unwrap();
+    assert_eq!(page.jobs.last(), Some(&split));
+    assert_eq!(
+        store
+            .unfinished_jobs(page.next_after.unwrap(), 128)
+            .unwrap()
+            .jobs,
+        std::slice::from_ref(&last)
+    );
+
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let (engine, provider) = seed_engine(&pool).await;
+    assert!(
+        provider
+            .get_workflow_status(&job_options(&first).workflow_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Complete the first job's empty extraction as reconciliation enqueues the split job.
+    let first_revisions = store
+        .job_revisions(&first)
+        .unwrap()
+        .iter()
+        .map(|id| id.get().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let split_id = job_options(&split).workflow_id.unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER finish_earlier_job AFTER INSERT ON workflow_status
+         WHEN NEW.workflow_uuid='{split_id}'
+         BEGIN
+           UPDATE revisions SET lexical='ready', semantic='ready' WHERE id IN ({first_revisions});
+           UPDATE sources SET active_revision_id=(SELECT id FROM revisions WHERE source_id=sources.id)
+           WHERE id IN (SELECT source_id FROM revisions WHERE id IN ({first_revisions}));
+         END;"
+    )).execute(&pool).await.unwrap();
+
+    reconcile(&engine, &provider, &store, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.job(&first).unwrap().state(),
+        luggage_domain::JobState::Succeeded
+    );
+    assert_eq!(
+        provider
+            .get_workflow_status(&job_options(&last).workflow_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_ENQUEUED
+    );
+}
+
 fn next(script: &Mutex<Vec<impl Into<Option<StoreFailure>>>>) -> Result<(), StoreError> {
     let scripted = script.lock().unwrap().pop();
     match scripted.map(Into::into) {
@@ -3054,6 +3276,9 @@ impl ExtractionStore for Faulty {
         &self,
         attempt: RevisionAttempt,
     ) -> Result<Option<luggage_application::OriginalPart>, StoreError> {
+        if let Some(gate) = &self.extraction_gate {
+            let _ = gate.lock().unwrap().recv();
+        }
         self.inner.pending_original(attempt)
     }
     fn append_memories(
