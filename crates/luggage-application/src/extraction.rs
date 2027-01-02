@@ -7,12 +7,25 @@ use luggage_domain::{
 
 use crate::{RevisionAttempt, StoreError};
 
+pub const MAX_EXTRACTION_MEMORIES: usize = 1000;
+pub const MAX_EXTRACTION_BYTES: usize = 1024 * 1024;
+
 pub trait MemoryExtractor {
-    fn extract<'a>(&self, original: &'a str, kind: SourceType, key: &SourceKey) -> Vec<Memory<'a>>;
+    fn extract<'a>(
+        &self,
+        original: &'a str,
+        kind: SourceType,
+        key: &SourceKey,
+    ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a>;
 }
 
 impl<E: MemoryExtractor + ?Sized> MemoryExtractor for &E {
-    fn extract<'a>(&self, original: &'a str, kind: SourceType, key: &SourceKey) -> Vec<Memory<'a>> {
+    fn extract<'a>(
+        &self,
+        original: &'a str,
+        kind: SourceType,
+        key: &SourceKey,
+    ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
         E::extract(*self, original, kind, key)
     }
 }
@@ -22,10 +35,18 @@ pub struct OriginalPart {
     pub kind: SourceType,
     pub key: SourceKey,
     pub body: Vec<u8>,
+    pub stored_memories: usize,
+}
+
+pub struct UnfinishedJobs {
+    pub jobs: Vec<JobId>,
+    pub next_after: Option<i64>,
 }
 
 pub trait ExtractionStore {
-    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError>;
+    /// Read pending jobs after the given acceptance sequence, in acceptance order.
+    /// A page may contain fewer than `limit` jobs and still have a continuation.
+    fn unfinished_jobs(&self, after: i64, limit: usize) -> Result<UnfinishedJobs, StoreError>;
     fn job_revisions(&self, job_id: &JobId) -> Result<Vec<RevisionId>, StoreError>;
     /// The earliest accepted job containing the revision, if any.
     fn revision_job(&self, revision: RevisionId) -> Result<Option<JobId>, StoreError>;
@@ -37,14 +58,16 @@ pub trait ExtractionStore {
         &self,
         attempt: RevisionAttempt,
     ) -> Result<Option<OriginalPart>, StoreError>;
-    /// Atomically store memories and mark extraction ready.
-    /// A session part is searchable only once it and all earlier parts are ready.
-    /// An outdated attempt or a revision no longer pending extraction is unchanged and returns `Ok(())`.
-    fn complete_revision(
+    /// Append to a gapless prefix, ignoring the already committed overlap.
+    /// The last batch publishes lexical readiness, including the active revision pointer.
+    /// Return false without writing for an outdated or terminal attempt.
+    fn append_memories(
         &self,
         attempt: RevisionAttempt,
+        first: usize,
         memories: &[Memory<'_>],
-    ) -> Result<(), StoreError>;
+        last: bool,
+    ) -> Result<bool, StoreError>;
     /// Mark extraction failed. An outdated attempt or a revision no longer pending extraction is unchanged and returns `Ok(())`.
     fn fail_revision(&self, attempt: RevisionAttempt) -> Result<(), StoreError>;
 }
@@ -75,11 +98,44 @@ impl<'a, S: ExtractionStore, E: MemoryExtractor> Extraction<'a, S, E> {
         };
         let text =
             std::str::from_utf8(&original.body).map_err(|_| permanent("invalid_original_utf8"))?;
-        let memories = catch_unwind(AssertUnwindSafe(|| {
-            self.extractor.extract(text, original.kind, &original.key)
+        let panicked = |_| permanent("extractor_panicked");
+        let (mut position, mut remaining) = catch_unwind(AssertUnwindSafe(|| {
+            let mut memories = self.extractor.extract(text, original.kind, &original.key);
+            let position = original.stored_memories;
+            if position > 0 && memories.nth(position - 1).is_none() {
+                return Err(StoreError::extract(crate::StoreFailure::Corrupt));
+            }
+            Ok((position, memories.peekable()))
         }))
-        .map_err(|_| permanent("extractor_panicked"))?;
-        self.store.complete_revision(attempt, &memories)?;
-        Ok(())
+        .map_err(panicked)??;
+
+        let mut batch = Vec::new();
+        loop {
+            let last = catch_unwind(AssertUnwindSafe(|| {
+                let mut bytes = 0;
+                while batch.len() < MAX_EXTRACTION_MEMORIES && bytes < MAX_EXTRACTION_BYTES {
+                    let Some(next) = remaining.peek() else {
+                        return true;
+                    };
+                    let size = next.text.len() + next.heading.as_ref().map_or(0, String::len);
+                    if !batch.is_empty() && bytes + size > MAX_EXTRACTION_BYTES {
+                        break;
+                    }
+                    bytes += size;
+                    batch.push(remaining.next().expect("peeked memory"));
+                }
+                false
+            }))
+            .map_err(panicked)?;
+            if !self
+                .store
+                .append_memories(attempt, position, &batch, last)?
+                || last
+            {
+                return Ok(());
+            }
+            position += batch.len();
+            batch.clear();
+        }
     }
 }

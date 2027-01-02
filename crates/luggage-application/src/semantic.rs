@@ -1,4 +1,7 @@
-use std::{fmt, time::Instant};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use luggage_domain::{
     ContentHash, DomainError, EffectStatus, EmbeddingModel, ErrorCode, Retryability, RevisionId,
@@ -6,7 +9,7 @@ use luggage_domain::{
 };
 use uuid::Uuid;
 
-use crate::{RevisionAttempt, StoreError};
+use crate::{RevisionAttempt, StoreError, Turns};
 
 pub trait Embedder {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError>;
@@ -34,6 +37,92 @@ pub trait VectorStore {
     ) -> Result<Vec<VectorMatch>, VectorError>;
 }
 
+const EMBEDDING_TURN_LIMIT: Duration = Duration::from_secs(2);
+
+struct PreferredEmbedder<E> {
+    inner: E,
+    turns: Turns,
+}
+
+impl<E: Embedder> Embedder for PreferredEmbedder<E> {
+    fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+        self.inner.count_tokens(input)
+    }
+
+    fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.turns.background(EMBEDDING_TURN_LIMIT);
+        self.inner.embed(inputs)
+    }
+
+    fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        let _interactive = self.turns.interactive();
+        self.inner.embed_query(input, deadline)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn indexing_defers_before_embedding_while_query_is_in_flight() {
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+    };
+
+    struct HeldQuery {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        indexing: mpsc::Sender<()>,
+    }
+
+    impl Embedder for HeldQuery {
+        fn count_tokens(&self, _: &str) -> Result<usize, EmbedError> {
+            unreachable!()
+        }
+
+        fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.indexing.send(()).unwrap();
+            Ok(vec![vec![1.0]])
+        }
+
+        fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(vec![1.0])
+        }
+    }
+
+    let (entered, query) = mpsc::channel();
+    let (release, permit) = mpsc::channel();
+    let (indexing, next) = mpsc::channel();
+    let embeds = PreferredEmbedder {
+        inner: HeldQuery {
+            entered,
+            release: Mutex::new(permit),
+            indexing,
+        },
+        turns: Turns::default(),
+    };
+    let embeds = &embeds;
+    thread::scope(move |scope| {
+        scope.spawn(move || {
+            embeds
+                .embed_query("query", Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        });
+        query.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (entered, entering) = mpsc::channel();
+        scope.spawn(move || {
+            entered.send(()).unwrap();
+            embeds.embed(&["next batch"]).unwrap();
+        });
+        entering.recv().unwrap();
+        let order = next.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        assert_eq!(order, Err(mpsc::RecvTimeoutError::Timeout));
+        next.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+}
+
 /// Own the shared peer clients outside async executors for the server's lifetime.
 pub struct SemanticPeers {
     pub embedder: Box<dyn Embedder + Send + Sync>,
@@ -48,7 +137,10 @@ impl SemanticPeers {
         model: EmbeddingModel<'static>,
     ) -> Self {
         Self {
-            embedder: Box::new(embedder),
+            embedder: Box::new(PreferredEmbedder {
+                inner: embedder,
+                turns: Turns::default(),
+            }),
             vectors: Box::new(vectors),
             model,
         }

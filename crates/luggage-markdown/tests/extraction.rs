@@ -3,11 +3,13 @@ use luggage_domain::{Memory, SourceKey, SourceType};
 use luggage_markdown::Markdown;
 
 fn extract(original: &str) -> Vec<Memory<'_>> {
-    Markdown.extract(
-        original,
-        SourceType::Markdown,
-        &SourceKey::new("note".into()).unwrap(),
-    )
+    Markdown
+        .extract(
+            original,
+            SourceType::Markdown,
+            &SourceKey::new("note".into()).unwrap(),
+        )
+        .collect()
 }
 
 #[test]

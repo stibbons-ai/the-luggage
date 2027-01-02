@@ -8,6 +8,7 @@ use luggage_application::{
     RecognizedSession, RevisionAttempt, SearchStore, SemanticStore, SessionRecognitionError,
     SessionRecognizer, SourceInput, VectorMatch,
 };
+use luggage_contracts::ExtractionFixture;
 use luggage_domain::{
     AcceptedJob, DomainError, EffectStatus, Memory, MemoryId, RequestId, SearchFilters,
     SearchLimit, SearchQuery, SourceKey, VaultName,
@@ -168,12 +169,12 @@ fn sqlite_session_custody_stores_only_new_bytes_and_recovers_each_original() {
         .unwrap()
     };
     store
-        .complete_revision(attempt(&store, &jobs[0]), &[memory("first")])
+        .finish_fixture(attempt(&store, &jobs[0]), &[memory("first")])
         .unwrap();
     let prefix_ids = prefix_rows();
     assert_eq!(prefix_ids.0, prefix_ids.1);
     store
-        .complete_revision(attempt(&store, &jobs[1]), &[memory("next")])
+        .finish_fixture(attempt(&store, &jobs[1]), &[memory("next")])
         .unwrap();
     assert_eq!(prefix_rows(), prefix_ids);
 
@@ -289,7 +290,7 @@ fn search_excludes_ranked_session_memory_until_its_prefix_is_ready() {
         let first = submit("first", format!("{HEADER}{FIRST}")).unwrap();
         let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
         store
-            .complete_revision(attempt(store, &second), &[memory("needle second")])
+            .finish_fixture(attempt(store, &second), &[memory("needle second")])
             .unwrap();
         let id = db
             .query_row("SELECT id FROM memories", [], |row| row.get::<_, i64>(0))
@@ -313,7 +314,7 @@ fn search_excludes_ranked_session_memory_until_its_prefix_is_ready() {
         };
         assert!(hits().is_empty());
         store
-            .complete_revision(attempt(store, &first), &[memory("needle first")])
+            .finish_fixture(attempt(store, &first), &[memory("needle first")])
             .unwrap();
         assert_eq!(hits()[0].excerpt, "needle second");
     });
@@ -328,9 +329,7 @@ fn session_search_filters_on_each_parts_recording_time() {
         ];
         for (job, time) in jobs.iter().zip([100, 200]) {
             let revision = attempt(store, job);
-            store
-                .complete_revision(revision, &[memory("needle")])
-                .unwrap();
+            store.finish_fixture(revision, &[memory("needle")]).unwrap();
             store.mark_semantic_ready(revision).unwrap();
             db.execute(
                 "UPDATE revisions SET recorded_at_unix_ms=?1 WHERE id=?2",
@@ -412,7 +411,7 @@ fn search_reports_damaged_active_session_chains() {
             let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
             for job in [&first, &second] {
                 store
-                    .complete_revision(attempt(store, job), &[memory("needle")])
+                    .finish_fixture(attempt(store, job), &[memory("needle")])
                     .unwrap();
             }
             db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -449,7 +448,7 @@ fn search_reports_missing_markdown_active_revision() {
             )
             .unwrap();
         store
-            .complete_revision(attempt(store, &job), &[memory("needle")])
+            .finish_fixture(attempt(store, &job), &[memory("needle")])
             .unwrap();
         assert_matching_memory_corrupt(store, db, "UPDATE sources SET active_revision_id=NULL");
     });
@@ -462,7 +461,7 @@ fn search_reports_failed_active_session_revision_for_ready_prefix_hit() {
         let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
         for (job, text) in [(&first, "needle"), (&second, "unrelated")] {
             store
-                .complete_revision(attempt(store, job), &[memory(text)])
+                .finish_fixture(attempt(store, job), &[memory(text)])
                 .unwrap();
         }
         assert_matching_memory_corrupt(
@@ -470,6 +469,25 @@ fn search_reports_failed_active_session_revision_for_ready_prefix_hit() {
             db,
             "UPDATE revisions SET lexical='failed', semantic='failed'
              WHERE id=(SELECT active_revision_id FROM sources)",
+        );
+    });
+}
+
+#[test]
+fn search_reports_pending_part_inside_active_session() {
+    with_session_vault(|store, db, submit| {
+        let first = submit("first", format!("{HEADER}{FIRST}")).unwrap();
+        let second = submit("second", format!("{HEADER}{FIRST}{NEXT}")).unwrap();
+        for (job, text) in [(&first, "needle"), (&second, "unrelated")] {
+            store
+                .finish_fixture(attempt(store, job), &[memory(text)])
+                .unwrap();
+        }
+        assert_matching_memory_corrupt(
+            store,
+            db,
+            "UPDATE revisions SET lexical='pending', semantic='pending'
+             WHERE id < (SELECT active_revision_id FROM sources)",
         );
     });
 }

@@ -142,7 +142,12 @@ fn install_panic_hook() {
 struct Extractor;
 
 impl MemoryExtractor for Extractor {
-    fn extract<'a>(&self, original: &'a str, kind: SourceType, key: &SourceKey) -> Vec<Memory<'a>> {
+    fn extract<'a>(
+        &self,
+        original: &'a str,
+        kind: SourceType,
+        key: &SourceKey,
+    ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
         match kind {
             SourceType::Markdown => luggage_markdown::Markdown.extract(original, kind, key),
             SourceType::Session => luggage_session::Session.extract(original, kind, key),

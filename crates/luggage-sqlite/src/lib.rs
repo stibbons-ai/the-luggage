@@ -7,16 +7,19 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 use luggage_application::{
-    IngestionStore, PreparedSource, RevisionAttempt, StoreError, StoreFailure, VaultId,
+    IngestionStore, PreparedSource, RevisionAttempt, StoreError, StoreFailure, Turns, VaultId,
 };
 use luggage_domain::{
     AcceptedJob, ContentHash, DomainError, EmbeddingModel, JobId, LexicalState, RequestId,
     RevisionId, SemanticState, SourceKey, SourceReceipt, SourceType, VaultName,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+const WRITE_TURN_LIMIT: Duration = Duration::from_millis(250);
 
 pub struct SqliteStore {
     vault: VaultName,
@@ -26,6 +29,7 @@ pub struct SqliteStore {
     extraction: Mutex<Connection>,
     semantic: Mutex<Connection>,
     search: Mutex<Connection>,
+    write_turns: Turns,
     // Drop read connections before the writer so SQLite can clean up the WAL.
     write: Mutex<Connection>,
 }
@@ -44,6 +48,7 @@ impl SqliteStore {
                 vault_id,
                 location,
                 write: Mutex::new(write),
+                write_turns: Turns::default(),
                 read: Mutex::new(read),
                 extraction: Mutex::new(extraction),
                 semantic: Mutex::new(semantic),
@@ -161,6 +166,7 @@ impl IngestionStore for SqliteStore {
         sources: &[PreparedSource],
     ) -> Result<AcceptedJob, StoreError> {
         let before_commit = |error| failure(error, StoreError::submit);
+        let _interactive = self.write_turns.interactive();
         let mut db = self
             .write
             .lock()
@@ -293,6 +299,7 @@ impl IngestionStore for SqliteStore {
         job_id: &JobId,
     ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
         let before_commit = |error| failure(error, StoreError::retry);
+        let _interactive = self.write_turns.interactive();
         let mut db = self
             .write
             .lock()

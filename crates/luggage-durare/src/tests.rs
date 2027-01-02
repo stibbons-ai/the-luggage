@@ -7,7 +7,7 @@ use luggage_application::{
     Ingestion, IngestionStore, ReciprocalRankFusion, Search, SearchStrategy, SemanticMemory,
     SemanticStoreError, StoreError, StoreFailure, VectorStore,
 };
-use luggage_contracts::NoWorkflowStart;
+use luggage_contracts::{ExtractionFixture, NoWorkflowStart};
 use luggage_domain::{
     LexicalState, Memory, RequestId, SearchFilters, SearchLimit, SearchQuery, SourceKey, VaultName,
 };
@@ -926,7 +926,7 @@ async fn only_two_revisions_extract_at_once() {
             original: &'a str,
             kind: luggage_domain::SourceType,
             key: &SourceKey,
-        ) -> Vec<Memory<'a>> {
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
             self.entered.send(original.as_bytes()[0]).unwrap();
             let _ = self.release.lock().unwrap().recv();
             Markdown.extract(original, kind, key)
@@ -2381,7 +2381,7 @@ async fn terminal_other_version_parent_with_only_later_member_pending_blocks() {
     let (receipt, [first, pending]) = pending_pair(&store);
     let job = receipt.job_id;
     store
-        .complete_revision(RevisionAttempt::first(first), &[])
+        .finish_fixture(RevisionAttempt::first(first), &[])
         .unwrap();
     assert_ne!(store.job_revisions(&job).unwrap()[0], pending);
     assert!(!store.revision_is_pending(first).unwrap());
@@ -2410,7 +2410,7 @@ async fn active_other_version_without_pending_work_blocks() {
             let job = receipt.job_id;
             for id in revisions {
                 store
-                    .complete_revision(RevisionAttempt::first(id), &[])
+                    .finish_fixture(RevisionAttempt::first(id), &[])
                     .unwrap();
             }
             for source in store.job(&job).unwrap().sources {
@@ -2881,6 +2881,8 @@ struct Faulty {
     semantic_pending_reads: Mutex<Vec<Option<StoreFailure>>>,
     ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
+    lost_extract_acks: Mutex<Vec<usize>>,
+    observed_append_positions: Option<Mutex<Vec<usize>>>,
 }
 
 impl Faulty {
@@ -2901,6 +2903,8 @@ impl Faulty {
             semantic_pending_reads: Mutex::default(),
             ready_memory_queries: Mutex::default(),
             semantic_marks: None,
+            lost_extract_acks: Mutex::default(),
+            observed_append_positions: None,
         }
     }
 
@@ -2954,7 +2958,7 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
                 .job_id
         })
         .collect::<Vec<_>>();
-    assert_eq!(store.unfinished_jobs().unwrap(), jobs);
+    assert_eq!(store.unfinished_jobs(0, 128).unwrap().jobs, jobs);
     let failed = Arc::new(Faulty {
         revisions: Mutex::new(vec![Some(StoreFailure::Corrupt)]),
         ..Faulty::new(store.clone())
@@ -3012,13 +3016,17 @@ fn next(script: &Mutex<Vec<impl Into<Option<StoreFailure>>>>) -> Result<(), Stor
 }
 
 impl ExtractionStore for Faulty {
-    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+    fn unfinished_jobs(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<luggage_application::UnfinishedJobs, StoreError> {
         self.scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(gate) = &self.scan_gate {
             let _ = gate.lock().unwrap().recv();
         }
-        self.inner.unfinished_jobs()
+        self.inner.unfinished_jobs(after, limit)
     }
     fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
         if let Some(gate) = &self.member_gate {
@@ -3048,13 +3056,28 @@ impl ExtractionStore for Faulty {
     ) -> Result<Option<luggage_application::OriginalPart>, StoreError> {
         self.inner.pending_original(attempt)
     }
-    fn complete_revision(
+    fn append_memories(
         &self,
         id: RevisionAttempt,
+        first: usize,
         memories: &[Memory<'_>],
-    ) -> Result<(), StoreError> {
+        last: bool,
+    ) -> Result<bool, StoreError> {
         next(&self.complete)?;
-        self.inner.complete_revision(id, memories)
+        if let Some(positions) = &self.observed_append_positions {
+            positions.lock().unwrap().push(first);
+        }
+        let applied = self.inner.append_memories(id, first, memories, last)?;
+        let mut faults = self.lost_extract_acks.lock().unwrap();
+        if applied && faults.last() == Some(&first) {
+            faults.pop();
+            return Err(StoreError::extract_commit(if last {
+                StoreFailure::Io
+            } else {
+                StoreFailure::Busy
+            }));
+        }
+        Ok(applied)
     }
     fn fail_revision(&self, id: RevisionAttempt) -> Result<(), StoreError> {
         next(&self.fail)?;
@@ -3163,6 +3186,82 @@ async fn scripted(
         abandoned,
         diagnostics,
     }
+}
+
+#[tokio::test]
+async fn lost_middle_and_final_extraction_commits_resume_without_reinserting_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let store = open_store(&path);
+    let faulty = Arc::new(Faulty {
+        lost_extract_acks: Mutex::new(vec![2000, 1000]),
+        observed_append_positions: Some(Mutex::default()),
+        ..Faulty::new(store.clone())
+    });
+    let peers = test_peers();
+    let (diagnostics, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            let _ = diagnostics.send((error.cause, error.effect));
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("lost-extraction-acks".into()).unwrap(),
+            vec![(
+                SourceKey::new("note".into()).unwrap(),
+                "# A\n\nneedle\n\n".repeat(2001).into_bytes(),
+            )],
+        )
+        .unwrap()
+        .job_id;
+    assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
+    for cause in ["storage_busy", "storage_io"] {
+        assert_eq!(
+            timeout(Duration::from_secs(5), log.recv()).await.unwrap(),
+            Some((cause, luggage_domain::EffectStatus::Unknown))
+        );
+    }
+    let db = open_pool(&path, location(&store).1, 1).await.unwrap();
+    let counts: (i64, i64, i64) =
+        sqlx::query_as("SELECT count(*), min(position), max(position) FROM memories")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(counts, (2001, 0, 2000));
+    let revision = store.job_revisions(&job).unwrap()[0];
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE workflow_uuid=?1)",
+        )
+        .bind(format!("semantic-{}", revision.get()))
+        .fetch_one(&db)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(faulty.lost_extract_acks.lock().unwrap().is_empty());
+    assert_eq!(
+        *faulty
+            .observed_append_positions
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        [0, 1000, 2000]
+    );
+    workflows.shutdown().await;
 }
 
 #[tokio::test]

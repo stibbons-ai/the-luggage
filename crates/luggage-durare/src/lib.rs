@@ -338,6 +338,8 @@ impl Workflows {
                     builder.register_queue(
                         WorkflowQueue::new(name)
                             .worker_concurrency(workers)
+                            // Include claims left by the previous process until Durare requeues them.
+                            .global_concurrency(workers as i64)
                             .base_polling_interval(Duration::from_millis(100))
                             .max_polling_interval(Duration::from_secs(1)),
                     );
@@ -632,15 +634,27 @@ async fn reconcile<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(
     store: &Arc<S>,
     deadline: Duration,
 ) -> Result<(), DomainError> {
-    for job in startup_bound(Instant::now() + deadline, read(store, S::unfinished_jobs)).await? {
-        reconcile_job(engine, provider, store, &job, Instant::now() + deadline)
-            .await
-            .map_err(|mut error| {
-                error.job_id = Some(job);
-                error
-            })?;
+    const PAGE_SIZE: usize = 128;
+    let mut after = 0;
+    loop {
+        let page = startup_bound(
+            Instant::now() + deadline,
+            read(store, move |store| store.unfinished_jobs(after, PAGE_SIZE)),
+        )
+        .await?;
+        for job in page.jobs {
+            reconcile_job(engine, provider, store, &job, Instant::now() + deadline)
+                .await
+                .map_err(|mut error| {
+                    error.job_id = Some(job);
+                    error
+                })?;
+        }
+        let Some(next) = page.next_after else {
+            return Ok(());
+        };
+        after = next;
     }
-    Ok(())
 }
 
 async fn reconcile_job<S: ExtractionStore + SemanticStore + Send + Sync + 'static>(

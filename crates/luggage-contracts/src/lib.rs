@@ -20,6 +20,18 @@ pub use search::search_store_contract;
 mod session;
 pub use session::{session_custody_contract, session_readiness_contract, session_search_contract};
 
+pub trait ExtractionFixture: luggage_application::ExtractionStore {
+    fn finish_fixture(
+        &self,
+        attempt: luggage_application::RevisionAttempt,
+        memories: &[luggage_domain::Memory<'_>],
+    ) -> Result<bool, luggage_application::StoreError> {
+        self.append_memories(attempt, 0, memories, true)
+    }
+}
+
+impl<S: luggage_application::ExtractionStore + ?Sized> ExtractionFixture for S {}
+
 pub struct NoWorkflowStart;
 
 impl luggage_application::WorkflowStart for NoWorkflowStart {
@@ -107,7 +119,7 @@ pub fn retry_contract(
         store.revision_retries(missing).unwrap_err().into(),
         store.revision_is_pending(missing).unwrap_err().into(),
         store.pending_original(attempt).unwrap_err().into(),
-        store.complete_revision(attempt, &[]).unwrap_err().into(),
+        store.finish_fixture(attempt, &[]).unwrap_err().into(),
         store.fail_revision(attempt).unwrap_err().into(),
         store.mark_semantic_ready(attempt).unwrap_err().into(),
         store.mark_semantic_failed(attempt).unwrap_err().into(),
@@ -124,7 +136,7 @@ pub fn retry_contract(
         .fail_revision(RevisionAttempt::first(extraction))
         .unwrap();
     store
-        .complete_revision(
+        .finish_fixture(
             RevisionAttempt::first(indexing),
             &[Memory {
                 text: "original".into(),
@@ -136,7 +148,7 @@ pub fn retry_contract(
         .mark_semantic_failed(RevisionAttempt::first(indexing))
         .unwrap();
     store
-        .complete_revision(luggage_application::RevisionAttempt::first(ready), &[])
+        .finish_fixture(luggage_application::RevisionAttempt::first(ready), &[])
         .unwrap();
 
     assert_eq!(ingestion.job(&shared).unwrap().state(), JobState::Failed);
@@ -191,7 +203,7 @@ pub fn retry_contract(
             .is_none()
     );
     store
-        .complete_revision(RevisionAttempt::first(extraction), &[])
+        .finish_fixture(RevisionAttempt::first(extraction), &[])
         .unwrap();
     store
         .fail_revision(RevisionAttempt::first(extraction))
