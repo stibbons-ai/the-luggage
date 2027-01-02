@@ -257,6 +257,136 @@ fn refuses_wrong_digest_before_sending_input() {
 }
 
 #[test]
+fn query_gets_a_turn_before_each_background_post_without_starving_fallback() {
+    use std::net::TcpStream;
+
+    fn reply(mut socket: TcpStream, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    for held_stage in [Some(0), Some(1), Some(2), None] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let valid_tags = tags(model().digest());
+        let vector = vec![0.1; model().dimensions() as usize];
+        let embedded = json!({"embeddings":[&vector]}).to_string();
+        let batch = json!({"embeddings":[&vector, &vector]}).to_string();
+        let normal_batch = held_stage == Some(0);
+        let requests = [
+            json!(["first", "second"]),
+            json!(["test"]),
+            json!(["first"]),
+            json!(["second"]),
+        ];
+        thread::scope(|scope| {
+            let adapter = &adapter;
+            let indexing = scope.spawn(|| adapter.embed(&["first", "second"]));
+            let (query_now, start_query) = mpsc::channel();
+            let query = scope.spawn(move || {
+                start_query.recv_timeout(Duration::from_secs(5)).unwrap();
+                adapter.embed_query("query", Instant::now() + Duration::from_secs(15))
+            });
+            let mut held_query = None;
+            for (stage, expected) in requests
+                .into_iter()
+                .take(if normal_batch { 1 } else { 4 })
+                .enumerate()
+            {
+                if held_stage == Some(stage) || (stage == 0 && held_stage.is_none()) {
+                    // Pause indexing's model check until the real query has entered the peer.
+                    let index_tags = take_tags(&listener);
+                    query_now.send(()).unwrap();
+                    let query_tags = take_tags(&listener);
+                    held_query = Some(if held_stage.is_some() {
+                        query_tags
+                    } else {
+                        reply(query_tags, &valid_tags);
+                        let mut socket = None;
+                        serve_raw_once(&listener, |request, conn| {
+                            let body: Value = serde_json::from_slice(&request.body).unwrap();
+                            assert_eq!(body["input"], json!(["query"]));
+                            socket = Some(conn);
+                        });
+                        socket.unwrap()
+                    });
+                    reply(index_tags, &valid_tags);
+                } else {
+                    reply(take_tags(&listener), &valid_tags);
+                }
+
+                let respond = |request: luggage_contracts::http::Request| {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    if body["input"] == json!(["query"]) {
+                        (true, (200, embedded.clone()))
+                    } else {
+                        assert_eq!(body["input"], expected);
+                        (
+                            false,
+                            if normal_batch {
+                                (200, batch.clone())
+                            } else if stage == 0 {
+                                (413, String::new())
+                            } else {
+                                (200, embedded.clone())
+                            },
+                        )
+                    }
+                };
+                if held_stage == Some(stage) {
+                    let (arrived, arrival) = mpsc::channel();
+                    let listener = &listener;
+                    let respond = &respond;
+                    thread::scope(|scope| {
+                        let post = scope.spawn(move || {
+                            let mut query_first = false;
+                            serve_once(listener, |request| {
+                                let (query, response) = respond(request);
+                                query_first = query;
+                                arrived.send(query).unwrap();
+                                response
+                            });
+                            serve_once(listener, |request| {
+                                let (query, response) = respond(request);
+                                assert_ne!(query, query_first);
+                                response
+                            });
+                        });
+                        let early = arrival.recv_timeout(Duration::from_millis(150)).ok();
+                        reply(held_query.take().unwrap(), &valid_tags);
+                        post.join().unwrap();
+                        assert!(
+                            early.unwrap_or_else(|| arrival.recv().unwrap()),
+                            "indexing POST at stage {stage} passed the held query"
+                        );
+                    });
+                } else {
+                    serve_once(&listener, |request| respond(request).1);
+                }
+            }
+            assert_eq!(indexing.join().unwrap().unwrap().len(), 2);
+            if let Some(socket) = held_query {
+                reply(socket, &embedded);
+            }
+            query.join().unwrap().unwrap();
+        });
+    }
+
+    fn take_tags(listener: &TcpListener) -> TcpStream {
+        let mut connection = None;
+        serve_raw_once(listener, |request, socket| {
+            assert_eq!(request.line.trim_end(), "GET /api/tags HTTP/1.1");
+            connection = Some(socket);
+        });
+        connection.unwrap()
+    }
+}
+
+#[test]
 fn successful_fallback_preserves_input_order_and_excludes_probe() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let adapter = Ollama::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
