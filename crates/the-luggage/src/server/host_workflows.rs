@@ -652,6 +652,57 @@ fn held_extraction_leaves_search_status_and_submission_useful() {
 }
 
 #[test]
+fn partial_extraction_leaves_search_status_and_submission_useful() {
+    const CASE: &str = "server::host_tests::workflows::partial_extraction_leaves_search_status_and_submission_useful";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let Some(mut host) = Host::start(CASE, &path, Fault::PartialExtractionHold) else {
+        return;
+    };
+    let witness = receipt(host.tool("luggage_ingest", note("first", &[("a", "harbour witness")])));
+    ready(&host, &witness["job_id"]);
+
+    let source = "# Section\n\nharbour part\n\n".repeat(1001);
+    let partial = receipt(host.tool("luggage_ingest", note("partial", &[("b", &source)])));
+    host.event("test_extraction_batch_held");
+    let db = Connection::open(&path).unwrap();
+    let partial_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM memories WHERE revision_id=2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(partial_count, 1000, "first batch must be committed");
+    let reply = receipt(host.tool(
+        "luggage_search",
+        json!({"query": "harbour", "mode": "lexical"}),
+    ));
+    let hits = reply["hits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["source"]["key"], "a");
+    let status = receipt(host.tool("luggage_job", json!({"job_id": partial["job_id"]})));
+    assert_eq!(status["lexical"], "pending");
+    let later = receipt(host.tool("luggage_ingest", note("later", &[("c", "ready later")])));
+    assert_eq!(later["state"], "accepted", "{later}");
+    ready(&host, &later["job_id"]);
+
+    host.release();
+    ready(&host, &partial["job_id"]);
+    let positions = memories(&path)
+        .into_iter()
+        .filter(|(revision, _, _)| *revision == 2)
+        .map(|(_, position, body)| {
+            assert!(body.contains("harbour part"), "{body}");
+            position
+        });
+    assert!(positions.eq(0..1001), "each memory must be published once");
+    host.terminate(Duration::from_secs(3));
+}
+
+#[test]
 fn locked_vault_bounds_startup_and_shutdown() {
     let case = "server::host_tests::workflows::locked_vault_bounds_startup_and_shutdown";
     let dir = tempfile::tempdir().unwrap();

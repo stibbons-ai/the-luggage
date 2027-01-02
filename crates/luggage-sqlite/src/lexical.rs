@@ -131,6 +131,73 @@ fn extraction_batch_finishes_while_an_interactive_turn_remains_registered() {
 
 #[cfg(test)]
 #[test]
+fn failure_cleanup_yields_before_each_batch() {
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use luggage_application::{IngestionStore, PreparedSource, Turns};
+    use luggage_domain::{ContentHash, RequestId, VaultName};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (mut store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let job = JobId::new("cleanup".into()).unwrap();
+    store
+        .submit(
+            &RequestId::new("cleanup".into()).unwrap(),
+            &job,
+            &[PreparedSource {
+                key: SourceKey::new("cleanup".into()).unwrap(),
+                hash: ContentHash::new([1; 32]),
+                content: b"needle".to_vec(),
+                kind: SourceType::Markdown,
+                head_len: 0,
+                index: 0,
+            }],
+        )
+        .unwrap();
+    let attempt = RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]);
+    let body = "x".repeat(600_000);
+    let memory = [Memory {
+        text: body.as_str().into(),
+        heading: None,
+    }];
+    for position in 0..2 {
+        assert!(
+            store
+                .append_memories(attempt, position, &memory, false)
+                .unwrap()
+        );
+    }
+
+    let counts = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = counts.clone();
+    store.write_turns = Turns::new(Duration::from_millis(1)).with_wait_observer(move || {
+        let count = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM memories", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        seen.lock().unwrap().insert(count);
+    });
+    let interactive = store.write_turns.interactive();
+    store.fail_revision(attempt).unwrap();
+    drop(interactive);
+    assert_eq!(*counts.lock().unwrap(), BTreeSet::from([1, 2]));
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Failed);
+}
+
+#[cfg(test)]
+#[test]
 fn registered_submission_and_retry_go_before_background_writes() {
     use std::{sync::mpsc, thread, time::Duration};
 

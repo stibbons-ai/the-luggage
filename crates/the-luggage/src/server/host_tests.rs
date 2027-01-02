@@ -39,6 +39,7 @@ enum Fault {
     Stall,
     Committed,
     ExtractionHold,
+    PartialExtractionHold,
     SearchHold,
     ExpiredSearches(std::sync::atomic::AtomicUsize),
     ExhaustSearchPeerTime,
@@ -162,6 +163,12 @@ impl ExtractionStore for FaultStore {
         memories: &[Memory<'_>],
         last: bool,
     ) -> Result<bool, StoreError> {
+        if matches!(self.1, Fault::PartialExtractionHold)
+            && attempt.id.get() == 2
+            && (first != 0 || last)
+        {
+            hold("test_extraction_batch_held");
+        }
         self.0.append_memories(attempt, first, memories, last)
     }
 
