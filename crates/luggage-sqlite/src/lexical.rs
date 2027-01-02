@@ -168,6 +168,131 @@ fn waiting_submission_can_pass_the_next_extraction_batch() {
     });
 }
 
+#[cfg(test)]
+#[test]
+fn registered_submission_and_retry_go_before_background_writes() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use luggage_application::{IngestionStore, PreparedSource, SemanticStore};
+    use luggage_domain::{ContentHash, RequestId, VaultName};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let submit = |name: &str| {
+        let job = JobId::new(name.into()).unwrap();
+        store
+            .submit(
+                &RequestId::new(name.into()).unwrap(),
+                &job,
+                &[PreparedSource {
+                    key: SourceKey::new(name.into()).unwrap(),
+                    hash: ContentHash::new([1; 32]),
+                    content: b"needle".to_vec(),
+                    kind: SourceType::Markdown,
+                    head_len: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        (
+            job.clone(),
+            RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]),
+        )
+    };
+    let memory = [Memory {
+        text: "needle".into(),
+        heading: None,
+    }];
+    for retry in [false, true] {
+        for background in ["append", "cleanup", "semantic"] {
+            let (job, attempt) = submit(&format!("{retry}-{background}-fixture"));
+            store
+                .append_memories(attempt, 0, &memory, background == "semantic")
+                .unwrap();
+            let (failed, failed_attempt) = submit(&format!("{retry}-{background}-failed"));
+            store.fail_revision(failed_attempt).unwrap();
+            let client = format!("{retry}-{background}-submit");
+
+            let writer = store.write.lock().unwrap();
+            let not_committed = if retry {
+                format!(
+                    "NOT EXISTS(SELECT 1 FROM revisions WHERE id={} AND retries=1)",
+                    failed_attempt.id.get()
+                )
+            } else {
+                format!("NOT EXISTS(SELECT 1 FROM jobs WHERE id='{client}')")
+            };
+            writer
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER check_interactive_order BEFORE UPDATE ON revisions
+                 WHEN OLD.id={} AND {not_committed}
+                 BEGIN SELECT RAISE(ABORT, 'background wrote before interactive commit'); END;",
+                    attempt.id.get(),
+                ))
+                .unwrap();
+            thread::scope(|scope| {
+                let (registered, registration) = mpsc::channel();
+                let (release, permit) = mpsc::channel();
+                let (done, completion) = mpsc::channel();
+                scope.spawn({
+                    let store = &store;
+                    let submit = &submit;
+                    move || {
+                        crate::BEFORE_INTERACTIVE_WRITE.with(|hook| {
+                            hook.set(Some(Box::new(move || {
+                                registered.send(()).unwrap();
+                                permit.recv().unwrap();
+                            })));
+                        });
+                        if retry {
+                            assert_eq!(store.retry_failed(&failed).unwrap().1.len(), 1);
+                        } else {
+                            submit(&client);
+                        }
+                    }
+                });
+                registration.recv_timeout(Duration::from_secs(3)).unwrap();
+                scope.spawn({
+                    let store = &store;
+                    move || {
+                        match background {
+                            "append" => {
+                                assert!(store.append_memories(attempt, 1, &[], true).unwrap())
+                            }
+                            "cleanup" => store.fail_revision(attempt).unwrap(),
+                            "semantic" => store.mark_semantic_ready(attempt).unwrap(),
+                            _ => unreachable!(),
+                        }
+                        let _ = done.send(());
+                    }
+                });
+                // Keep the registered client parked to expose a background call bypassing its turn.
+                drop(writer);
+                let _ = completion.recv_timeout(Duration::from_millis(80));
+                release.send(()).unwrap();
+            });
+            store
+                .write
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER check_interactive_order")
+                .unwrap();
+            let receipt = store.job(&job).unwrap();
+            match background {
+                "append" => assert_eq!(receipt.lexical(), LexicalState::Ready),
+                "cleanup" => assert_eq!(receipt.lexical(), LexicalState::Failed),
+                "semantic" => assert_eq!(receipt.semantic(), SemanticState::Ready),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
 impl ExtractionStore for SqliteStore {
     fn unfinished_jobs(&self, after: i64, limit: usize) -> Result<UnfinishedJobs, StoreError> {
         let db = self
@@ -289,7 +414,10 @@ impl ExtractionStore for SqliteStore {
             "SELECT r.lexical, r.retries=?2,
                    CASE WHEN r.lexical='pending' AND r.retries=?2 THEN o.original END,
                    s.type, s.key,
-                   coalesce((SELECT max(position) + 1 FROM memories WHERE revision_id=r.id), 0)
+                   CASE WHEN r.lexical='pending' AND r.retries=?2 THEN (
+                       SELECT CASE WHEN count(*) = coalesce(max(position) + 1, 0) THEN count(*) END
+                       FROM memories WHERE revision_id=r.id
+                   ) END
             FROM revisions r JOIN originals o ON o.revision_id=r.id
             JOIN sources s ON s.id=r.source_id WHERE r.id=?1",
             params![attempt.id.get(), attempt.retries],
@@ -300,7 +428,7 @@ impl ExtractionStore for SqliteStore {
                     row.get::<_, Option<Vec<u8>>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, usize>(5)?,
+                    row.get::<_, Option<usize>>(5)?,
                 ))
             },
         )
@@ -312,7 +440,7 @@ impl ExtractionStore for SqliteStore {
                     key: SourceKey::new(key)?,
                     kind: SourceType::parse(&kind)?,
                     body,
-                    stored_memories,
+                    stored_memories: stored_memories?,
                 })),
                 (LexicalState::Ready | LexicalState::Failed, _, None) | (_, false, None) => {
                     Some(None)

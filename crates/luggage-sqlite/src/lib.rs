@@ -21,6 +21,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const WRITE_TURN_LIMIT: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INTERACTIVE_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub struct SqliteStore {
     vault: VaultName,
     vault_id: VaultId,
@@ -167,6 +173,12 @@ impl IngestionStore for SqliteStore {
     ) -> Result<AcceptedJob, StoreError> {
         let before_commit = |error| failure(error, StoreError::submit);
         let _interactive = self.write_turns.interactive();
+        #[cfg(test)]
+        BEFORE_INTERACTIVE_WRITE.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
         let mut db = self
             .write
             .lock()
@@ -300,6 +312,12 @@ impl IngestionStore for SqliteStore {
     ) -> Result<(AcceptedJob, Vec<RevisionAttempt>), StoreError> {
         let before_commit = |error| failure(error, StoreError::retry);
         let _interactive = self.write_turns.interactive();
+        #[cfg(test)]
+        BEFORE_INTERACTIVE_WRITE.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
         let mut db = self
             .write
             .lock()
