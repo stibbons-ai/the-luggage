@@ -1052,6 +1052,39 @@ fn partial_or_replaced_markdown_is_invisible_without_masking_corruption() {
 }
 
 #[test]
+fn refuses_a_stored_prefix_longer_than_the_extracted_original() {
+    struct Empty;
+    impl MemoryExtractor for Empty {
+        fn extract<'a>(
+            &self,
+            _: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (job, id) = submit_revision(&store, "short-original", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let memory = [Memory {
+        text: "needle".into(),
+        heading: None,
+    }];
+    store.append_memories(attempt, 0, &memory, false).unwrap();
+    let error = Extraction::new(&store, Empty).run(attempt).unwrap_err();
+    assert_eq!(error.cause, "storage_corrupt");
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+}
+
+#[test]
 fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");

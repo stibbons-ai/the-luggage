@@ -86,7 +86,11 @@ fn indexing_defers_before_embedding_while_query_is_in_flight() {
 
         fn embed_query(&self, _: &str, _: Instant) -> Result<Vec<f32>, EmbedError> {
             self.entered.send(()).unwrap();
-            self.release.lock().unwrap().recv().unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
             Ok(vec![1.0])
         }
     }
@@ -103,24 +107,33 @@ fn indexing_defers_before_embedding_while_query_is_in_flight() {
         turns: Turns::default(),
     };
     let embeds = &embeds;
-    thread::scope(move |scope| {
-        scope.spawn(move || {
-            embeds
-                .embed_query("query", Instant::now() + Duration::from_secs(5))
-                .unwrap()
+    for release_query_first in [true, false] {
+        let (release, query, next) = (&release, &query, &next);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                embeds
+                    .embed_query("query", Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+            });
+            query.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (entered, entering) = mpsc::channel();
+            scope.spawn(move || {
+                entered.send(()).unwrap();
+                embeds.embed(&["next batch"]).unwrap();
+            });
+            entering.recv().unwrap();
+            if release_query_first {
+                let order = next.recv_timeout(Duration::from_millis(100));
+                release.send(()).unwrap();
+                assert_eq!(order, Err(mpsc::RecvTimeoutError::Timeout));
+                next.recv_timeout(Duration::from_secs(3)).unwrap();
+            } else {
+                let progress = next.recv_timeout(Duration::from_secs(5));
+                release.send(()).unwrap();
+                progress.unwrap();
+            }
         });
-        query.recv_timeout(Duration::from_secs(3)).unwrap();
-        let (entered, entering) = mpsc::channel();
-        scope.spawn(move || {
-            entered.send(()).unwrap();
-            embeds.embed(&["next batch"]).unwrap();
-        });
-        entering.recv().unwrap();
-        let order = next.recv_timeout(Duration::from_millis(100));
-        release.send(()).unwrap();
-        assert_eq!(order, Err(mpsc::RecvTimeoutError::Timeout));
-        next.recv_timeout(Duration::from_secs(3)).unwrap();
-    });
+    }
 }
 
 /// Own the shared peer clients outside async executors for the server's lifetime.

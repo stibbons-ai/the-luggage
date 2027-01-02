@@ -151,6 +151,20 @@ fn waiting_submission_can_pass_the_next_extraction_batch() {
             store.job(&old.job_id).unwrap().lexical(),
             LexicalState::Ready
         );
+
+        let persistent = store.write_turns.interactive();
+        let attempt = RevisionAttempt::first(store.job_revisions(&next.job_id).unwrap()[0]);
+        let (completed, complete) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = completed.send(store.append_memories(attempt, 0, &[], true));
+        });
+        let progress = complete.recv_timeout(Duration::from_secs(3));
+        drop(persistent);
+        assert!(progress.unwrap().unwrap());
+        assert_eq!(
+            store.job(&next.job_id).unwrap().lexical(),
+            LexicalState::Ready
+        );
     });
 }
 
