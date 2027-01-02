@@ -39,6 +39,7 @@ enum Fault {
     Stall,
     Committed,
     ExtractionHold,
+    PartialExtractionHold,
     SearchHold,
     ExpiredSearches(std::sync::atomic::AtomicUsize),
     ExhaustSearchPeerTime,
@@ -106,11 +107,15 @@ impl IngestionStore for FaultStore {
 }
 
 impl ExtractionStore for FaultStore {
-    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+    fn unfinished_jobs(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<luggage_application::UnfinishedJobs, StoreError> {
         if matches!(self.1, Fault::Reconcile) {
             hold("test_reconciliation_entered");
         }
-        self.0.unfinished_jobs()
+        self.0.unfinished_jobs(after, limit)
     }
 
     fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
@@ -151,12 +156,20 @@ impl ExtractionStore for FaultStore {
         self.0.pending_original(attempt)
     }
 
-    fn complete_revision(
+    fn append_memories(
         &self,
         attempt: luggage_application::RevisionAttempt,
+        first: usize,
         memories: &[Memory<'_>],
-    ) -> Result<(), StoreError> {
-        self.0.complete_revision(attempt, memories)
+        last: bool,
+    ) -> Result<bool, StoreError> {
+        if matches!(self.1, Fault::PartialExtractionHold)
+            && attempt.id.get() == 2
+            && (first != 0 || last)
+        {
+            hold("test_extraction_batch_held");
+        }
+        self.0.append_memories(attempt, first, memories, last)
     }
 
     fn fail_revision(

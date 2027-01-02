@@ -12,6 +12,8 @@ use luggage_domain::{
     SourceKey, SourceType,
 };
 
+use crate::ExtractionFixture;
+
 pub fn search_store_contract(
     store: &(impl IngestionStore + ExtractionStore + SearchStore + SemanticStore),
 ) {
@@ -47,7 +49,7 @@ pub fn search_store_contract(
         heading: None,
     };
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(distractors),
             &(0..70)
                 .map(|_| memory("needle needle needle"))
@@ -55,19 +57,19 @@ pub fn search_store_contract(
         )
         .unwrap();
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(superseded),
             &[memory("needle")],
         )
         .unwrap();
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(eligible),
             &[memory("é needle"), memory("unrelated")],
         )
         .unwrap();
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(copy),
             &[memory("é needle")],
         )
@@ -249,12 +251,37 @@ pub fn search_store_contract(
     }
 
     let (replacement, _) = submit("replacement", "z", 6);
-    store
-        .complete_revision(
-            luggage_application::RevisionAttempt::first(replacement),
-            &[memory("needle")],
-        )
-        .unwrap();
+    let attempt = luggage_application::RevisionAttempt::first(replacement);
+    assert!(
+        store
+            .append_memories(attempt, 1, &[memory("gap")], false)
+            .is_err()
+    );
+    assert!(
+        store
+            .append_memories(attempt, 0, &[memory("needle")], false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .append_memories(attempt, 0, &[memory("needle")], false)
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .pending_original(attempt)
+            .unwrap()
+            .unwrap()
+            .stored_memories,
+        1
+    );
+    assert_eq!(
+        store.semantic_scope(&source_only, deadline()).unwrap(),
+        [ContentHash::new([7; 32])]
+    );
+    assert!(store.append_memories(attempt, 0, &[], true).is_err());
+    assert!(store.append_memories(attempt, 1, &[], true).unwrap());
+    assert!(!store.append_memories(attempt, 1, &[], true).unwrap());
     assert_eq!(
         store.semantic_scope(&source_only, deadline()).unwrap(),
         [ContentHash::new([6; 32])]

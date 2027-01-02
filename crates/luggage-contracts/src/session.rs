@@ -6,6 +6,8 @@ use luggage_domain::{
     SourceType,
 };
 
+use crate::ExtractionFixture;
+
 pub fn session_custody_contract(store: &impl IngestionStore) {
     use luggage_domain::{DomainError, EffectStatus, ErrorCode, Retryability};
 
@@ -109,7 +111,7 @@ pub fn session_search_contract(
     let [a, b, c, d] = [a, b, c, d].map(|receipt| receipt.sources[0].hash);
     let complete = |attempt, text: &'static str| {
         store
-            .complete_revision(
+            .finish_fixture(
                 attempt,
                 &[Memory {
                     text: text.into(),
@@ -214,7 +216,21 @@ pub fn session_search_contract(
     assert!(hidden[..2].iter().all(Option::is_some));
     assert_eq!(hidden[2..], [None, None]);
 
-    complete(third, "needle third");
+    assert!(
+        store
+            .append_memories(
+                third,
+                0,
+                &[Memory {
+                    text: "needle third".into(),
+                    heading: None,
+                }],
+                false
+            )
+            .unwrap()
+    );
+    assert_eq!(count(), 2);
+    assert!(store.append_memories(third, 1, &[], true).unwrap());
     submit("scope-stale", 1, b"a\n");
     let mut scoped = store.semantic_scope(&filters, deadline()).unwrap();
     scoped.sort_by_key(|hash| *hash.as_bytes());
@@ -281,7 +297,7 @@ pub fn session_readiness_contract(store: &(impl IngestionStore + ExtractionStore
     };
     let complete = |attempt, text: &'static str| {
         store
-            .complete_revision(
+            .finish_fixture(
                 attempt,
                 &[Memory {
                     text: text.into(),

@@ -7,7 +7,7 @@ use luggage_application::{
     Ingestion, IngestionStore, ReciprocalRankFusion, Search, SearchStrategy, SemanticMemory,
     SemanticStoreError, StoreError, StoreFailure, VectorStore,
 };
-use luggage_contracts::NoWorkflowStart;
+use luggage_contracts::{ExtractionFixture, NoWorkflowStart};
 use luggage_domain::{
     LexicalState, Memory, RequestId, SearchFilters, SearchLimit, SearchQuery, SourceKey, VaultName,
 };
@@ -913,26 +913,32 @@ async fn pool_rejects_replaced_vault_on_new_connection() {
     drop(held);
 }
 
+struct Held {
+    entered: tokio::sync::mpsc::UnboundedSender<u8>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Held {
+    fn enter(&self, witness: u8) {
+        let _ = self.entered.send(witness);
+        let _ = self.release.lock().unwrap().recv();
+    }
+}
+
+impl luggage_application::MemoryExtractor for Held {
+    fn extract<'a>(
+        &self,
+        original: &'a str,
+        kind: luggage_domain::SourceType,
+        key: &SourceKey,
+    ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+        self.enter(original.as_bytes()[0]);
+        Markdown.extract(original, kind, key)
+    }
+}
+
 #[tokio::test]
 async fn only_two_revisions_extract_at_once() {
-    struct Held {
-        entered: tokio::sync::mpsc::UnboundedSender<u8>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl luggage_application::MemoryExtractor for Held {
-        fn extract<'a>(
-            &self,
-            original: &'a str,
-            kind: luggage_domain::SourceType,
-            key: &SourceKey,
-        ) -> Vec<Memory<'a>> {
-            self.entered.send(original.as_bytes()[0]).unwrap();
-            let _ = self.release.lock().unwrap().recv();
-            Markdown.extract(original, kind, key)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir.path().join("vault"));
     let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
@@ -982,6 +988,354 @@ async fn only_two_revisions_extract_at_once() {
     drop(release);
     assert_eq!(readiness(&store, &job.job_id).await, LexicalState::Ready);
     workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_queues_cap_durable_claims_and_local_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let peers = test_peers();
+    let workflows = Workflows::launch(
+        location(&store),
+        store.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let caps: Vec<(String, Option<i64>, i64)> =
+        sqlx::query_as("SELECT name, concurrency, worker_concurrency FROM queues ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        caps,
+        [(REVISIONS, 2), (JOBS, 1), (SEMANTIC, 2)].map(|(name, cap)| (
+            name.to_owned(),
+            Some(cap),
+            cap
+        ))
+    );
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovered_jobs_use_one_slot() {
+    recovered_stage_uses_slots(JOBS, 1).await;
+}
+
+#[tokio::test]
+async fn recovered_extractions_use_two_slots() {
+    recovered_stage_uses_slots(REVISIONS, 2).await;
+}
+
+#[tokio::test]
+async fn recovered_indexing_uses_two_slots() {
+    recovered_stage_uses_slots(SEMANTIC, 2).await;
+}
+
+async fn recovered_stage_uses_slots(stage: &str, slots: usize) {
+    use luggage_application::{EmbedError, Embedder, Extraction, MemoryExtractor};
+    use luggage_contracts::FakeEmbedder;
+    use luggage_domain::JobState;
+
+    struct RecoveryExtractor(Option<Held>);
+    impl MemoryExtractor for RecoveryExtractor {
+        fn extract<'a>(
+            &self,
+            original: &'a str,
+            kind: luggage_domain::SourceType,
+            key: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            match &self.0 {
+                Some(held) => held.extract(original, kind, key),
+                None => Markdown.extract(original, kind, key),
+            }
+        }
+    }
+
+    struct HeldEmbedder(Held, FakeEmbedder);
+    impl Embedder for HeldEmbedder {
+        fn count_tokens(&self, input: &str) -> Result<usize, EmbedError> {
+            self.1.count_tokens(input)
+        }
+
+        fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.enter(0);
+            self.1.embed(inputs)
+        }
+
+        fn embed_query(&self, _: &str, _: std::time::Instant) -> Result<Vec<f32>, EmbedError> {
+            unreachable!("indexing only")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let (seed, _) = seed_engine(&pool).await;
+    let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+    let mut jobs = Vec::new();
+    for key in ["a", "b", "c"] {
+        let job = ingestion
+            .submit(
+                RequestId::new(key.into()).unwrap(),
+                vec![(SourceKey::new(key.into()).unwrap(), key.as_bytes().to_vec())],
+            )
+            .unwrap()
+            .job_id;
+        let attempt = RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]);
+        if stage != REVISIONS {
+            Extraction::new(store.as_ref(), &Markdown)
+                .run(attempt)
+                .unwrap();
+        }
+        match stage {
+            JOBS => {
+                // No reconciliation member reads: the vault work is already complete.
+                store.mark_semantic_ready(attempt).unwrap();
+                seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+                    .await
+                    .unwrap();
+            }
+            REVISIONS => {
+                seed.start::<_, ()>(REVISIONS, attempt.id.get(), revision_options(attempt))
+                    .await
+                    .unwrap();
+            }
+            SEMANTIC => {
+                seed.start::<_, ()>(SEMANTIC, attempt.id.get(), semantic_options(attempt))
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        jobs.push(job);
+    }
+    drop(seed);
+    assert_eq!(
+        sqlx::query(
+            "UPDATE workflow_status SET status='PENDING', executor_id='local', queue_name=NULL"
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        3
+    );
+
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (release, permits) = std::sync::mpsc::channel();
+    let mut held = Some(Held {
+        entered,
+        release: Mutex::new(permits),
+    });
+    let faulty = Arc::new(Faulty {
+        member_hold: if stage == JOBS { held.take() } else { None },
+        ..Faulty::new(store.clone())
+    });
+    let peers = if stage == SEMANTIC {
+        Arc::new(SemanticPeers::new(
+            HeldEmbedder(held.take().unwrap(), FakeEmbedder::default()),
+            luggage_contracts::FakeVectorStore::default(),
+            luggage_contracts::model(),
+        ))
+    } else {
+        test_peers()
+    };
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty,
+        RecoveryExtractor(held),
+        &peers,
+        CancellationToken::new(),
+        |error| panic!("{error}"),
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..slots {
+        timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("recovered workflow did not enter the stage")
+            .unwrap();
+    }
+    let premature = timeout(Duration::from_secs(1), arrivals.recv()).await;
+    drop(release);
+    assert!(
+        premature.is_err(),
+        "{stage} exceeded {slots} recovery slots"
+    );
+    for _ in slots..3 {
+        timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("recovered workflow did not enter after release")
+            .unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM workflow_status WHERE name=? AND status='SUCCESS'",
+        )
+        .bind(stage)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            != 3
+            || jobs
+                .iter()
+                .any(|job| store.job(job).unwrap().state() != JobState::Succeeded)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recovered workflows did not all succeed");
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_job_and_extraction_claims_stay_bounded_across_restart() {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    const BACKLOG: i64 = 6;
+    const CHILD: &str = "LUGGAGE_TEST_NATIVE_CLAIM_VAULT";
+    const QUEUE: &str = "LUGGAGE_TEST_NATIVE_CLAIM_QUEUE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = open_store(Path::new(&path));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Some(Mutex::new(gate));
+        let (member_gate, extraction_gate) = if std::env::var(QUEUE).unwrap() == JOBS {
+            (gate, None)
+        } else {
+            (None, gate)
+        };
+        std::thread::spawn(move || {
+            // The parent closes stdin to drain; SIGKILL leaves durable claims untouched.
+            let _ = std::io::stdin().read_exact(&mut [0]);
+            drop(release);
+        });
+        let held = Arc::new(Faulty {
+            member_gate,
+            extraction_gate,
+            ..Faulty::new(store.clone())
+        });
+        let peers = test_peers();
+        let workflows = Workflows::launch(
+            location(&store),
+            held,
+            Markdown,
+            &peers,
+            CancellationToken::new(),
+            |error| panic!("{error}"),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !store.unfinished_jobs(0, 128).unwrap().jobs.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("held native backlog did not drain");
+        workflows.shutdown().await;
+        return;
+    }
+
+    for (queue, workers) in [(JOBS, 1), (REVISIONS, 2)] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open_store(&root.path().join("vault"));
+        let (path, identity) = store.location();
+        let pool = open_pool(path, identity, 1).await.unwrap();
+        let (seed, _) = seed_engine(&pool).await;
+        let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+        let mut jobs = Vec::new();
+        for i in 0..BACKLOG {
+            let key = format!("held-{i}");
+            let job = ingestion
+                .submit(
+                    RequestId::new(key.clone()).unwrap(),
+                    vec![(SourceKey::new(key).unwrap(), b"needle".to_vec())],
+                )
+                .unwrap()
+                .job_id;
+            if queue == JOBS {
+                seed.start::<_, ()>(JOBS, job.as_str(), job_options(&job))
+                    .await
+                    .unwrap();
+            } else {
+                let id = store.job_revisions(&job).unwrap()[0];
+                seed.start::<_, ()>(
+                    REVISIONS,
+                    id.get(),
+                    revision_options(RevisionAttempt::first(id)),
+                )
+                .await
+                .unwrap();
+            }
+            jobs.push(job);
+        }
+        drop(seed);
+
+        let launch = || {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::native_job_and_extraction_claims_stay_bounded_across_restart",
+                ])
+                .env(CHILD, path)
+                .env(QUEUE, queue)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let pool = &pool;
+        let wait_for_claims = |after| async move {
+            let mut observed: (i64, i64, i64) = (0, 0, 0);
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    observed = sqlx::query_as(
+                        "SELECT count(*) FILTER (WHERE status='PENDING'),
+                                count(*) FILTER (WHERE status='ENQUEUED'),
+                                coalesce(sum(recovery_attempts), 0)
+                         FROM workflow_status WHERE queue_name=?",
+                    )
+                    .bind(queue).fetch_one(pool).await.unwrap();
+                    assert!(observed.0 <= workers, "{queue}: {observed:?}, cap {workers}");
+                    if (observed.0, observed.1) == (workers, BACKLOG - workers)
+                        && observed.2 >= after
+                    {
+                        return observed.2;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap_or_else(|_| panic!(
+                "{queue}: expected ({workers}, {}) with recovery count >= {after}, saw {observed:?}",
+                BACKLOG - workers,
+            ))
+        };
+
+        let mut child = launch();
+        let before = wait_for_claims(0).await;
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let mut child = launch();
+        wait_for_claims(before + workers).await;
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(
+            jobs.iter()
+                .all(|job| store.job(job).unwrap().state() == luggage_domain::JobState::Succeeded)
+        );
+    }
 }
 
 #[tokio::test]
@@ -2381,7 +2735,7 @@ async fn terminal_other_version_parent_with_only_later_member_pending_blocks() {
     let (receipt, [first, pending]) = pending_pair(&store);
     let job = receipt.job_id;
     store
-        .complete_revision(RevisionAttempt::first(first), &[])
+        .finish_fixture(RevisionAttempt::first(first), &[])
         .unwrap();
     assert_ne!(store.job_revisions(&job).unwrap()[0], pending);
     assert!(!store.revision_is_pending(first).unwrap());
@@ -2410,7 +2764,7 @@ async fn active_other_version_without_pending_work_blocks() {
             let job = receipt.job_id;
             for id in revisions {
                 store
-                    .complete_revision(RevisionAttempt::first(id), &[])
+                    .finish_fixture(RevisionAttempt::first(id), &[])
                     .unwrap();
             }
             for source in store.job(&job).unwrap().sources {
@@ -2873,6 +3227,8 @@ struct Faulty {
     scans: std::sync::atomic::AtomicUsize,
     scan_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    member_hold: Option<Held>,
+    extraction_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     member_delay: Duration,
     semantic_reads: Mutex<Vec<Option<StoreFailure>>>,
     retry_reads: Mutex<Vec<Option<StoreFailure>>>,
@@ -2881,6 +3237,9 @@ struct Faulty {
     semantic_pending_reads: Mutex<Vec<Option<StoreFailure>>>,
     ready_memory_queries: Mutex<Vec<StoreFailure>>,
     semantic_marks: Option<AtomicUsize>,
+    lost_extract_acks: Mutex<Vec<usize>>,
+    observed_append_positions: Option<Mutex<Vec<usize>>>,
+    cleanup_acks: Option<AtomicUsize>,
 }
 
 impl Faulty {
@@ -2893,6 +3252,8 @@ impl Faulty {
             scans: std::sync::atomic::AtomicUsize::new(0),
             scan_gate: None,
             member_gate: None,
+            member_hold: None,
+            extraction_gate: None,
             member_delay: Duration::ZERO,
             semantic_reads: Mutex::default(),
             retry_reads: Mutex::default(),
@@ -2901,6 +3262,9 @@ impl Faulty {
             semantic_pending_reads: Mutex::default(),
             ready_memory_queries: Mutex::default(),
             semantic_marks: None,
+            lost_extract_acks: Mutex::default(),
+            observed_append_positions: None,
+            cleanup_acks: None,
         }
     }
 
@@ -2954,7 +3318,7 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
                 .job_id
         })
         .collect::<Vec<_>>();
-    assert_eq!(store.unfinished_jobs().unwrap(), jobs);
+    assert_eq!(store.unfinished_jobs(0, 128).unwrap().jobs, jobs);
     let failed = Arc::new(Faulty {
         revisions: Mutex::new(vec![Some(StoreFailure::Corrupt)]),
         ..Faulty::new(store.clone())
@@ -3002,6 +3366,86 @@ async fn reconciliation_bounds_stalls_without_limiting_a_productive_pass() {
     );
 }
 
+#[tokio::test]
+async fn reconciliation_repairs_jobs_beyond_a_split_page_while_earlier_work_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(&root.path().join("vault"));
+    let ingestion = Ingestion::new(store.clone(), NoWorkflowStart);
+    let submit = |i, rows| {
+        ingestion
+            .submit(
+                RequestId::new(format!("page-{i}")).unwrap(),
+                (0..rows)
+                    .map(|j| (SourceKey::new(format!("note-{i}-{j}")).unwrap(), Vec::new()))
+                    .collect(),
+            )
+            .unwrap()
+            .job_id
+    };
+    let first = submit(0, 16);
+    for i in 1..7 {
+        submit(i, 16);
+    }
+    submit(7, 15);
+    let split = submit(8, 2);
+    let last = submit(9, 1);
+    let page = store.unfinished_jobs(0, 128).unwrap();
+    assert_eq!(page.jobs.last(), Some(&split));
+    assert_eq!(
+        store
+            .unfinished_jobs(page.next_after.unwrap(), 128)
+            .unwrap()
+            .jobs,
+        std::slice::from_ref(&last)
+    );
+
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    let (engine, provider) = seed_engine(&pool).await;
+    assert!(
+        provider
+            .get_workflow_status(&job_options(&first).workflow_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Complete the first job's empty extraction as reconciliation enqueues the split job.
+    let first_revisions = store
+        .job_revisions(&first)
+        .unwrap()
+        .iter()
+        .map(|id| id.get().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let split_id = job_options(&split).workflow_id.unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER finish_earlier_job AFTER INSERT ON workflow_status
+         WHEN NEW.workflow_uuid='{split_id}'
+         BEGIN
+           UPDATE revisions SET lexical='ready', semantic='ready' WHERE id IN ({first_revisions});
+           UPDATE sources SET active_revision_id=(SELECT id FROM revisions WHERE source_id=sources.id)
+           WHERE id IN (SELECT source_id FROM revisions WHERE id IN ({first_revisions}));
+         END;"
+    )).execute(&pool).await.unwrap();
+
+    reconcile(&engine, &provider, &store, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.job(&first).unwrap().state(),
+        luggage_domain::JobState::Succeeded
+    );
+    assert_eq!(
+        provider
+            .get_workflow_status(&job_options(&last).workflow_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_ENQUEUED
+    );
+}
+
 fn next(script: &Mutex<Vec<impl Into<Option<StoreFailure>>>>) -> Result<(), StoreError> {
     let scripted = script.lock().unwrap().pop();
     match scripted.map(Into::into) {
@@ -3012,15 +3456,22 @@ fn next(script: &Mutex<Vec<impl Into<Option<StoreFailure>>>>) -> Result<(), Stor
 }
 
 impl ExtractionStore for Faulty {
-    fn unfinished_jobs(&self) -> Result<Vec<JobId>, StoreError> {
+    fn unfinished_jobs(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<luggage_application::UnfinishedJobs, StoreError> {
         self.scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(gate) = &self.scan_gate {
             let _ = gate.lock().unwrap().recv();
         }
-        self.inner.unfinished_jobs()
+        self.inner.unfinished_jobs(after, limit)
     }
     fn job_revisions(&self, job: &JobId) -> Result<Vec<RevisionId>, StoreError> {
+        if let Some(hold) = &self.member_hold {
+            hold.enter(0);
+        }
         if let Some(gate) = &self.member_gate {
             let _ = gate.lock().unwrap().recv();
         }
@@ -3046,19 +3497,43 @@ impl ExtractionStore for Faulty {
         &self,
         attempt: RevisionAttempt,
     ) -> Result<Option<luggage_application::OriginalPart>, StoreError> {
+        if let Some(gate) = &self.extraction_gate {
+            let _ = gate.lock().unwrap().recv();
+        }
         self.inner.pending_original(attempt)
     }
-    fn complete_revision(
+    fn append_memories(
         &self,
         id: RevisionAttempt,
+        first: usize,
         memories: &[Memory<'_>],
-    ) -> Result<(), StoreError> {
+        last: bool,
+    ) -> Result<bool, StoreError> {
         next(&self.complete)?;
-        self.inner.complete_revision(id, memories)
+        if let Some(positions) = &self.observed_append_positions {
+            positions.lock().unwrap().push(first);
+        }
+        let applied = self.inner.append_memories(id, first, memories, last)?;
+        let mut faults = self.lost_extract_acks.lock().unwrap();
+        if applied && faults.last() == Some(&first) {
+            faults.pop();
+            return Err(StoreError::extract_commit(if last {
+                StoreFailure::Io
+            } else {
+                StoreFailure::Busy
+            }));
+        }
+        Ok(applied)
     }
     fn fail_revision(&self, id: RevisionAttempt) -> Result<(), StoreError> {
         next(&self.fail)?;
-        self.inner.fail_revision(id)
+        self.inner.fail_revision(id)?;
+        if let Some(acks) = &self.cleanup_acks
+            && acks.fetch_add(1, Relaxed) == 0
+        {
+            return Err(StoreError::extract_commit(StoreFailure::Io));
+        }
+        Ok(())
     }
 }
 
@@ -3163,6 +3638,215 @@ async fn scripted(
         abandoned,
         diagnostics,
     }
+}
+
+#[tokio::test]
+async fn lost_middle_and_final_extraction_commits_resume_without_reinserting_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let store = open_store(&path);
+    let faulty = Arc::new(Faulty {
+        lost_extract_acks: Mutex::new(vec![2000, 1000]),
+        observed_append_positions: Some(Mutex::default()),
+        ..Faulty::new(store.clone())
+    });
+    let peers = test_peers();
+    let (diagnostics, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty.clone(),
+        Markdown,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            let _ = diagnostics.send((error.cause, error.effect));
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("lost-extraction-acks".into()).unwrap(),
+            vec![(
+                SourceKey::new("note".into()).unwrap(),
+                "# A\n\nneedle\n\n".repeat(2001).into_bytes(),
+            )],
+        )
+        .unwrap()
+        .job_id;
+    assert_eq!(readiness(&store, &job).await, LexicalState::Ready);
+    for cause in ["storage_busy", "storage_io"] {
+        assert_eq!(
+            timeout(Duration::from_secs(5), log.recv()).await.unwrap(),
+            Some((cause, luggage_domain::EffectStatus::Unknown))
+        );
+    }
+    let db = open_pool(&path, location(&store).1, 1).await.unwrap();
+    let counts: (i64, i64, i64) =
+        sqlx::query_as("SELECT count(*), min(position), max(position) FROM memories")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(counts, (2001, 0, 2000));
+    let revision = store.job_revisions(&job).unwrap()[0];
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE workflow_uuid=?1)",
+        )
+        .bind(format!("semantic-{}", revision.get()))
+        .fetch_one(&db)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(faulty.lost_extract_acks.lock().unwrap().is_empty());
+    assert_eq!(
+        *faulty
+            .observed_append_positions
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        [0, 1000, 2000]
+    );
+    workflows.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_failure_cleanup_acknowledgement_repeats_without_writing() {
+    struct PanicAfterPrefix;
+
+    impl luggage_application::MemoryExtractor for PanicAfterPrefix {
+        fn extract<'a>(
+            &self,
+            original: &'a str,
+            kind: luggage_domain::SourceType,
+            key: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new(
+                Markdown
+                    .extract(original, kind, key)
+                    .enumerate()
+                    .map(|(position, memory)| {
+                        assert!(
+                            position < 1000,
+                            "test extraction failure after the first batch"
+                        );
+                        memory
+                    }),
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir.path().join("vault"));
+    let (path, identity) = store.location();
+    let pool = open_pool(path, identity, 1).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_second_failure_write BEFORE UPDATE ON revisions
+         WHEN OLD.lexical='failed'
+         BEGIN SELECT RAISE(ABORT, 'a repeated cleanup must not write'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let faulty = Arc::new(Faulty {
+        cleanup_acks: Some(AtomicUsize::new(0)),
+        observed_append_positions: Some(Mutex::default()),
+        ..Faulty::new(store.clone())
+    });
+    let peers = test_peers();
+    let (diagnostics, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let workflows = Workflows::launch(
+        location(&store),
+        faulty.clone(),
+        PanicAfterPrefix,
+        &peers,
+        CancellationToken::new(),
+        move |error| {
+            let _ = diagnostics.send((
+                error.operation,
+                error.cause,
+                error.effect,
+                error.retryability,
+            ));
+        },
+    )
+    .await
+    .unwrap();
+    let job = Ingestion::new(store.clone(), workflows.start_port())
+        .submit(
+            RequestId::new("lost-cleanup-ack".into()).unwrap(),
+            vec![(
+                SourceKey::new("note".into()).unwrap(),
+                "# Section\n\nneedle\n\n".repeat(1001).into_bytes(),
+            )],
+        )
+        .unwrap()
+        .job_id;
+    for expected in [
+        (
+            "extract",
+            "extractor_panicked",
+            EffectStatus::NotApplied,
+            Retryability::Permanent,
+        ),
+        (
+            "fail_revision",
+            "storage_io",
+            EffectStatus::Unknown,
+            Retryability::Retryable,
+        ),
+    ] {
+        assert_eq!(
+            timeout(Duration::from_secs(5), log.recv()).await.unwrap(),
+            Some(expected)
+        );
+    }
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM workflow_status WHERE name='extraction' AND status='SUCCESS')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("extraction workflow did not finish repeating cleanup");
+    assert_eq!(
+        *faulty
+            .observed_append_positions
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        [0],
+        "the first batch must have been appended before the extractor failed"
+    );
+    assert_eq!(faulty.cleanup_acks.as_ref().unwrap().load(Relaxed), 2);
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Failed);
+    let remaining: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM memories),
+                (SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'needle')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining,
+        (0, 0),
+        "cleanup must remove memories and FTS hits"
+    );
+    assert!(log.try_recv().is_err(), "unexpected cleanup diagnostic");
+    workflows.shutdown().await;
 }
 
 #[tokio::test]

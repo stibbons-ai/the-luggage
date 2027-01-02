@@ -10,6 +10,7 @@ use crate::{RevisionAttempt, StoreError};
 
 pub trait Embedder {
     fn count_tokens(&self, input: &str) -> Result<usize, EmbedError>;
+    /// Give pending query embeddings a bounded turn before each background embedding request.
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
     /// Verify the model and attempt one query under the given deadline.
     /// Return `DeadlineElapsed` if the deadline passes before the next request is sent.

@@ -6,6 +6,8 @@ Amended by [ADR 0037](0037-retry-failed-source-revisions.md) for vault schema.
 
 Amended by [ADR 0038](0038-ingest-append-only-sessions.md) for session search scope and vault schema.
 
+Amended by [ADR 0040](0040-bound-ingestion-batches-and-prefer-interactive-work.md) for partial extraction and query embedding preference.
+
 ADR 0019 remains open for filters by vault, project, memory kind, tags, agent, harness, entity, collection and revision scope; ranking diagnostics; full memory retrieval; graph expansion; and recall.
 
 Default to hybrid; let callers select lexical or semantic. Preserve the FTS5 all-words match. Fuse rankings of distinct memories, not chunks or raw scores, with equal-weight reciprocal rank fusion (`k = 60`) behind an application `Ranker` chosen by the binary. Break ties by lexical rank, then semantic rank. Limit each input list to 50 distinct memories. On retrieval corpus v1, the model probe measured macro Recall@5 / MRR@10 of 0.921 / 0.793 for semantic and hybrid with AND, versus 0.454 / 0.447 with OR. OR restricted to rare words reached 0.70 / 0.50 or worse.

@@ -389,46 +389,48 @@ impl SessionRecognizer for Session {
 }
 
 impl MemoryExtractor for Session {
-    fn extract<'a>(&self, original: &'a str, _: SourceType, key: &SourceKey) -> Vec<Memory<'a>> {
+    fn extract<'a>(
+        &self,
+        original: &'a str,
+        _: SourceType,
+        key: &SourceKey,
+    ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
         let format = if key.as_str().starts_with("omp:") {
             Format::Omp
         } else {
             Format::Claude
         };
-        original
-            .split_terminator('\n')
-            .filter_map(|line| {
-                let record: Record<'_> = object(line).expect("recognized session record");
-                if [record.is_meta, record.is_compact_summary, record.synthetic]
-                    .into_iter()
-                    .any(enabled)
+        Box::new(original.split_terminator('\n').filter_map(move |line| {
+            let record: Record<'_> = object(line).expect("recognized session record");
+            if [record.is_meta, record.is_compact_summary, record.synthetic]
+                .into_iter()
+                .any(enabled)
+            {
+                return None;
+            }
+            let text = if matches!(format, Format::Claude) && record.kind == "attachment" {
+                text(queued_prompt(line), true)?
+            } else {
+                let message = message(&record, format).expect("recognized message shape")?;
+                if [
+                    message.is_meta,
+                    message.is_compact_summary,
+                    message.synthetic,
+                ]
+                .into_iter()
+                .any(enabled)
+                    || matches!(format, Format::Claude)
+                        && (message.model.and_then(string).as_deref() == Some("<synthetic>")
+                            || record.kind == "user" && task_notification(line))
                 {
                     return None;
                 }
-                let text = if matches!(format, Format::Claude) && record.kind == "attachment" {
-                    text(queued_prompt(line), true)?
-                } else {
-                    let message = message(&record, format).expect("recognized message shape")?;
-                    if [
-                        message.is_meta,
-                        message.is_compact_summary,
-                        message.synthetic,
-                    ]
-                    .into_iter()
-                    .any(enabled)
-                        || matches!(format, Format::Claude)
-                            && (message.model.and_then(string).as_deref() == Some("<synthetic>")
-                                || record.kind == "user" && task_notification(line))
-                    {
-                        return None;
-                    }
-                    text(message.content, true).expect("recognized message content")
-                }?;
-                Some(Memory {
-                    text,
-                    heading: None,
-                })
+                text(message.content, true).expect("recognized message content")
+            }?;
+            Some(Memory {
+                text,
+                heading: None,
             })
-            .collect()
+        }))
     }
 }

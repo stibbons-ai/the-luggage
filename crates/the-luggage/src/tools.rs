@@ -748,6 +748,7 @@ mod tests {
     #[tokio::test]
     async fn search_deadline_releases_slot_for_the_next_search() {
         use luggage_application::ExtractionStore;
+        use luggage_contracts::ExtractionFixture;
         use luggage_domain::{Memory, VaultName};
         use luggage_sqlite::SqliteStore;
 
@@ -787,7 +788,7 @@ mod tests {
             heading: None,
         });
         store
-            .complete_revision(RevisionAttempt::first(revision), &memories)
+            .finish_fixture(RevisionAttempt::first(revision), &memories)
             .unwrap();
 
         let store = tools.store.clone();

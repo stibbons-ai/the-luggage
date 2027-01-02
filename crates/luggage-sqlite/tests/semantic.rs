@@ -1,6 +1,7 @@
 use luggage_application::{
     ExtractionStore, Ingestion, IngestionStore, RevisionAttempt, SemanticStore, WorkflowStart,
 };
+use luggage_contracts::ExtractionFixture;
 use luggage_contracts::{CONTRACT_TEXT, NoWorkflowStart, model, semantic_store_contract};
 use luggage_domain::{
     DomainError, EffectStatus, EmbeddingModel, JobId, JobState, LexicalState, Memory, RequestId,
@@ -49,7 +50,7 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         (b_revision, format!("{at_limit}a"), None),
     ] {
         store
-            .complete_revision(
+            .finish_fixture(
                 RevisionAttempt::first(id),
                 &[Memory {
                     text: CONTRACT_TEXT.into(),
@@ -64,14 +65,17 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
         .fail_revision(RevisionAttempt::first(c_revision))
         .unwrap();
     store
-        .complete_revision(RevisionAttempt::first(empty_revision), &[])
+        .finish_fixture(RevisionAttempt::first(empty_revision), &[])
         .unwrap();
-    assert_eq!(store.unfinished_jobs().unwrap(), [a.clone(), b.clone()]);
+    assert_eq!(
+        store.unfinished_jobs(0, 128).unwrap().jobs,
+        [a.clone(), b.clone()]
+    );
     assert_eq!(store.job(&a).unwrap().state(), JobState::Accepted);
     assert_eq!(store.job(&empty).unwrap().state(), JobState::Succeeded);
     assert!(!store.has_ready_memories().unwrap());
     semantic_store_contract(store.as_ref(), a_revision, b_revision);
-    assert!(store.unfinished_jobs().unwrap().is_empty());
+    assert!(store.unfinished_jobs(0, 128).unwrap().jobs.is_empty());
     drop(store);
     let reopened = SqliteStore::open(&path, vault(), model()).unwrap().0;
     let indexed = reopened.job(&a).unwrap();
@@ -85,6 +89,43 @@ fn semantic_ready_and_failed_are_durable_and_update_receipts() {
     let failed_extraction = reopened.job(&c).unwrap();
     assert_eq!(failed_extraction.lexical(), LexicalState::Failed);
     assert_eq!(failed_extraction.semantic(), SemanticState::Failed);
+}
+
+#[test]
+fn unfinished_jobs_page_skips_duplicates_across_the_raw_row_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(&dir.path().join("vault"), vault(), model()).unwrap();
+    let submit = |id: &str, keys: &[&str]| {
+        store
+            .submit(
+                &RequestId::new(id.into()).unwrap(),
+                &JobId::new(id.into()).unwrap(),
+                &keys
+                    .iter()
+                    .enumerate()
+                    .map(|(index, key)| luggage_application::PreparedSource {
+                        key: SourceKey::new((*key).into()).unwrap(),
+                        hash: luggage_domain::ContentHash::new([index as u8; 32]),
+                        content: b"needle".to_vec(),
+                        kind: luggage_domain::SourceType::Markdown,
+                        head_len: 0,
+                        index: index as u8,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .job_id
+    };
+    let first = submit("z", &["first", "second", "third"]);
+    let second = submit("a", &["fourth"]);
+    let third = submit("m", &["fifth"]);
+    let page = store.unfinished_jobs(0, 2).unwrap();
+    assert_eq!(page.jobs, [first]);
+    let page = store.unfinished_jobs(page.next_after.unwrap(), 2).unwrap();
+    assert_eq!(page.jobs, [second, third]);
+    let page = store.unfinished_jobs(page.next_after.unwrap(), 2).unwrap();
+    assert!(page.jobs.is_empty());
+    assert_eq!(page.next_after, None);
 }
 
 #[test]
@@ -236,7 +277,7 @@ fn failed_semantic_commits_report_unknown_and_can_be_replayed() {
     ] {
         let (job, revision) = submit_note(&store, key);
         store
-            .complete_revision(
+            .finish_fixture(
                 RevisionAttempt::first(revision),
                 &[Memory {
                     text: "note".into(),
@@ -278,7 +319,7 @@ fn broken_source_reference_is_not_a_completed_revision() {
     let store = std::sync::Arc::new(SqliteStore::open(&path, vault(), model()).unwrap().0);
     let (job, revision) = submit_note(&store, "note");
     store
-        .complete_revision(
+        .finish_fixture(
             RevisionAttempt::first(revision),
             &[Memory {
                 text: "note".into(),
@@ -372,7 +413,7 @@ fn a_hole_in_memory_positions_is_corruption_not_the_end() {
         heading: None,
     };
     store
-        .complete_revision(
+        .finish_fixture(
             RevisionAttempt::first(revision),
             &[memory("one"), memory("two")],
         )

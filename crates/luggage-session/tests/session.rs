@@ -1,6 +1,10 @@
 use luggage_application::{MemoryExtractor, SessionRecognitionError, SessionRecognizer};
-use luggage_domain::SourceType;
+use luggage_domain::{Memory, SourceKey, SourceType};
 use luggage_session::Session;
+
+fn extract<'a>(original: &'a str, kind: SourceType, key: &SourceKey) -> Vec<Memory<'a>> {
+    Session.extract(original, kind, key).collect()
+}
 
 #[test]
 fn extracts_omp_messages_and_ignores_other_roles_and_records() {
@@ -20,7 +24,7 @@ fn extracts_omp_messages_and_ignores_other_roles_and_records() {
     assert_eq!(recognized.key.as_str(), "omp:abc");
     assert_eq!(recognized.head_len, title.len());
     assert_eq!(Session.recognize(body).unwrap().key, recognized.key);
-    let memories = Session.extract(body, SourceType::Session, &recognized.key);
+    let memories = extract(body, SourceType::Session, &recognized.key);
     let texts = memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>();
     assert_eq!(texts, ["hello", "first\n\nsecond 😀 �\nlast"]);
     assert!(matches!(memories[0].text, std::borrow::Cow::Borrowed(_)));
@@ -45,13 +49,13 @@ fn recognizes_claude_identity_from_first_message_and_indexes_only_text() {
     assert_eq!(before.key.as_str(), "claude-code:parent:agent");
     assert_eq!(Session.recognize(&combined).unwrap(), before);
     assert_eq!(before.head_len, 0);
-    let memories = Session.extract(extension, SourceType::Session, &before.key);
+    let memories = extract(extension, SourceType::Session, &before.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         ["answer"]
     );
     assert_eq!(
-        Session.extract(&combined, SourceType::Session, &before.key)[0].text,
+        extract(&combined, SourceType::Session, &before.key)[0].text,
         "prompt"
     );
     let main = first.replace("\"isSidechain\":true,", "");
@@ -67,7 +71,7 @@ fn claude_main_key_survives_a_later_sidechain_marker() {
     let next = "{\"type\":\"assistant\",\"sessionId\":\"p\",\"isSidechain\":true,\"agentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"next\"}}\n";
     let recognized = Session.recognize(first).unwrap();
     assert_eq!(recognized.key.as_str(), "claude-code:p");
-    let memories = Session.extract(first, SourceType::Session, &recognized.key);
+    let memories = extract(first, SourceType::Session, &recognized.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         ["first"]
@@ -79,7 +83,7 @@ fn claude_main_key_survives_a_later_sidechain_marker() {
 fn extracts_claude_message_with_false_meta_flag() {
     let source = "{\"type\":\"user\",\"sessionId\":\"p\",\"isMeta\":false,\"message\":{\"role\":\"user\",\"content\":\"prompt\"}}\n";
     let recognized = Session.recognize(source).unwrap();
-    let memories = Session.extract(source, SourceType::Session, &recognized.key);
+    let memories = extract(source, SourceType::Session, &recognized.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         ["prompt"]
@@ -149,7 +153,7 @@ fn extracts_only_well_formed_human_queued_prompts_in_order() {
 
     let recognized = Session.recognize(&source).unwrap();
     assert_eq!(recognized.key.as_str(), "claude-code:p");
-    let memories = Session.extract(&source, SourceType::Session, &recognized.key);
+    let memories = extract(&source, SourceType::Session, &recognized.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         [
@@ -179,7 +183,7 @@ fn skips_claude_user_task_notifications_but_keeps_other_origins() {
             "{{\"type\":\"user\",\"sessionId\":\"p\",\"message\":{{\"role\":\"user\",\"content\":\"prompt\"}}{origin}}}\n"
         );
         let recognized = Session.recognize(&source).unwrap();
-        let memories = Session.extract(&source, SourceType::Session, &recognized.key);
+        let memories = extract(&source, SourceType::Session, &recognized.key);
         assert_eq!(
             memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
             expected,
@@ -197,7 +201,7 @@ fn ignored_property_names_and_tool_data_can_have_lone_surrogates() {
         "\n",
     );
     let session = Session.recognize(source).unwrap();
-    let memories = Session.extract(source, SourceType::Session, &session.key);
+    let memories = extract(source, SourceType::Session, &session.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         ["kept"]
@@ -211,7 +215,7 @@ fn repairs_a_lone_low_surrogate_without_interpreting_an_escaped_backslash() {
         "\n",
     );
     let session = Session.recognize(source).unwrap();
-    let memories = Session.extract(source, SourceType::Session, &session.key);
+    let memories = extract(source, SourceType::Session, &session.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         [r"� \ud83d"]
@@ -242,7 +246,7 @@ fn ignores_non_object_and_unknown_blocks_beside_text() {
         "\n",
     );
     let session = Session.recognize(source).unwrap();
-    let memories = Session.extract(source, SourceType::Session, &session.key);
+    let memories = extract(source, SourceType::Session, &session.key);
     assert_eq!(
         memories.iter().map(|m| m.text.as_ref()).collect::<Vec<_>>(),
         ["kept"]

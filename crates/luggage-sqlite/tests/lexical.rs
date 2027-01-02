@@ -4,6 +4,7 @@ use luggage_application::{
     Extraction, ExtractionStore, Ingestion, IngestionStore, MemoryExtractor, PreparedSource,
     ReciprocalRankFusion, Search, SearchOutcome, SearchStore, SearchStrategy,
 };
+use luggage_contracts::ExtractionFixture;
 use luggage_domain::{
     ContentHash, DomainError, JobId, LexicalState, Memory, RequestId, SearchFilters, SearchLimit,
     SearchQuery, SourceKey, SourceType, VaultName,
@@ -80,7 +81,7 @@ fn lexical_phrase_limit_counts_tokens_not_bytes() {
     let word = "b".repeat(256);
     let body = format!("needle {} {word}", "a ".repeat(33));
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: body.as_str().into(),
@@ -126,7 +127,7 @@ fn expired_search_leaves_the_connection_usable() {
     .unwrap();
     let (_, revision) = submit_revision(&store, "expired", 1);
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: "needle".into(),
@@ -230,7 +231,7 @@ fn duplicate_memory_position_in_one_revision_is_refused() {
     .unwrap();
     let (_, revision) = submit_revision(&store, "duplicate", 1);
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: "first".into(),
@@ -265,7 +266,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
         let path = dir.path().join("vault");
         let (store, _) = SqliteStore::open(&path, VaultName::new("work".into()).unwrap(), luggage_contracts::model()).unwrap();
         let (_, old) = submit_revision(&store, "old", 1);
-        store.complete_revision(luggage_application::RevisionAttempt::first(old), &[Memory {text: "needle old".into(), heading: None}]).unwrap();
+        store.finish_fixture(luggage_application::RevisionAttempt::first(old), &[Memory {text: "needle old".into(), heading: None}]).unwrap();
         let (job, next) = submit_revision(&store, "new", 2);
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, memory_fts, instance);").unwrap();
@@ -274,7 +275,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
             Memory {text: "needle alpha".into(), heading: None},
             Memory {text: "needle beta".into(), heading: Some("beta".into())},
         ];
-        let error = DomainError::from(store.complete_revision(luggage_application::RevisionAttempt::first(next), &memories).unwrap_err());
+        let error = DomainError::from(store.finish_fixture(luggage_application::RevisionAttempt::first(next), &memories).unwrap_err());
         assert_eq!(
             (error.operation, error.cause, error.effect, error.retryability),
             ("extract", "storage_constraint", effect, Retryability::Permanent)
@@ -294,7 +295,7 @@ fn failed_extraction_writes_roll_back_memories_index_readiness_and_active_revisi
         ).unwrap();
         assert_eq!((rows, indexed), (0, 0), "{setup}");
         db.execute_batch("DROP TRIGGER fault").unwrap();
-        store.complete_revision(luggage_application::RevisionAttempt::first(next), &memories).unwrap();
+        store.finish_fixture(luggage_application::RevisionAttempt::first(next), &memories).unwrap();
         assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Ready);
         let mut hits = store.search(&query, deadline()).unwrap().hits;
         hits.sort_unstable_by_key(|hit| hit.position);
@@ -329,7 +330,7 @@ fn lexical_rank_cutoff_and_ties_are_stable_but_do_not_hide_broken_matches() {
     memories[10].text = "needle needle needle".into();
     memories[11].text = "needle with plenty of filler to rank behind every other result".into();
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &memories,
         )
@@ -383,7 +384,7 @@ fn repeated_token_sequences_do_not_change_hits_or_rank() {
         heading: None,
     });
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &memories,
         )
@@ -459,7 +460,7 @@ fn active_revision_follows_latest_ready_submission_not_completion_order() {
     };
     let complete = |revision: luggage_domain::RevisionId, text: &str| {
         store
-            .complete_revision(
+            .finish_fixture(
                 luggage_application::RevisionAttempt::first(revision),
                 &[Memory {
                     text: text.into(),
@@ -518,7 +519,7 @@ fn dense_and_sparse_matches_in_large_memories_return_verbatim_excerpts() {
     let dense = "y ".repeat(4 * 1024 * 1024);
     let sparse = format!("{} late needle tail", "🧳".repeat(2 * 1024 * 1024));
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
@@ -572,7 +573,7 @@ fn excerpts_start_near_the_first_matching_phrase_not_the_first_query_term() {
         " ".repeat(3000),
     );
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[Memory {
                 text: text.as_str().into(),
@@ -631,7 +632,7 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
     );
     let huge_match = format!("a{}", "\u{308}".repeat(2048));
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(revision),
             &[
                 Memory {
@@ -708,12 +709,17 @@ fn lexical_queries_treat_operators_as_text_and_bound_verbatim_excerpts() {
 fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
     struct TestExtractor;
     impl MemoryExtractor for TestExtractor {
-        fn extract<'a>(&self, original: &'a str, _: SourceType, _: &SourceKey) -> Vec<Memory<'a>> {
+        fn extract<'a>(
+            &self,
+            original: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
             assert_ne!(original, "panic");
-            vec![Memory {
+            Box::new(std::iter::once(Memory {
                 text: original.into(),
                 heading: None,
-            }]
+            }))
         }
     }
 
@@ -765,7 +771,7 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
         [mixed.job_id.clone(), other.job_id.clone()]
     );
     assert_eq!(
-        observer.unfinished_jobs().unwrap(),
+        observer.unfinished_jobs(0, 128).unwrap().jobs,
         [mixed.job_id.clone(), other.job_id.clone()]
     );
     let revisions = observer.job_revisions(&mixed.job_id).unwrap();
@@ -807,10 +813,541 @@ fn pending_jobs_and_extraction_failures_preserve_terminal_readiness() {
     );
     assert_eq!(observer.job_revisions(&mixed.job_id).unwrap(), revisions);
     assert_eq!(
-        observer.unfinished_jobs().unwrap(),
+        observer.unfinished_jobs(0, 128).unwrap().jobs,
         [mixed.job_id, other.job_id]
     );
     assert_eq!(started.borrow().len(), 2);
+}
+
+#[test]
+fn extraction_batches_before_advancing_to_another_section() {
+    struct PanicAfterBatch;
+    impl MemoryExtractor for PanicAfterBatch {
+        fn extract<'a>(
+            &self,
+            original: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new(
+                std::iter::repeat_with(move || Memory {
+                    text: original.into(),
+                    heading: None,
+                })
+                .take(1000)
+                .chain(std::iter::once_with(|| panic!("after first batch"))),
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (job, id) = submit_revision(&store, "batched", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let error = Extraction::new(&store, PanicAfterBatch)
+        .run(attempt)
+        .unwrap_err();
+    assert_eq!(error.cause, "extractor_panicked");
+    assert_eq!(
+        store
+            .pending_original(attempt)
+            .unwrap()
+            .unwrap()
+            .stored_memories,
+        1000
+    );
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+    store.fail_revision(attempt).unwrap();
+    let (_, attempts) = store.retry_failed(&job).unwrap();
+    assert_eq!(
+        store
+            .pending_original(attempts[0])
+            .unwrap()
+            .unwrap()
+            .stored_memories,
+        0
+    );
+}
+
+#[test]
+fn extraction_counts_heading_bytes_and_writes_oversized_memories_alone() {
+    struct TwoMemories(usize, usize);
+    impl MemoryExtractor for TwoMemories {
+        fn extract<'a>(
+            &self,
+            _: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new(
+                [
+                    Memory {
+                        text: "x".repeat(self.0).into(),
+                        heading: Some("ä".repeat(self.1)),
+                    },
+                    Memory {
+                        text: "second".into(),
+                        heading: None,
+                    },
+                ]
+                .into_iter(),
+            )
+        }
+    }
+    for (body, heading) in [(500_000, 274_286), (1_048_577, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let (store, _) = SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap();
+        let (_, revision) = submit_revision(&store, "limited", 1);
+        let attempt = luggage_application::RevisionAttempt::first(revision);
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON memories WHEN NEW.position=1
+             BEGIN SELECT RAISE(ABORT, 'second memory refused'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            Extraction::new(&store, TwoMemories(body, heading))
+                .run(attempt)
+                .unwrap_err()
+                .cause,
+            "storage_constraint"
+        );
+        assert_eq!(
+            store
+                .pending_original(attempt)
+                .unwrap()
+                .unwrap()
+                .stored_memories,
+            1
+        );
+    }
+}
+
+#[test]
+fn interrupted_failure_cleanup_leaves_a_hidden_gapless_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (job, id) = submit_revision(&store, "cleanup", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let memory = || Memory {
+        text: "needle".into(),
+        heading: None,
+    };
+    let batch = std::iter::repeat_with(memory)
+        .take(1000)
+        .collect::<Vec<_>>();
+    store.append_memories(attempt, 0, &batch, false).unwrap();
+    store
+        .append_memories(attempt, 1000, &[memory()], false)
+        .unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_cleanup BEFORE DELETE ON memories WHEN OLD.position=0
+         BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END;",
+    )
+    .unwrap();
+    assert!(store.fail_revision(attempt).is_err());
+    assert_eq!(
+        store
+            .pending_original(attempt)
+            .unwrap()
+            .unwrap()
+            .stored_memories,
+        1
+    );
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+    db.execute_batch("DROP TRIGGER reject_cleanup").unwrap();
+    store.fail_revision(attempt).unwrap();
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Failed);
+    assert!(
+        store
+            .search(&SearchQuery::new("needle".into()).unwrap(), deadline())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    db.execute_batch("INSERT INTO memory_fts(memory_fts,rank) VALUES('integrity-check',1)")
+        .unwrap();
+    let (_, attempts) = store.retry_failed(&job).unwrap();
+    store
+        .append_memories(attempts[0], 0, &[memory()], true)
+        .unwrap();
+    assert_eq!(
+        store
+            .search(&SearchQuery::new("needle".into()).unwrap(), deadline())
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cleanup_commits_one_byte_limited_suffix_before_interruption() {
+    for (body, heading) in [(0, 300_000), (1_048_577, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault");
+        let (store, _) = SqliteStore::open(
+            &path,
+            VaultName::new("work".into()).unwrap(),
+            luggage_contracts::model(),
+        )
+        .unwrap();
+        let (job, id) = submit_revision(&store, "cleanup-bytes", 1);
+        let attempt = luggage_application::RevisionAttempt::first(id);
+        let prefix = [
+            Memory {
+                text: "first".into(),
+                heading: None,
+            },
+            Memory {
+                text: "x".repeat(500_000).into(),
+                heading: None,
+            },
+        ];
+        let last = [Memory {
+            text: ("y".repeat(body) + " final").into(),
+            heading: Some("ä".repeat(heading)),
+        }];
+        store.append_memories(attempt, 0, &prefix, false).unwrap();
+        store.append_memories(attempt, 2, &last, false).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_cleanup BEFORE DELETE ON memories WHEN OLD.position=1
+             BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END;",
+        )
+        .unwrap();
+        assert!(store.fail_revision(attempt).is_err());
+        assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+        let stored = db
+            .prepare("SELECT position, length(body) FROM memories ORDER BY position")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            [(0, 5), (1, 500_000)],
+            "body={body}, heading={heading}"
+        );
+        db.execute_batch("INSERT INTO memory_fts(memory_fts,rank) VALUES('integrity-check',1)")
+            .unwrap();
+    }
+}
+
+#[test]
+fn overlapping_append_keeps_committed_rows_and_inserts_only_the_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (_, id) = submit_revision(&store, "overlap", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let memory = |text: &'static str| Memory {
+        text: text.into(),
+        heading: None,
+    };
+    store
+        .append_memories(attempt, 0, &[memory("first"), memory("second")], false)
+        .unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rows = || {
+        db.prepare("SELECT position, id, body FROM memories ORDER BY position")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let committed = rows();
+    assert!(
+        store
+            .append_memories(
+                attempt,
+                1,
+                &[memory("not overwritten"), memory("third")],
+                true
+            )
+            .unwrap()
+    );
+    let published = rows();
+    assert_eq!(published.len(), 3);
+    assert_eq!(&published[..2], &committed);
+    assert_eq!((published[2].0, published[2].2.as_str()), (2, "third"));
+}
+
+#[test]
+fn full_batch_stops_on_stale_append_or_publishes_with_an_empty_final_append() {
+    struct FullBatch<'a> {
+        finish: Option<(&'a SqliteStore, luggage_application::RevisionAttempt)>,
+    }
+    impl MemoryExtractor for FullBatch<'_> {
+        fn extract<'a>(
+            &self,
+            _: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            // Complete the attempt in another run after this run has read the pending original.
+            if let Some((store, attempt)) = self.finish {
+                let batch = (0..1000)
+                    .map(|_| Memory {
+                        text: "needle".into(),
+                        heading: None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(store.append_memories(attempt, 0, &batch, false).unwrap());
+                assert!(store.append_memories(attempt, 1000, &[], true).unwrap());
+            }
+            Box::new(
+                (0..1000)
+                    .map(|_| Memory {
+                        text: "needle".into(),
+                        heading: None,
+                    })
+                    .chain(
+                        self.finish
+                            .is_some()
+                            .then_some(())
+                            .into_iter()
+                            .map(|_| panic!("pulled again after a declined append")),
+                    ),
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (stale, id) = submit_revision(&store, "stale", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    Extraction::new(
+        &store,
+        FullBatch {
+            finish: Some((&store, attempt)),
+        },
+    )
+    .run(attempt)
+    .unwrap();
+    assert_eq!(store.job(&stale).unwrap().lexical(), LexicalState::Ready);
+
+    let (exact, id) = submit_revision(&store, "exact", 2);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_publication BEFORE UPDATE OF lexical ON revisions
+         BEGIN SELECT RAISE(ABORT, 'publication interrupted'); END;",
+    )
+    .unwrap();
+    let extraction = Extraction::new(&store, FullBatch { finish: None });
+    assert_eq!(
+        extraction.run(attempt).unwrap_err().cause,
+        "storage_constraint"
+    );
+    assert_eq!(
+        store
+            .pending_original(attempt)
+            .unwrap()
+            .unwrap()
+            .stored_memories,
+        1000
+    );
+    assert_eq!(store.job(&exact).unwrap().lexical(), LexicalState::Pending);
+    db.execute_batch("DROP TRIGGER reject_publication").unwrap();
+    extraction.run(attempt).unwrap();
+    assert_eq!(store.job(&exact).unwrap().lexical(), LexicalState::Ready);
+}
+
+#[test]
+fn partial_or_replaced_markdown_is_invisible_without_masking_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (_, first) = submit_revision(&store, "first", 1);
+    let first = luggage_application::RevisionAttempt::first(first);
+    let old = [Memory {
+        text: "needle old".into(),
+        heading: None,
+    }];
+    let new = [Memory {
+        text: "needle new".into(),
+        heading: None,
+    }];
+    let search = || store.search(&SearchQuery::new("needle".into()).unwrap(), deadline());
+    store.append_memories(first, 0, &old, false).unwrap();
+    assert!(search().unwrap().hits.is_empty());
+    store.append_memories(first, 1, &[], true).unwrap();
+    let (_, second) = submit_revision(&store, "second", 2);
+    let second = luggage_application::RevisionAttempt::first(second);
+    store.append_memories(second, 0, &new, false).unwrap();
+    assert_eq!(search().unwrap().hits[0].excerpt, "needle old");
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "UPDATE revisions SET lexical='failed', semantic='failed' WHERE id=?1",
+        [second.id.get()],
+    )
+    .unwrap();
+    assert_eq!(search().unwrap_err().cause, "storage_corrupt");
+    db.execute(
+        "UPDATE revisions SET lexical='pending', semantic='pending' WHERE id=?1",
+        [second.id.get()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sources SET active_revision_id=?1",
+        [second.id.get()],
+    )
+    .unwrap();
+    assert_eq!(search().unwrap_err().cause, "storage_corrupt");
+    db.execute("UPDATE sources SET active_revision_id=NULL", [])
+        .unwrap();
+    assert_eq!(search().unwrap_err().cause, "storage_corrupt");
+}
+
+#[test]
+fn damaged_pending_replacement_cannot_displace_the_active_revision() {
+    struct ThreeMemories;
+    impl MemoryExtractor for ThreeMemories {
+        fn extract<'a>(
+            &self,
+            _: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new((0..3).map(|_| Memory {
+                text: "needle new".into(),
+                heading: None,
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let (store, _) = SqliteStore::open(
+        &path,
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (_, old) = submit_revision(&store, "old", 1);
+    let old = luggage_application::RevisionAttempt::first(old);
+    store
+        .append_memories(
+            old,
+            0,
+            &[Memory {
+                text: "needle old".into(),
+                heading: None,
+            }],
+            true,
+        )
+        .unwrap();
+    let (job, new) = submit_revision(&store, "replacement", 2);
+    let new = luggage_application::RevisionAttempt::first(new);
+    let memories = ThreeMemories
+        .extract(
+            "",
+            SourceType::Markdown,
+            &SourceKey::new("sample".into()).unwrap(),
+        )
+        .collect::<Vec<_>>();
+    store.append_memories(new, 0, &memories, false).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "INSERT INTO memory_fts(memory_fts, rowid, body)
+         SELECT 'delete', id, body FROM memories WHERE revision_id=?1 AND position=1",
+        [new.id.get()],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM memories WHERE revision_id=?1 AND position=1",
+        [new.id.get()],
+    )
+    .unwrap();
+
+    let result = Extraction::new(&store, ThreeMemories).run(new);
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
+    let hits = store
+        .search(&SearchQuery::new("needle".into()).unwrap(), deadline())
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].excerpt, "needle old");
+    assert_eq!(result.unwrap_err().cause, "storage_corrupt");
+}
+
+#[test]
+fn refuses_a_stored_prefix_longer_than_the_extracted_original() {
+    struct Empty;
+    impl MemoryExtractor for Empty {
+        fn extract<'a>(
+            &self,
+            _: &'a str,
+            _: SourceType,
+            _: &SourceKey,
+        ) -> Box<dyn Iterator<Item = Memory<'a>> + 'a> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = SqliteStore::open(
+        &dir.path().join("vault"),
+        VaultName::new("work".into()).unwrap(),
+        luggage_contracts::model(),
+    )
+    .unwrap();
+    let (job, id) = submit_revision(&store, "short-original", 1);
+    let attempt = luggage_application::RevisionAttempt::first(id);
+    let memory = [Memory {
+        text: "needle".into(),
+        heading: None,
+    }];
+    store.append_memories(attempt, 0, &memory, false).unwrap();
+    let error = Extraction::new(&store, Empty).run(attempt).unwrap_err();
+    assert_eq!(error.cause, "storage_corrupt");
+    assert_eq!(store.job(&job).unwrap().lexical(), LexicalState::Pending);
 }
 
 #[test]
@@ -840,7 +1377,7 @@ fn hit_headings_are_cut_at_a_character_boundary_but_stored_whole() {
         .unwrap();
     let heading = format!("x{}", "é".repeat(300));
     store
-        .complete_revision(
+        .finish_fixture(
             luggage_application::RevisionAttempt::first(store.job_revisions(&job).unwrap()[0]),
             &[Memory {
                 text: "needle".into(),

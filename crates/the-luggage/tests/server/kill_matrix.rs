@@ -41,9 +41,18 @@ enum Window {
     ReplacementOpen,
     ReplacementCommitted,
     Repeated,
+    ExtractionPrefix,
 }
 
 impl Window {
+    fn pages(self) -> usize {
+        if self == Self::ExtractionPrefix {
+            1001
+        } else {
+            PAGES
+        }
+    }
+
     fn retry(self) -> bool {
         matches!(
             self,
@@ -73,7 +82,7 @@ enum Hold {
 use Hold::*;
 
 // SQL predicates refer to the first revision of the current submission ($r).
-const WINDOWS: [(Window, &str, Hold); 22] = [
+const WINDOWS: [(Window, &str, Hold); 23] = [
     (
         Window::Acceptance,
         "acceptance open",
@@ -223,6 +232,14 @@ const WINDOWS: [(Window, &str, Hold); 22] = [
         Sql(
             "BEFORE INSERT ON operation_outputs",
             "NEW.workflow_uuid='revision-$r' AND NEW.function_name='extract-revision'",
+        ),
+    ),
+    (
+        Window::ExtractionPrefix,
+        "first extraction batch committed, next batch open",
+        Sql(
+            "BEFORE INSERT ON memories",
+            "NEW.revision_id=$r AND NEW.position=1000",
         ),
     ),
 ];
@@ -503,7 +520,7 @@ impl Case {
         let n = window as usize;
         let key = format!("target-{n:02}");
         let good = format!("witness-{n:02}");
-        let mut body: String = (0..PAGES)
+        let mut body: String = (0..window.pages())
             .map(|p| format!("# Section {p}\n\n{key} note {p}\n\n"))
             .collect();
         if window.replacement() {
@@ -737,13 +754,17 @@ impl Case {
         } else if indexing_failed {
             16
         } else {
-            PAGES
+            self.window.pages()
         };
         assert_eq!(
             target.len(),
             target_points + usize::from(self.window.replacement())
         );
-        let target_memory_count = if extraction_failed { 0 } else { PAGES };
+        let target_memory_count = if extraction_failed {
+            0
+        } else {
+            self.window.pages()
+        };
         assert_eq!(
             memories.len(),
             target_memory_count
@@ -878,7 +899,8 @@ impl Case {
                 "SELECT count(*) FROM sources WHERE active_revision_id=$r",
             )
         };
-        let extracted = || lexical("ready") && mems() == PAGES as i64 && active() == 1;
+        let extracted =
+            || lexical("ready") && mems() == self.window.pages() as i64 && active() == 1;
         let indexing = || {
             extracted()
                 && indexed("pending")
@@ -922,6 +944,13 @@ impl Case {
                             db,
                             "SELECT count(*) FROM sources WHERE active_revision_id=$r-1",
                         ) == 1)
+            }
+            Window::ExtractionPrefix => {
+                lexical("pending")
+                    && indexed("pending")
+                    && mems() == 1000
+                    && active() == 0
+                    && !Self::has_step(db, &revision, "extract-revision")
             }
             Window::ExtractionCommitted | Window::ReplacementCommitted => {
                 extracted()
@@ -1049,6 +1078,7 @@ fn recovery(
         }
     }
     let mut interrupted = None;
+    let mut prefix = None;
     let id = if let Some((id, _)) = &prior {
         case.retry(&server, id);
         Some(id.clone())
@@ -1095,6 +1125,9 @@ fn recovery(
                 _ => Some(entered.take().unwrap().recv_timeout(DEADLINE).unwrap()),
             };
             assert!(case.at_boundary(vault, boundary), "wrong pre-kill state");
+            if window == Window::ExtractionPrefix {
+                prefix = Some(memory_ids());
+            }
             if window.replacement() {
                 case.assert_replacement_search(&server, window == Window::ReplacementCommitted);
                 assert_eq!(Some(peer.points_for(&case.key)), old_points);
@@ -1133,6 +1166,15 @@ fn recovery(
         if let Some(interrupted) = interrupted {
             let _ = interrupted.join().unwrap();
         }
+        if prefix.is_some() {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER matrix_refuse_prefix BEFORE INSERT ON memories
+                 WHEN NEW.revision_id={} AND NEW.position<1000
+                 BEGIN SELECT RAISE(ABORT, 'committed prefix was reinserted'); END;",
+                case.revision,
+            ))
+            .unwrap();
+        }
         server = fixture.start();
         id.unwrap_or_else(|| {
             assert!(case.job(db).is_none());
@@ -1142,6 +1184,11 @@ fn recovery(
         id.unwrap()
     };
     let snapshot = case.snapshot(vault, &server, &id, hold.is_some());
+    if let Some(prefix) = prefix {
+        assert_eq!(&memory_ids()[..prefix.len()], prefix);
+        db.execute_batch("DROP TRIGGER matrix_refuse_prefix")
+            .unwrap();
+    }
     if window == Window::ExtractionFailed && hold.is_none() {
         db.execute_batch("DROP TRIGGER matrix_refuse").unwrap();
     }

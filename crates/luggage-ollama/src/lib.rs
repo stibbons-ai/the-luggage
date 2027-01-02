@@ -4,7 +4,7 @@ pub const MAX_TOKENIZER_INPUT_BYTES: usize = 64 * 1024;
 
 use std::time::{Duration, Instant};
 
-use luggage_application::{EmbedError, Embedder, MAX_INDEX_BATCH};
+use luggage_application::{EmbedError, Embedder, MAX_INDEX_BATCH, Turns};
 use luggage_domain::EmbeddingModel;
 use luggage_local_http::{HttpError, LocalHttp, Method};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ const DIMENSIONS: u32 = 2560;
 const CONTEXT: u32 = 32768;
 const TAG_DEADLINE: Duration = Duration::from_secs(2);
 const EMBED_DEADLINE: Duration = Duration::from_secs(90);
+const EMBEDDING_TURN_LIMIT: Duration = Duration::from_secs(2);
 const MAX_TAGS_REPLY: usize = 1024 * 1024;
 const MAX_EMBED_REPLY: usize = MAX_INDEX_BATCH * DIMENSIONS as usize * 32 + 4096;
 
@@ -33,12 +34,18 @@ pub fn model() -> EmbeddingModel<'static> {
     .expect("valid pinned embedding model")
 }
 
-pub struct Ollama(LocalHttp);
+pub struct Ollama {
+    http: LocalHttp,
+    turns: Turns,
+}
 
 impl Ollama {
     /// Construct and drop this adapter outside async contexts.
     pub fn new(url: &str) -> Result<Self, HttpError> {
-        LocalHttp::new(url).map(Self)
+        Ok(Self {
+            http: LocalHttp::new(url)?,
+            turns: Turns::new(EMBEDDING_TURN_LIMIT),
+        })
     }
 }
 
@@ -72,6 +79,7 @@ impl Embedder for Ollama {
     }
 
     fn embed_query(&self, input: &str, deadline: Instant) -> Result<Vec<f32>, EmbedError> {
+        let _interactive = self.turns.interactive();
         self.embed_once(&[input], Some(deadline))
             .map(|mut vectors| vectors.pop().expect("validated singleton embedding"))
             .map_err(|error| match error {
@@ -83,7 +91,7 @@ impl Embedder for Ollama {
 impl Ollama {
     fn verify_model(&self, deadline: Option<Instant>) -> Result<(), EmbedError> {
         let reply = self
-            .0
+            .http
             .request(
                 Method::GET,
                 "/api/tags",
@@ -145,8 +153,11 @@ impl Ollama {
         })
         .expect("embedding request is serializable");
         self.verify_model(deadline)?;
+        if deadline.is_none() {
+            self.turns.background();
+        }
         let reply = self
-            .0
+            .http
             .request(
                 Method::POST,
                 "/api/embed",
